@@ -106,7 +106,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         tunDNSAddress = try options.getDNSServerAddress().value
         tunOpenCount += 1
         installedOuterHosts = [selected.transportEndpoint.host]
-        let made = PacketFlowBridge(packetFlow: packetFlow, maxPendingPackets: 256, maxPendingBytes: 512 * 1024,
+        let made = PacketFlowBridge(packetFlow: packetFlow, maxPendingPackets: 128, maxPendingBytes: 256 * 1024,
             logLine: { Diagnostics.record($0, process: "tunnel") }) { [weak self] error in
                 self?.cancelTunnelWithError(error)
             }
@@ -137,6 +137,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         queue.async { [self] in
+            if messageData == Data("traffic".utf8) {
+                let snapshot = bridge?.snapshot()
+                let reply: [String: Any] = [
+                    "rx": snapshot?.bytesToSystem ?? 0,
+                    "tx": snapshot?.bytesFromSystem ?? 0
+                ]
+                completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
+                return
+            }
             if messageData != Data("status".utf8) {
                 guard messageData.count <= 16 * 1024, let request = try? JSONDecoder().decode(TunnelSwitchRequest.self, from: messageData) else {
                     completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": LocalizedText("无效的切换请求。").localized()])); return
@@ -180,7 +189,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
         guard let cache,
-              (request.routing != nil && cache.canExport(for: account, family: nextPreferences.addressFamily))
+              cache.canExport(for: account, family: nextPreferences.addressFamily)
               || request.usesMeasurementCache(cache, runningCache: runningCache, account: account, current: previous)
               || cache.isValid(for: account, now: Date(), family: nextPreferences.addressFamily, settings: nextPreferences),
               cache.results.contains(where: { $0.endpoint == target }) else {

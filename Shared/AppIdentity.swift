@@ -4,7 +4,7 @@ import Foundation
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "1.1.4"
+    static let fallbackVersion = "1.1.5"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"

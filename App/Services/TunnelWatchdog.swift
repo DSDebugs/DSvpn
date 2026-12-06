@@ -13,7 +13,7 @@ final class TunnelWatchdog {
     private var running = false
 
     func start(
-        checkInterval: TimeInterval = 45,
+        checkInterval: TimeInterval = 60,
         probe: @escaping @MainActor () async -> Bool,
         onFailoverNeeded: @escaping @MainActor () async -> Void
     ) {
@@ -60,8 +60,8 @@ final class TunnelWatchdog {
                     self.consecutiveFailures = 0
                 } else {
                     self.consecutiveFailures += 1
-                    Diagnostics.record("watchdog probe failed (\(self.consecutiveFailures)/2)", process: "app")
-                    if self.consecutiveFailures >= 2 {
+                    Diagnostics.record("watchdog probe failed (\(self.consecutiveFailures)/3)", process: "app")
+                    if self.consecutiveFailures >= 3 {
                         self.consecutiveFailures = 0
                         await onFailoverNeeded()
                     }

@@ -7,13 +7,14 @@ enum LiveNodeProbe {
         let location: ConnectionLocation?
     }
 
-    static func verify(settings: UserSettings) async throws -> Trace {
+    static func verify(settings: UserSettings, minimumTimeout: Int = 6) async throws -> Trace {
+        let timeout = max(minimumTimeout, min(12, settings.probeTimeout))
         let primary = settings.doNotSetDNS ? "1.1.1.1" : "www.cloudflare.com"
-        do { return try await trace(host: primary, timeout: max(6, min(10, settings.probeTimeout))) }
+        do { return try await trace(host: primary, timeout: timeout) }
         catch {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 400_000_000)
-            return try await trace(host: "1.1.1.1", timeout: max(6, min(10, settings.probeTimeout)))
+            return try await trace(host: "1.1.1.1", timeout: timeout)
         }
     }
 

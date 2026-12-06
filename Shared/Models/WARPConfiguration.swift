@@ -269,7 +269,7 @@ enum WARPConfiguration {
             "external-controller": tunnel ? "" : "127.0.0.1:0",
             "secret": UUID().uuidString,
             "find-process-mode": "off", "geo-auto-update": false,
-            "profile": ["store-selected": false, "store-fake-ip": false],
+            "profile": ["store-selected": false, "store-fake-ip": tunnel],
             "dns": ["enable": true, "ipv6": ipv6, "enhanced-mode": configuration.doNotSetDNS ? "redir-host" : "fake-ip",
                     "fake-ip-range": "198.18.0.1/16",
                     "fake-ip-range6": "fc00::/18",

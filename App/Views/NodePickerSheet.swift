@@ -1,100 +1,90 @@
 import SwiftUI
+import UIKit
 
 struct NodePickerSheet: View {
     var model: VPNModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copiedIP = false
 
+    private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    Toggle(isOn: Binding(
-                        get: { model.displayAutomatic },
-                        set: { enabled in
-                            if enabled {
-                                model.chooseAutomatic()
-                            } else if let first = model.endpoints.first {
-                                model.chooseNode(first)
-                            }
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("自动选择最优线路（推荐）"))
-                                .font(.subheadline.weight(.semibold))
-                            if model.displayAutomatic, model.endpoints.contains(model.automaticEndpoint) {
-                                Text(model.nodeName(model.automaticEndpoint))
-                                    .font(.caption)
-                                    .foregroundStyle(DSTheme.sapphire)
-                            }
-                        }
+            ScrollView {
+                VStack(spacing: 16) {
+                    // 1. Live Exit & Speed Summary Card (when connected)
+                    if model.connected {
+                        liveExitSummaryCard
                     }
-                    .tint(DSTheme.emerald)
-                    .disabled(model.selectionUnavailable)
-                    .accessibilityIdentifier("automaticNode")
-                }
 
-                Section {
-                    if model.endpoints.isEmpty {
-                        HStack(spacing: 10) {
-                            if model.scanning {
-                                ProgressView().controlSize(.small)
-                                Text(t("正在智能优选最快线路…"))
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text(t("暂无可用线路，请点击右上角刷新"))
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 6)
-                    } else {
-                        ForEach(Array(model.endpoints.enumerated()), id: \.element.id) { index, endpoint in
-                            let isSelected = !model.displayAutomatic && model.displaySelected == endpoint
-                            let isActiveAuto = model.displayAutomatic && model.automaticEndpoint == endpoint
+                    // 2. Automatic Selection Toggle Card
+                    automaticToggleCard
+
+                    // 3. Inline Switch Error Banner (if a switch attempt failed)
+                    if let switchError = model.nodeSwitchError, !switchError.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(switchError)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
                             Button {
-                                model.chooseNode(endpoint)
-                                dismiss()
+                                model.nodeSwitchError = nil
                             } label: {
-                                HStack(spacing: 12) {
-                                    Circle()
-                                        .fill(DSTheme.latencyColor(model.latency(for: endpoint)))
-                                        .frame(width: 8, height: 8)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(model.nodeName(endpoint))
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        Text(endpoint.address)
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    latencyBadge(for: endpoint, index: index)
-                                    if isSelected || isActiveAuto {
-                                        Image(systemName: "checkmark")
-                                            .font(.footnote.weight(.bold))
-                                            .foregroundStyle(DSTheme.sapphire)
-                                    }
-                                }
-                                .contentShape(Rectangle())
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
-                            .disabled(model.selectionUnavailable)
-                            .accessibilityIdentifier("endpoint\(index)")
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.orange.opacity(isDark ? 0.18 : 0.10))
+                        )
+                    }
+
+                    // 4. Available Nodes Section
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text(t("可用线路"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(model.selected.kind.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(DSTheme.sapphire)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12)))
+                            Spacer()
+                            if !model.endpoints.isEmpty {
+                                Text("\(model.endpoints.count) \(t("条"))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+
+                        if model.endpoints.isEmpty {
+                            emptyNodesCard
+                        } else {
+                            VStack(spacing: 10) {
+                                ForEach(Array(model.endpoints.enumerated()), id: \.element.id) { index, endpoint in
+                                    nodeCard(for: endpoint, index: index)
+                                }
+                            }
                         }
                     }
-                } header: {
-                    HStack {
-                        Text(t("可用线路"))
-                        Spacer()
-                        Text(model.selected.kind.label)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(DSTheme.sapphire)
-                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
             }
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(t("选择线路"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -102,43 +92,298 @@ struct NodePickerSheet: View {
                     Button(t("完成")) { dismiss() }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 14) {
-                        Button {
-                            if model.connected {
-                                Task { await model.measureCurrentNodeLatency() }
-                            } else if model.canTestCachedNodes || model.measuring {
-                                model.testCachedNodes()
-                            } else if model.canOptimize {
-                                model.scan()
-                            }
-                        } label: {
-                            if model.measuring || model.scanning {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Label(t("刷新"), systemImage: "arrow.clockwise")
-                                    .font(.subheadline)
-                            }
+                    Button {
+                        if model.connected {
+                            Task { await model.measureCurrentNodeLatency() }
+                        } else if model.canTestCachedNodes || model.measuring {
+                            model.testCachedNodes()
+                        } else if model.canOptimize {
+                            model.scan()
                         }
-                        .disabled(!model.canTestCachedNodes && !model.canOptimize && !model.measuring)
-                        .accessibilityIdentifier("latencyTestButton")
+                    } label: {
+                        if model.measuring || model.scanning {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label(t("刷新"), systemImage: "arrow.clockwise")
+                                .font(.subheadline)
+                        }
                     }
+                    .disabled(!model.canTestCachedNodes && !model.canOptimize && !model.measuring)
+                    .accessibilityIdentifier("latencyTestButton")
                 }
             }
         }
     }
 
+    // MARK: - Live Exit Summary Card
+
+    private var liveExitSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(t("当前出口"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if let loc = model.connectionLocation {
+                    Text(verbatim: loc.flag)
+                        .font(.body)
+                    Text(loc.regionTitle(in: model.settings.language))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                } else {
+                    Text(model.nodeName(model.displaySelected))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                Spacer()
+                Circle()
+                    .fill(DSTheme.emerald)
+                    .frame(width: 8, height: 8)
+            }
+
+            if let ip = model.connectionLocation?.ip {
+                HStack(spacing: 8) {
+                    Text(t("出口 IP"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: ip)
+                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = ip
+                        copiedIP = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedIP = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedIP ? "checkmark.circle.fill" : "doc.on.doc")
+                                .font(.caption)
+                            Text(t(copiedIP ? "已复制" : "复制"))
+                                .font(.caption2.weight(.medium))
+                        }
+                        .foregroundStyle(copiedIP ? DSTheme.emerald : DSTheme.sapphire)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill((copiedIP ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.20 : 0.10))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 0) {
+                summaryMetric(
+                    title: t("延迟"),
+                    value: model.connectionLatency.map { "\($0) ms" } ?? "--",
+                    color: model.connectionLatency.map { DSTheme.latencyColor($0) } ?? .secondary
+                )
+                Divider().frame(height: 26)
+                summaryMetric(
+                    title: t("下行"),
+                    value: VPNModel.formatSpeed(model.downloadBytesPerSecond),
+                    color: .primary
+                )
+                Divider().frame(height: 26)
+                summaryMetric(
+                    title: t("上行"),
+                    value: VPNModel.formatSpeed(model.uploadBytesPerSecond),
+                    color: .primary
+                )
+            }
+        }
+        .padding(16)
+        .background(cardSurface(highlighted: false))
+    }
+
+    private func summaryMetric(title: String, value: String, color: Color) -> some View {
+        VStack(spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - Automatic Toggle Card
+
+    private var automaticToggleCard: some View {
+        Toggle(isOn: Binding(
+            get: { model.displayAutomatic },
+            set: { enabled in
+                if enabled {
+                    model.chooseAutomatic()
+                } else if let first = model.endpoints.first {
+                    model.chooseNode(first)
+                }
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(t("自动优选线路"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if model.displayAutomatic, model.endpoints.contains(model.automaticEndpoint) {
+                    Text("\(t("当前分配")): \(model.nodeName(model.automaticEndpoint))")
+                        .font(.caption)
+                        .foregroundStyle(DSTheme.sapphire)
+                } else {
+                    Text(t("点击下方任意线路可手动锁定并切换"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .tint(DSTheme.emerald)
+        .disabled(model.nodeSwitchingUnavailable)
+        .accessibilityIdentifier("automaticNode")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .background(cardSurface(highlighted: false))
+    }
+
+    // MARK: - Node Card
+
+    private func nodeCard(for endpoint: WARPEndpoint, index: Int) -> some View {
+        let isSelected = !model.displayAutomatic && model.displaySelected == endpoint
+        let isActiveAuto = model.displayAutomatic && model.automaticEndpoint == endpoint
+        let isActive = isSelected || isActiveAuto
+        let isSwitchingThis = model.switching && model.switchingTargetID == endpoint.id
+        let knownLocation = (model.connected && model.displaySelected == endpoint ? model.connectionLocation : nil)
+            ?? model.nodeLocations[endpoint.id]
+        let probeSpeed = model.probeResult(for: endpoint)?.speedMbps
+
+        return Button {
+            model.chooseNode(endpoint)
+            if !model.connected {
+                dismiss()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(model.nodeName(endpoint))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                        if isActive && !isSwitchingThis {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(DSTheme.sapphire)
+                        }
+                        if isSwitchingThis {
+                            Text(t("切换中…"))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DSTheme.sapphire)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(endpoint.address)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        if let loc = knownLocation {
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Text("\(loc.flag) \(loc.colo)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let mbps = probeSpeed {
+                            Text("·")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            Text(String(format: "%.1f Mbps", mbps))
+                                .font(.caption2.weight(.medium).monospacedDigit())
+                                .foregroundStyle(DSTheme.emerald)
+                        }
+                    }
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if isSwitchingThis {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(DSTheme.sapphire)
+                } else {
+                    latencyPill(for: endpoint, index: index)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+            .background(cardSurface(highlighted: isActive || isSwitchingThis))
+        }
+        .buttonStyle(.plain)
+        .disabled(model.nodeSwitchingUnavailable)
+        .opacity(model.nodeSwitchingUnavailable && !isSwitchingThis ? 0.65 : 1.0)
+        .accessibilityIdentifier("endpoint\(index)")
+    }
+
     @ViewBuilder
-    private func latencyBadge(for endpoint: WARPEndpoint, index: Int) -> some View {
+    private func latencyPill(for endpoint: WARPEndpoint, index: Int) -> some View {
         let busy = model.testingNodeIDs.contains(endpoint.id)
         let latency = model.latency(for: endpoint)
         if busy {
             ProgressView().controlSize(.small).tint(DSTheme.sapphire)
         } else {
+            let color = DSTheme.latencyColor(latency)
             let label = latency.map { $0 < 0 ? t("超时") : "\($0) ms" } ?? "—"
             Text(label)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(DSTheme.latencyColor(latency))
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(color.opacity(isDark ? 0.20 : 0.12))
+                )
                 .accessibilityIdentifier("endpointLatency\(index)")
         }
+    }
+
+    private var emptyNodesCard: some View {
+        HStack(spacing: 10) {
+            if model.scanning {
+                ProgressView().controlSize(.small)
+                Text(t("正在智能优选最快线路…"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(t("暂无可用线路，请点击右上角刷新"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(16)
+        .background(cardSurface(highlighted: false))
+    }
+
+    private func cardSurface(highlighted: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(isDark ? Color(white: 0.12) : Color(.secondarySystemGroupedBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        highlighted
+                            ? DSTheme.sapphire.opacity(isDark ? 0.85 : 0.75)
+                            : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)),
+                        lineWidth: highlighted ? 1.5 : 1
+                    )
+            )
     }
 }

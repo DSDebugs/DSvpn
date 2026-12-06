@@ -131,9 +131,9 @@ enum CoreRuntime {
         // The SDK reserves DisablePersistentCache for parser-only application use.
         // NewService requires a writable per-process working directory.
         options.disablePersistentCache = false
-        options.memoryLimit = (isExtension ? 45 : 192) * 1024 * 1024
+        options.memoryLimit = (isExtension ? 26 : 192) * 1024 * 1024
         options.memoryPressureShed = isExtension
-        options.maxProcs = 2
+        options.maxProcs = isExtension ? 1 : 2
         options.tunMTU = mtu
         options.ipQueryMode = family.queryMode
         options.tunIPv6Mode = "enabled"

@@ -29,35 +29,38 @@ struct ConnectionPowerButton: View {
             // Outer delicate concentric rings
             Circle()
                 .stroke(
-                    DSTheme.cyan.opacity((isDark ? 0.14 : 0.18) * ringWarmth),
+                    DSTheme.emerald.opacity((isDark ? 0.16 : 0.22) * ringWarmth),
                     lineWidth: 1.5
                 )
-                .frame(width: 214 * scale, height: 214 * scale)
+                .frame(width: 204 * scale, height: 204 * scale)
 
             Circle()
                 .stroke(
-                    Color.primary.opacity((isDark ? 0.10 : 0.06) * (1 - ringWarmth)),
+                    DSTheme.sapphire.opacity((isDark ? 0.16 : 0.14) * (1 - ringWarmth)),
                     lineWidth: 1.5
                 )
-                .frame(width: 196 * scale, height: 196 * scale)
+                .frame(width: 188 * scale, height: 188 * scale)
 
             // Halo ring around button
             ZStack {
                 Circle()
-                    .stroke(Color.primary.opacity(isDark ? 0.08 : 0.05), lineWidth: 16 * scale)
+                    .stroke(
+                        DSTheme.sapphire.opacity(isDark ? 0.16 : 0.12),
+                        lineWidth: 14 * scale
+                    )
                     .opacity(1 - ringWarmth)
                 Circle()
                     .stroke(
                         LinearGradient(
-                            colors: [DSTheme.sapphire.opacity(0.24), DSTheme.emerald.opacity(0.24)],
+                            colors: [DSTheme.emerald.opacity(0.28), DSTheme.cyan.opacity(0.24)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 16 * scale
+                        lineWidth: 14 * scale
                     )
                     .opacity(ringWarmth)
             }
-            .frame(width: 166 * scale, height: 166 * scale)
+            .frame(width: 162 * scale, height: 162 * scale)
 
             // Main sculpted circular button
             ZStack {
@@ -66,12 +69,12 @@ struct ConnectionPowerButton: View {
                     .fill(
                         isDark
                             ? LinearGradient(
-                                colors: [Color(white: 0.22), Color(white: 0.13)],
+                                colors: [Color(red: 0.12, green: 0.15, blue: 0.20), Color(red: 0.08, green: 0.10, blue: 0.14)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                             : LinearGradient(
-                                colors: [Color.white, Color(white: 0.94)],
+                                colors: [Color.white, Color(red: 0.95, green: 0.97, blue: 1.0)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
@@ -87,7 +90,7 @@ struct ConnectionPowerButton: View {
                             frequency: waves.frequency * 0.85,
                             phase: time * waves.speed * 0.8 + waves.phase + 1.7
                         )
-                        .fill(DSTheme.cyan.opacity(0.45))
+                        .fill(DSTheme.cyan.opacity(0.42))
 
                         WaterWave(
                             level: level,
@@ -100,50 +103,48 @@ struct ConnectionPowerButton: View {
                 }
                 .clipShape(Circle())
 
-                // Dark-mode luminous ring overlay when fully connected (sculpted Option 3 look)
+                // Dark-mode luminous ring overlay when fully connected
                 if isDark {
                     Circle()
-                        .fill(Color(red: 0.05, green: 0.08, blue: 0.11).opacity(0.72 * ringWarmth))
+                        .fill(Color(red: 0.05, green: 0.09, blue: 0.10).opacity(0.70 * ringWarmth))
                         .padding(6 * scale)
                 }
 
-                // Crisp metallic/glass top-light specular rim
+                // Crisp sapphire rim when disconnected
                 Circle()
                     .strokeBorder(
                         LinearGradient(
-                            colors: isDark
-                                ? [.white.opacity(0.32), .white.opacity(0.05)]
-                                : [.white.opacity(0.95), Color.black.opacity(0.06)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                            colors: [DSTheme.sapphire.opacity(isDark ? 0.85 : 0.78), DSTheme.cyan.opacity(isDark ? 0.55 : 0.45)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.5
+                        lineWidth: 4.5 * scale
                     )
                     .opacity(1 - ringWarmth)
 
-                // Glowing sapphire-emerald rim when connected
+                // Glowing emerald-cyan rim when connected
                 Circle()
-                    .strokeBorder(DSTheme.connectedGradient, lineWidth: (isDark ? 4.5 : 2.5) * scale)
+                    .strokeBorder(DSTheme.connectedGradient, lineWidth: (isDark ? 5.0 : 3.5) * scale)
                     .opacity(ringWarmth)
 
                 // Power icon: high contrast in both Light and Dark modes
                 Image(systemName: "power")
-                    .font(.system(size: 52 * scale, weight: .light))
+                    .font(.system(size: 50 * scale, weight: .regular))
                     .foregroundStyle(powerIconColor)
             }
-            .frame(width: 140 * scale, height: 140 * scale)
+            .frame(width: 138 * scale, height: 138 * scale)
             .shadow(
-                color: DSTheme.sapphire.opacity((isDark ? 0.34 : 0.25) * ringWarmth),
+                color: DSTheme.emerald.opacity((isDark ? 0.36 : 0.28) * ringWarmth),
                 radius: 24 * scale,
-                y: 10 * scale
-            )
-            .shadow(
-                color: Color.black.opacity((isDark ? 0.35 : 0.10) * (1 - ringWarmth)),
-                radius: 16 * scale,
                 y: 8 * scale
             )
+            .shadow(
+                color: DSTheme.sapphire.opacity((isDark ? 0.24 : 0.16) * (1 - ringWarmth)),
+                radius: 18 * scale,
+                y: 6 * scale
+            )
         }
-        .frame(width: 218 * scale, height: 218 * scale)
+        .frame(width: 208 * scale, height: 208 * scale)
         .onAppear { update(status, animated: false) }
         .onChange(of: status) { _, newStatus in
             let animated = scenePhase == .active && (!Self.isFilled(newStatus) || animatingConnection)
@@ -159,9 +160,9 @@ struct ConnectionPowerButton: View {
 
     private var powerIconColor: Color {
         if ringWarmth > 0.5 {
-            return isDark ? DSTheme.cyan : .white
+            return isDark ? DSTheme.emerald : .white
         }
-        return isDark ? .white.opacity(0.85) : Color(.label).opacity(0.72)
+        return isDark ? DSTheme.sapphire.opacity(0.95) : DSTheme.sapphire
     }
 
     private static func isFilled(_ status: NEVPNStatus) -> Bool {

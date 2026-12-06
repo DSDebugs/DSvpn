@@ -177,6 +177,7 @@ struct PacketFlowBridgeSnapshot: Equatable {
     let receiveBackoffCount: UInt64
     let receiveAccumulatedBackoffNanoseconds: UInt64
     let packetsToSystem: UInt64
+    let bytesToSystem: UInt64
     let droppedToCore: UInt64
     let droppedToSystem: UInt64
      
@@ -393,6 +394,7 @@ final class PacketFlowBridge: @unchecked Sendable {
     private var receiveBackoffCount: UInt64 = 0
     private var receiveAccumulatedBackoffNanoseconds: UInt64 = 0
     private var packetsToSystem: UInt64 = 0
+    private var bytesToSystem: UInt64 = 0
     private var droppedToCore: UInt64 = 0
     private var droppedToSystem: UInt64 = 0
     private var packetWriteRejectedCount: UInt64 = 0
@@ -507,6 +509,7 @@ final class PacketFlowBridge: @unchecked Sendable {
                 receiveBackoffCount: receiveBackoffCount,
                 receiveAccumulatedBackoffNanoseconds: receiveAccumulatedBackoffNanoseconds,
                 packetsToSystem: packetsToSystem,
+                bytesToSystem: bytesToSystem,
                 droppedToCore: droppedToCore,
                 droppedToSystem: droppedToSystem,
                 packetWriteRejectedCount: packetWriteRejectedCount,
@@ -866,6 +869,7 @@ final class PacketFlowBridge: @unchecked Sendable {
             }
             downlinkFaults.recordSuccess()
             packetsToSystem += UInt64(packets.count)
+            for packet in packets { bytesToSystem &+= UInt64(packet.count) }
             systemWriteCalls &+= 1
             maxSystemWriteBatch = max(maxSystemWriteBatch, packets.count)
         }

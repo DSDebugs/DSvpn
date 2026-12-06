@@ -34,6 +34,14 @@ final class VPNModel {
     private(set) var measurements: [String: NodeMeasurement] = [:]
     private(set) var connectionLocation: ConnectionLocation?
     private(set) var connectionLatency: Int?
+    private(set) var connectedAt: Date?
+    private(set) var downloadBytesPerSecond: Double = 0
+    private(set) var uploadBytesPerSecond: Double = 0
+    private(set) var nodeLocations: [String: ConnectionLocation] = [:]
+    private(set) var switchingTargetID: String?
+    var nodeSwitchError: String?
+    @ObservationIgnored private var trafficPollTask: Task<Void, Never>?
+    @ObservationIgnored private var lastTrafficSample: (rx: UInt64, tx: UInt64, uptime: TimeInterval)?
     private(set) var preparingApp = false
     private(set) var hasLoadedVPNStatus = false
     private(set) var authorizingVPN = false
@@ -45,6 +53,7 @@ final class VPNModel {
     var displaySelected: WARPEndpoint { measurementOrigin?.endpoint ?? selected }
     var displayAutomatic: Bool { measurementOrigin?.automatic ?? automaticSelection }
     var selectionUnavailable: Bool { switching || scanning || measuring || disconnectingForOptimization || active && !connected }
+    var nodeSwitchingUnavailable: Bool { switching || measuring || disconnectingForOptimization || (active && !connected) }
     var canChangeProtocol: Bool { !switching && !measuring && !disconnectingForOptimization && (!active || connected) }
     var routingUsesGlobalFallback: Bool {
         guard settings.routing.mode == .split else { return false }
@@ -305,25 +314,49 @@ final class VPNModel {
     }
 
     func chooseAutomatic() {
-        guard !selectionUnavailable, let cache, let first = preferredNode(in: cache) else { return }
+        guard !nodeSwitchingUnavailable, let cache, let first = preferredNode(in: cache) else { return }
+        nodeSwitchError = nil
+        if scanning { preparationTask?.cancel(); scanning = false }
         if connected { beginNodeSwitch(to: first, automatic: true); return }
         automaticSelection = true; UserDefaults.standard.set("auto", forKey: choiceKey)
         selected = first
     }
     func chooseNode(_ endpoint: WARPEndpoint) {
-        guard !selectionUnavailable, cache?.results.contains(where: { $0.endpoint == endpoint }) == true else { return }
-        if connected { beginNodeSwitch(to: endpoint, automatic: false); return }
+        guard !nodeSwitchingUnavailable else { return }
+        let known = cache?.results.contains(where: { $0.endpoint == endpoint }) == true || endpoints.contains(endpoint)
+        guard known else { return }
+        nodeSwitchError = nil
+        if scanning { preparationTask?.cancel(); scanning = false }
+        if connected {
+            if !automaticSelection && selected == endpoint { return }
+            beginNodeSwitch(to: endpoint, automatic: false)
+            return
+        }
         automaticSelection = false; selected = endpoint
         UserDefaults.standard.set(endpoint.id, forKey: choiceKey)
     }
 
     private func beginNodeSwitch(to endpoint: WARPEndpoint, automatic: Bool) {
-        guard cacheIsFresh, let cache else { fail(WARPError.message("节点缓存已过期，请先断开 VPN 更新节点。")); return }
+        guard let cache else {
+            let msg = LocalizedText("暂无可用节点缓存，请先刷新节点。").localized(in: settings.language)
+            nodeSwitchError = msg
+            fail(WARPError.message(msg))
+            return
+        }
         let previous = runtimeState
         let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements) : [endpoint]
-        switching = true; invalidateVerification()
+        switching = true
+        switchingTargetID = endpoint.id
+        nodeSwitchError = nil
+        invalidateVerification()
         switchingTask = Task { [self] in
-            defer { switching = false; switchingTask = nil; endBackgroundExecution(); refreshStatus() }
+            defer {
+                switching = false
+                switchingTargetID = nil
+                switchingTask = nil
+                endBackgroundExecution()
+                refreshStatus()
+            }
             do {
                 try await verifyCandidates(candidates, automatic: automatic)
                 storeChoice(endpoint: selected, automatic: automatic)
@@ -332,7 +365,10 @@ final class VPNModel {
                     do { try await verifyCandidates([previous.endpoint], automatic: previous.automatic) }
                     catch { stopUnverifiedConnection() }
                 } else { stopUnverifiedConnection() }
-                if !Task.isCancelled { fail(error) }
+                if !Task.isCancelled {
+                    nodeSwitchError = error.localizedDescription
+                    fail(error)
+                }
             }
         }
     }
@@ -443,7 +479,8 @@ final class VPNModel {
     private func invalidateVerification() { verificationID = UUID(); verifying = false; trace = "" }
 
     private func clearConnectionVerification() {
-        verifiedRuntime = nil; connectionLocation = nil; connectionLatency = nil
+        verifiedRuntime = nil; connectionLocation = nil; connectionLatency = nil; connectedAt = nil
+        stopTrafficPolling()
     }
 
     private func verifyCurrentTunnel() async throws -> LiveNodeProbe.Trace {
@@ -459,12 +496,15 @@ final class VPNModel {
     private func markConnected(_ trace: LiveNodeProbe.Trace) {
         verifiedRuntime = runtimeState
         connectionLocation = trace.location
+        if let loc = trace.location { nodeLocations[selected.id] = loc }
         connectionLatency = trace.milliseconds
+        connectedAt = manager?.connection.connectedDate ?? runtimeState?.startedAt ?? Date()
         message = "隧道已建立"
         autoProtocolAttempted.removeAll()
         Diagnostics.record("WARP verified endpoint=\(selected.id) delay=\(trace.milliseconds)ms", process: "app")
         scheduleRoutingSync()
         updateWatchdog()
+        updateTrafficPolling()
     }
 
     private func verifyCandidates(_ candidates: [WARPEndpoint], automatic: Bool, startingConnection: Bool = false) async throws {
@@ -565,6 +605,7 @@ final class VPNModel {
         do {
             let trace = try await verifyCurrentTunnel()
             connectionLocation = trace.location
+            if let loc = trace.location { nodeLocations[target.id] = loc }
             connectionLatency = trace.milliseconds
             syncConnectionLatency()
         } catch {
@@ -714,6 +755,7 @@ final class VPNModel {
         }
         if !active {
             watchdog.stop()
+            stopTrafficPolling()
             runningSettings = nil; runtimeState = nil
             stoppingConnection = false
             if connectionTask == nil && (selected.kind != settings.tunnelProtocol || selected.route?.layers != settings.activeLayers
@@ -908,10 +950,12 @@ final class VPNModel {
         discardRetiredRoutingRules()
         refreshRoutingIfNeeded()
         updateWatchdog()
+        updateTrafficPolling()
     }
     func enteredBackground() {
         foreground = false
         watchdog.stop()
+        stopTrafficPolling()
         guard scanning || measuring || connectionTask != nil || switching, backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Continue node preparation") { [weak self] in
             Task { @MainActor in self?.backgroundTimeExpired() }
@@ -967,6 +1011,75 @@ final class VPNModel {
         }
     }
     func stopScan() { preparationTask?.cancel() }
+
+    func pausePreparation() {
+        guard scanning else { return }
+        preparationTask?.cancel()
+        scanning = false
+        resumablePreparation = true
+        message = "已暂停优选，点击继续可从当前进度恢复"
+        progress = progress.stopped(failed: false, detail: message)
+    }
+
+    func resumePreparation() {
+        guard !scanning else { return }
+        startPreparation(force: !resumablePreparation)
+    }
+
+    func probeResult(for endpoint: WARPEndpoint) -> ProbeResult? {
+        results[endpoint.id] ?? cache?.results.first(where: { $0.endpoint == endpoint })
+    }
+
+    static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond.isFinite, bytesPerSecond > 0 else { return "0 KB/s" }
+        if bytesPerSecond >= 1_048_576 {
+            return String(format: "%.1f MB/s", bytesPerSecond / 1_048_576)
+        }
+        return String(format: "%.0f KB/s", max(1, bytesPerSecond / 1024))
+    }
+
+    private func updateTrafficPolling() {
+        guard foreground, connected, let session = manager?.connection as? NETunnelProviderSession else {
+            stopTrafficPolling()
+            return
+        }
+        guard trafficPollTask == nil else { return }
+        lastTrafficSample = nil
+        trafficPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.foreground, self.connected else { break }
+                if let data = try? await ProviderMessageClient.send(
+                    Data("traffic".utf8),
+                    timeout: 2,
+                    using: { payload, reply in try session.sendProviderMessage(payload, responseHandler: reply) }
+                ),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let rxNum = obj["rx"] as? NSNumber,
+                   let txNum = obj["tx"] as? NSNumber {
+                    let rx = rxNum.uint64Value
+                    let tx = txNum.uint64Value
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if let prev = self.lastTrafficSample {
+                        let dt = max(0.25, now - prev.uptime)
+                        let rxDelta = rx >= prev.rx ? rx - prev.rx : 0
+                        let txDelta = tx >= prev.tx ? tx - prev.tx : 0
+                        self.downloadBytesPerSecond = Double(rxDelta) / dt
+                        self.uploadBytesPerSecond = Double(txDelta) / dt
+                    }
+                    self.lastTrafficSample = (rx: rx, tx: tx, uptime: now)
+                }
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { break }
+            }
+        }
+    }
+
+    private func stopTrafficPolling() {
+        trafficPollTask?.cancel()
+        trafficPollTask = nil
+        lastTrafficSample = nil
+        downloadBytesPerSecond = 0
+        uploadBytesPerSecond = 0
+    }
 
     private func connectAfterOptimizationIfReady() async {
         guard foreground, pendingAutoConnect == generation, !Task.isCancelled else { return }
@@ -1217,7 +1330,7 @@ final class VPNModel {
             probe: { [weak self] in
                 guard let self, self.connected else { return true }
                 let currentSettings = self.effectiveSettings
-                return (try? await LiveNodeProbe.verify(settings: currentSettings)) != nil
+                return (try? await LiveNodeProbe.verify(settings: currentSettings, minimumTimeout: 10)) != nil
             },
             onFailoverNeeded: { [weak self] in
                 await self?.performAutoFailover()
