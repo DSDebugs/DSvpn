@@ -1,0 +1,188 @@
+{
+  "countries": {
+    "cn": {
+      "fragment_sha256": "90bf34a7b3f07e1a04f7c7064c4cecda0a0bf0058ea8210d306fbb3e10a60dd0",
+      "mihomo_fragment": "profiles/cn.yaml",
+      "providers": [
+        "common/vpn-domain.mrs",
+        "common/lan-domain.mrs",
+        "common/lan-ip.mrs",
+        "cn/local-domain.mrs",
+        "cn/local-ip.mrs"
+      ]
+    },
+    "ir": {
+      "fragment_sha256": "97042b3a0a5be9c6ec6395730c8a633131a7596f56fbff98c818860121ebafd8",
+      "mihomo_fragment": "profiles/ir.yaml",
+      "providers": [
+        "common/vpn-domain.mrs",
+        "common/lan-domain.mrs",
+        "common/lan-ip.mrs",
+        "ir/local-domain.mrs",
+        "ir/local-ip.mrs"
+      ]
+    },
+    "ru": {
+      "fragment_sha256": "5ccac42d1ff5156fe68dfefa3f45de964b7fc8fef96c1f3b4a3eb415db440806",
+      "mihomo_fragment": "profiles/ru.yaml",
+      "providers": [
+        "common/vpn-domain.mrs",
+        "common/lan-domain.mrs",
+        "common/lan-ip.mrs",
+        "ru/local-domain.mrs",
+        "ru/local-ip.mrs"
+      ]
+    }
+  },
+  "notices": {
+    "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "NOTICE.md": "41de22eafeb09322eeae5e86a6305ea84819552ad3447582d0327cf9e6737ff0",
+    "licenses/domain-list-community-MIT.txt": "b9d84a22870d3f21c91a4c6e410c9cc51d00902f5233ad0c84011479244bf7d2",
+    "licenses/geoip-CC-BY-SA-4.0.txt": "5e436ff8ffbb77d8607220e9bce20c8915d860010feeb6c1ebef5a85688e9b39"
+  },
+  "providers": {
+    "cn/local-domain.mrs": {
+      "behavior": "domain",
+      "bytes": 35747,
+      "entries": 5640,
+      "format": "mrs",
+      "sha256": "c34a456d7457df715485d5ca1599383abaf8ee67dd7d49b48319714308f8a282",
+      "sources": [
+        {
+          "origin": "upstream",
+          "path": "geo/geosite/geolocation-cn.list",
+          "sha256": "b6eee0727bd6073241ed7f401f28b30e0f37141dad759978b75001e5fd9bbbde"
+        },
+        {
+          "origin": "upstream",
+          "path": "geo/geosite/tld-cn.list",
+          "sha256": "9986f4a28ca31e53d500c318e96ac92871d525a3e12d75a7a4c6f69dab1f9e0e"
+        },
+        {
+          "origin": "repository",
+          "path": "data/cn-extra-domain.txt",
+          "sha256": "2ccd7bf647b280d5323bd60777866d1864443abf23d7040e9a09835e1d32bee3"
+        }
+      ]
+    },
+    "cn/local-ip.mrs": {
+      "behavior": "ipcidr",
+      "bytes": 24653,
+      "entries": 5402,
+      "format": "mrs",
+      "sha256": "dc397cd816482fc2e294f8e882dcb7865518adab537f16ffd3a3057ce7ef3604",
+      "sources": [
+        {
+          "origin": "upstream",
+          "path": "geo/geoip/cn.list",
+          "sha256": "c8c0d7ac806521426e5cd9a8d328b354269768e015e4c3c54af6eddb6da408b0"
+        }
+      ]
+    },
+    "common/lan-domain.mrs": {
+      "behavior": "domain",
+      "bytes": 82,
+      "entries": 3,
+      "format": "mrs",
+      "sha256": "d0cfc0a7fdba8a7bf782a213793c7027b01ad83ee5f11f93736193c7e0dabc5c",
+      "sources": [
+        {
+          "origin": "repository",
+          "path": "data/lan-domain.txt",
+          "sha256": "c460888607d6b0416315ae72ff454701fb83fdfef3e7a405bc9e80a7fd6addf5"
+        }
+      ]
+    },
+    "common/lan-ip.mrs": {
+      "behavior": "ipcidr",
+      "bytes": 110,
+      "entries": 8,
+      "format": "mrs",
+      "sha256": "4ec1e01fb9a2c052f653baf6d10b36e3fa153670c1e34ea6f3509f62ba5c53d5",
+      "sources": [
+        {
+          "origin": "repository",
+          "path": "data/lan-ip.txt",
+          "sha256": "8e90a6bd710bc668e67bdc5d9498ce882daccd34373e85ef9ab81cd6967a9f91"
+        }
+      ]
+    },
+    "common/vpn-domain.mrs": {
+      "behavior": "domain",
+      "bytes": 301,
+      "entries": 26,
+      "format": "mrs",
+      "sha256": "abfafa767e6cf4b01aa9d2fed17a026d44f6b5904f8bd7c8d3982c1235be78c6",
+      "sources": [
+        {
+          "origin": "repository",
+          "path": "data/vpn-domain.txt",
+          "sha256": "5aa2a9d393e398185ed72b8568fbf15696a24c7162a3dfc64abb3722314f417d"
+        }
+      ]
+    },
+    "ir/local-domain.mrs": {
+      "behavior": "domain",
+      "bytes": 1706,
+      "entries": 190,
+      "format": "mrs",
+      "sha256": "415e85fc0b2159e68c09d45a7b6ce691acdfb9baac9a998959c037508eb28d35",
+      "sources": [
+        {
+          "origin": "upstream",
+          "path": "geo/geosite/category-ir.list",
+          "sha256": "7a299e2714b986ca2a84fcd1faa3235bb7befb8aad5558de1bb2aafa65baa354"
+        }
+      ]
+    },
+    "ir/local-ip.mrs": {
+      "behavior": "ipcidr",
+      "bytes": 15562,
+      "entries": 2764,
+      "format": "mrs",
+      "sha256": "06c4f96190b1990271739ff1f7ed31bf2cdac684e741ad36135abc324db9596f",
+      "sources": [
+        {
+          "origin": "upstream",
+          "path": "geo/geoip/ir.list",
+          "sha256": "1f686d377dde1f42c7bfe34f0fa690f2659a823820f8eae5359a7a3db8cf83c0"
+        }
+      ]
+    },
+    "ru/local-domain.mrs": {
+      "behavior": "domain",
+      "bytes": 9513,
+      "entries": 1180,
+      "format": "mrs",
+      "sha256": "3dc73fa3600b0e79269f2d2c238f9de788020ddea9b56065f0e668e3a7262f7b",
+      "sources": [
+        {
+          "origin": "upstream",
+          "path": "geo/geosite/category-ru.list",
+          "sha256": "62dc9bbd3ecba6bb62f82d8ffc84120bb661a9f8e308af96403cf4e7f889a3d2"
+        }
+      ]
+    },
+    "ru/local-ip.mrs": {
+      "behavior": "ipcidr",
+      "bytes": 120600,
+      "entries": 25451,
+      "format": "mrs",
+      "sha256": "a03ba765781eadc01cdf63523999eb6c3ecbae393abeba309c2331bf602b2b4f",
+      "sources": [
+        {
+          "origin": "upstream",
+          "path": "geo/geoip/ru.list",
+          "sha256": "b580a009ff8507412b90af78995fd0a95f70766202996332a17e9eb8f3c2e592"
+        }
+      ]
+    }
+  },
+  "revision": "a33153b26d1164fb1d9a89c8a334241a28652442274226d9c3c4cd2f78d903c8",
+  "schema_version": 1,
+  "upstream": {
+    "commit": "153578760b18c9f01ad2e60ec98c59534c88c98e",
+    "ref": "meta",
+    "repository": "https://github.com/MetaCubeX/meta-rules-dat"
+  }
+}
