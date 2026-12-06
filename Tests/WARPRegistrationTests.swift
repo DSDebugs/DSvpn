@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
     static var handler: ((URLRequest) throws -> (Int, Data))?

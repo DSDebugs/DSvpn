@@ -1,6 +1,6 @@
 import XCTest
 import Clash
-@testable import TrashVPN
+@testable import DSVPN
 
 final class WARPConfigurationTests: XCTestCase {
     private func account(_ kind: WARPProtocol) -> WARPAccount {

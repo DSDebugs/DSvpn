@@ -3,7 +3,7 @@ import Foundation
 import NetworkExtension
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private let queue = DispatchQueue(label: "com.leo.TrashVPN.tunnel")
+    private let queue = DispatchQueue(label: AppIdentity.tunnelQueueLabel)
     private var core: ClashBoxService?
     private var platform: CorePlatform?
     private var bridge: PacketFlowBridge?
@@ -41,7 +41,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 physicalDNS = TunnelNetworkSettings.parseSystemDNS(ClashSystemResolverLines())
                 let cachePolicy = preferences.withCachePolicy(from: latest)
                 guard let account = try KeychainAccountStore().load(kind), account.isRegistered,
-                      let cache = try NodeCacheStore().load(for: preferences), cache.isValid(for: account, now: Date(), family: family, settings: cachePolicy),
+                      let cache = try NodeCacheStore().load(for: preferences), cache.canExport(for: account, family: family),
                       cache.results.contains(where: { $0.endpoint == endpoint }) else {
                     throw WARPError.message("注册身份或节点缓存无效，请打开应用自动更新。")
                 }
@@ -93,11 +93,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = try TunnelNetworkSettings.make(endpoint: selected, mtu: Int(options.getMTU()),
             dnsAddress: options.getDNSServerAddress().value, preferences: preferences, systemDNS: physicalDNS)
         let semaphore = DispatchSemaphore(value: 0)
-        var settingsError: Error?
-        setTunnelNetworkSettings(settings) { error in settingsError = error; semaphore.signal() }
-        // Do not abandon an in-flight settings callback and leave a stale route installation.
-        semaphore.wait()
-        if let settingsError { throw settingsError }
+        let resultBox = LockedBox<Error?>(nil)
+        setTunnelNetworkSettings(settings) { error in
+            resultBox.set(error)
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 10) == .success else {
+            throw WARPError.message("应用隧道网络设置超时。")
+        }
+        if let settingsError = resultBox.get() { throw settingsError }
         appliedMTU = Int(options.getMTU())
         tunDNSAddress = try options.getDNSServerAddress().value
         tunOpenCount += 1
@@ -123,7 +127,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func cleanup() {
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
-            VPNWidgetState.reload()
         }
         runtimeState = nil; runningCache = nil; runningConfiguration = ""; tunOpenCount = 0; installedOuterHosts = []
         try? core?.close(); core = nil
@@ -230,14 +233,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = try TunnelNetworkSettings.make(endpoint: endpoint, mtu: appliedMTU, dnsAddress: tunDNSAddress,
             preferences: preferences, systemDNS: physicalDNS, additionalEndpoints: additional)
         let semaphore = DispatchSemaphore(value: 0)
-        var failure: Error?
+        let resultBox = LockedBox<Error?>(nil)
         installedOuterHosts = [] // A failed OS update must force the rollback to reinstall old routes.
-        setTunnelNetworkSettings(settings) { error in failure = error; semaphore.signal() }
-        semaphore.wait()
-        if let failure { throw failure }
+        setTunnelNetworkSettings(settings) { error in
+            resultBox.set(error)
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 10) == .success else {
+            throw WARPError.message("更新隧道路由设置超时。")
+        }
+        if let failure = resultBox.get() { throw failure }
         installedOuterHosts = hosts
     }
 
     override func sleep(completionHandler: @escaping () -> Void) { completionHandler() }
     override func wake() { Diagnostics.record("device wake", process: "tunnel") }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ newValue: T) { lock.lock(); value = newValue; lock.unlock() }
 }

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class MemoryAccounts: AccountStoring, @unchecked Sendable {
     private let lock = NSLock()

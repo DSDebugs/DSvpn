@@ -1,6 +1,6 @@
 import Clash
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class RoutingRulesTests: XCTestCase {
     private func bundle() throws -> URL {

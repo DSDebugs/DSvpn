@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class OptimizationResumeTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_790_000_000)

@@ -1,4 +1,4 @@
-// TrashVPN — en
+// DSVPN — en
 "路由" = "Routing";
 "路由模式" = "Routing mode";
 "分流" = "Split";
@@ -151,10 +151,8 @@
 "恢复测速链路" = "Restoring test connection";
 "所选节点未通过 WARP 连通验证。" = "Selected node failed WARP connectivity verification.";
 "按%1$@要求筛选，按延迟排序" = "Filter by %1$@ and rank by latency";
-"捐赠" = "Donate";
 "探测超时" = "Probe timeout";
 "探测超时应为 1–30 秒。" = "Probe timeout must be 1–30 seconds.";
-"支持 TrashVPN" = "Support TrashVPN";
 "整理优选结果" = "Ranking results";
 "整理候选节点" = "Shortlisting nodes";
 "断开连接" = "Disconnect";
@@ -252,7 +250,6 @@
 "自动选择" = "Automatic";
 "自定义 DNS" = "Custom DNS";
 "自定义 DNS 最多填写 8 个地址。" = "Enter no more than 8 custom DNS addresses.";
-"自愿捐赠，帮助项目持续维护" = "Help keep the project going with a voluntary donation.";
 "节点" = "Nodes";
 "节点导出" = "Export nodes";
 "节点未达到要求" = "Node did not qualify";
@@ -334,3 +331,49 @@
 "延迟测试 · %1$@/%2$@ · %3$@" = "Latency test · %1$@/%2$@ · %3$@";
 "无法建立 VPN 隧道。" = "Could not establish the VPN tunnel.";
 "查看和切换 VPN 连接状态" = "View and switch the VPN connection";
+"诊断" = "Diagnostics";
+
+"已安全连接" = "Protected";
+"点击一键连接" = "Tap to Connect";
+"智能优选 · 秒级连接" = "Smart Routing · Fast Connect";
+"正在智能优选线路…" = "Finding Fastest Node…";
+"智能分流" = "Smart Split";
+"全局代理" = "Global";
+"自动选线" = "Auto Route";
+"最优线路" = "Best";
+"自动守护中" = "Auto Failover Active";
+"选择线路" = "Select Node";
+"自动选择最优线路（推荐）" = "Auto Select Best (Recommended)";
+"正在智能优选最快线路…" = "Finding fastest nodes…";
+"暂无可用线路，请点击右上角刷新" = "No nodes yet. Tap Refresh.";
+"可用线路" = "Available Nodes";
+"刷新" = "Refresh";
+"连接" = "Connection";
+"自动推荐" = "Auto (Recommended)";
+"断流自动切换线路" = "Auto Failover on Drop";
+"通用" = "General";
+"分流规则" = "Routing Rules";
+"规则状态" = "Rule Status";
+"已最新" = "Up to date";
+"更新" = "Update";
+"更多" = "More";
+"高级选项" = "Advanced";
+"DNS、MTU、节点导出与连接诊断" = "DNS, MTU, Node Export & Diagnostics";
+"网络与 DNS" = "Network & DNS";
+"MTU 填 0 使用自动值 (1280)；每行一个 DNS，最多 8 个。" = "Set MTU to 0 for Auto (1280); one DNS per line, up to 8.";
+"节点缓存" = "Node Cache";
+"立即重新优选" = "Re-optimize Now";
+"停止优选" = "Stop Optimization";
+"工具" = "Tools";
+"导出节点配置" = "Export Nodes";
+"可复制本地缓存中的 %1$@ 个节点。" = "Copy %1$@ cached nodes.";
+"应用隧道网络设置超时。" = "Timed out applying tunnel network settings.";
+"更新隧道路由设置超时。" = "Timed out updating tunnel routes.";
+"作者" = "Author";
+"当前线路已断开，请重新连接。" = "Connection dropped. Please reconnect.";
+"超时" = "Timeout";
+"重置设备身份" = "Reset Device Identity";
+"取消" = "Cancel";
+"确认重置" = "Reset";
+"将清除当前 WARP 注册私钥与本地节点缓存，并重新注册新身份。" = "This will clear your current WARP private key and cached nodes, then register a fresh identity.";
+"已重置设备身份，正在重新准备线路" = "Identity reset. Preparing nodes…";

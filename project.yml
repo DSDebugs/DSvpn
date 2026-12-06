@@ -1,16 +1,15 @@
-name: TrashVPN
+name: DSVPN
 options:
-  bundleIdPrefix: com.leo
+  bundleIdPrefix: com.DSVPN
   deploymentTarget:
-    iOS: '15.0'
+    iOS: '26.0'
   createIntermediateGroups: true
   developmentLanguage: zh-Hans
 settings:
   base:
-    DEVELOPMENT_TEAM: 4LQT8WXV3K
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 1.0.1
-    CURRENT_PROJECT_VERSION: 10029
+    MARKETING_VERSION: 1.1.0
+    CURRENT_PROJECT_VERSION: 10030
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -21,7 +20,7 @@ settingGroups:
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: false
     SUPPORTED_PLATFORMS: [iphoneos, iphonesimulator]
 targets:
-  TrashVPN:
+  DSVPN:
     type: application
     platform: iOS
     sources:
@@ -38,18 +37,13 @@ targets:
       - path: Localizations
         buildPhase: resources
       - path: Shared
-      - path: Widget/ToggleVPNIntent.swift
       - path: Vendor/ClashAdapter/ProviderLifecycle.swift
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: TrashVPN
+        CFBundleDisplayName: DSVPN
         CFBundleLocalizations: [zh-Hans, en, zh-Hant, fa]
-        WARPKeychainGroup: $(AppIdentifierPrefix)com.leo.TrashVPN.shared
-        WARPLegacyKeychainGroup: $(AppIdentifierPrefix)com.leo.TrashVPN
-        CFBundleURLTypes:
-          - CFBundleURLName: com.leo.TrashVPN
-            CFBundleURLSchemes: [trashvpn]
+        WARPKeychainGroup: $(AppIdentifierPrefix)com.DSVPN.app.shared
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
@@ -57,51 +51,22 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: false
+        LSSupportsOpeningDocumentsInPlace: false
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:
       groups: [iOSPlatforms]
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.leo.TrashVPN
+        PRODUCT_BUNDLE_IDENTIFIER: com.DSVPN.app
         CODE_SIGN_ENTITLEMENTS: App/App.entitlements
-        ASSETCATALOG_COMPILER_APPICON_NAME: icon
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       - target: Clash
         embed: true
       - target: PacketTunnel
         embed: true
-      - target: TrashVPNWidget
-        embed: true
-  TrashVPNWidget:
-    type: app-extension
-    platform: iOS
-    sources:
-      - path: Widget
-        excludes: ['*.entitlements']
-      - path: App/ConnectionPowerButton.swift
-      - path: Shared/LocalizedText.swift
-      - path: Shared/VPNWidgetState.swift
-      - path: Localizations
-        buildPhase: resources
-    info:
-      path: Widget/Info.plist
-      properties:
-        CFBundleDisplayName: TrashVPN
-        CFBundleLocalizations: [zh-Hans, en, zh-Hant, fa]
-        CFBundleShortVersionString: $(MARKETING_VERSION)
-        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.widgetkit-extension
-    settings:
-      groups: [iOSPlatforms]
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.leo.TrashVPN.Widget
-        APPLICATION_EXTENSION_API_ONLY: true
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) VPN_WIDGET_EXTENSION"
-        CODE_SIGN_ENTITLEMENTS: Widget/Widget.entitlements
   Clash:
     type: framework
     platform: iOS
@@ -110,7 +75,7 @@ targets:
     settings:
       groups: [iOSPlatforms]
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.leo.TrashVPN.core
+        PRODUCT_BUNDLE_IDENTIFIER: com.DSVPN.app.core
         DEFINES_MODULE: true
         MODULEMAP_FILE: Core/module.modulemap
         SKIP_INSTALL: true
@@ -152,9 +117,9 @@ targets:
     info:
       path: PacketTunnel/Info.plist
       properties:
-        CFBundleDisplayName: TrashVPN
+        CFBundleDisplayName: DSVPN
         CFBundleLocalizations: [zh-Hans, en, zh-Hant, fa]
-        WARPKeychainGroup: $(AppIdentifierPrefix)com.leo.TrashVPN.shared
+        WARPKeychainGroup: $(AppIdentifierPrefix)com.DSVPN.app.shared
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -163,39 +128,27 @@ targets:
     settings:
       groups: [iOSPlatforms]
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.leo.TrashVPN.PacketTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.DSVPN.app.PacketTunnel
         CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
         APPLICATION_EXTENSION_API_ONLY: true
         LD_RUNPATH_SEARCH_PATHS: ['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']
     dependencies:
       - target: Clash
         embed: false
-  TrashVPNTests:
+  DSVPNTests:
     type: bundle.unit-test
     platform: iOS
     sources: [Tests]
     dependencies:
-      - target: TrashVPN
-    settings:
-      groups: [iOSPlatforms]
-      base:
-        GENERATE_INFOPLIST_FILE: true
-  TrashVPNUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: UITests
-        excludes: [WARPDeviceTests.swift, NewProtocolDeviceTests.swift, Stage2DeviceTests.swift, IPv6DeviceTests.swift]
-    dependencies:
-      - target: TrashVPN
+      - target: DSVPN
     settings:
       groups: [iOSPlatforms]
       base:
         GENERATE_INFOPLIST_FILE: true
 schemes:
-  TrashVPN:
+  DSVPN:
     build:
       targets:
-        TrashVPN: all
+        DSVPN: all
     test:
-      targets: [TrashVPNTests, TrashVPNUITests]
+      targets: [DSVPNTests]

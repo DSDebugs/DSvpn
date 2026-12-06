@@ -1,7 +1,7 @@
 import Clash
 import Foundation
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class NodeExportTests: XCTestCase {
     private let date = Date(timeIntervalSince1970: 1_790_000_000)

@@ -2,7 +2,7 @@ import Clash
 import Foundation
 import NetworkExtension
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class SettingsTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)
@@ -84,7 +84,7 @@ final class SettingsTests: XCTestCase {
         var settings = UserSettings()
         XCTAssertFalse(settings.autoConnectAfterOptimization)
         XCTAssertFalse(try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8)).autoConnectAfterOptimization)
-        XCTAssertEqual(settings.cacheDays, 1)
+        XCTAssertEqual(settings.cacheDays, UserSettings.defaultCacheDays)
         XCTAssertFalse(settings.cacheNeverExpires)
         XCTAssertEqual(settings.cacheLifetime, 86_400)
         settings.cacheDays = 13
@@ -256,18 +256,6 @@ final class SettingsTests: XCTestCase {
         }
     }
 
-    func testAboutAndDonationBrowserDestinations() {
-        let expected: [ProjectLink: String] = [
-            .website: "https://itmanager.top", .github: "https://github.com/FuckGFWall/trashvpn-ios",
-            .telegram: "https://t.me/+eJ2kUZ3kUJ9jZmNl", .youtube: "https://www.youtube.com/@TrashVPN",
-            .x: "https://x.com/trashvpn", .donate: "https://itmanager.top/donate.html"]
-        XCTAssertEqual(ProjectLink.community.count, 5)
-        XCTAssertFalse(ProjectLink.community.contains(.donate))
-        for link in ProjectLink.allCases {
-            XCTAssertEqual(link.url.absoluteString, expected[link])
-            XCTAssertEqual(link.url.scheme, "https")
-        }
-    }
 
     func testFirstLaunchPinsSystemLanguageAndMigratesLegacySystemChoice() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

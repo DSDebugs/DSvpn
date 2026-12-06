@@ -2,7 +2,7 @@ import Clash
 import Foundation
 import NetworkExtension
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class IPv6Tests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_790_000_000)

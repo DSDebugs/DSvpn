@@ -1,0 +1,55 @@
+name: Build DSVPN Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Cache Clash.xcframework download
+        uses: actions/cache@v4
+        with:
+          path: Downloads/Clash.xcframework.zip
+          key: clash-xcframework-v1.19.33-clash.4-914516ee009606cf
+
+      - name: Bootstrap SDK & Generate Xcode Project
+        run: bash Scripts/bootstrap.sh
+
+      - name: Build Unsigned Release App
+        run: |
+          xcodebuild \
+            -project DSVPN.xcodeproj \
+            -scheme DSVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DSVPN.app"
+          test -d "$APP_PATH"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qry DSVPN-unsigned.ipa Payload)
+          ls -lh build/DSVPN-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSVPN-unsigned-ipa
+          path: build/DSVPN-unsigned.ipa
+          if-no-files-found: error

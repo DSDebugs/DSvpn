@@ -1,7 +1,7 @@
 import Foundation
 import NetworkExtension
 import XCTest
-@testable import TrashVPN
+@testable import DSVPN
 
 final class NodeMeasurementTests: XCTestCase {
     private func account() -> WARPAccount {
@@ -60,27 +60,6 @@ final class NodeMeasurementTests: XCTestCase {
         XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[0])
     }
 
-    func testWidgetNeedsVerifiedSessionMatchingTheRunningTunnel() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
-
-        let runtime = ActiveTunnelState(sessionID: UUID(), startedAt: Date(), endpoint: WARPEndpoint.fixtures[0],
-                                        settings: UserSettings().forProtocol(.wg), automatic: true)
-        let store = ActiveTunnelStore(root: root)
-        try store.save(runtime)
-        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
-
-        let verified = root.appendingPathComponent("widget-verified-session")
-        try Data(UUID().uuidString.utf8).write(to: verified)
-        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
-
-        try Data(runtime.sessionID.uuidString.utf8).write(to: verified)
-        XCTAssertTrue(VPNWidgetState.isConnected(in: root))
-        try store.remove(sessionID: runtime.sessionID)
-        XCTAssertFalse(VPNWidgetState.isConnected(in: root))
-    }
 
     func testPlanChangesWithRegistrationAndReadyHasNoCounter() {
         let full = PreparationProgress.plan(existing: nil)

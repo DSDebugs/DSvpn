@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>TrashVPN</string>
+	<string>DSVPN</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -28,7 +28,7 @@
 		<string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
 	</dict>
 	<key>WARPKeychainGroup</key>
-	<string>$(AppIdentifierPrefix)com.leo.TrashVPN.shared</string>
+	<string>$(AppIdentifierPrefix)com.DSVPN.app.shared</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>zh-Hans</string>
