@@ -2,10 +2,13 @@ import SwiftUI
 
 struct ContentView: View {
     var model: VPNModel
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var routingSwitchNamespace
     @State private var path: [Destination] = []
     @State private var showingNodePicker = false
     private enum Destination: Hashable { case settings }
     private var showSettings: Bool { !path.isEmpty }
+    private var isDark: Bool { colorScheme == .dark }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
@@ -16,41 +19,62 @@ struct ContentView: View {
     }
 
     private var home: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 24)
+        ZStack {
+            // Base adaptive system background + subtle ambient aurora glow when connected
+            Color(.systemGroupedBackground)
+                .ignoresSafeArea()
 
-            // Center focal area: Power Button + Status + Liquid Glass Location Pill
-            VStack(spacing: 20) {
-                Button {
-                    if model.active { model.disconnect() } else { Task { await model.connect() } }
-                } label: {
-                    ConnectionPowerButton(status: model.displayedVPNStatus, diameter: 152)
-                        .id(model.hasLoadedVPNStatus)
-                        .opacity(model.hasLoadedVPNStatus ? 1 : 0)
-                }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityLabel(t(model.active ? "断开连接" : "连接 WARP"))
-                .accessibilityValue(t(LocalizedText(model.statusLabel)))
-                .accessibilityIdentifier("connectButton")
-                .disabled(model.switching || model.disconnectingForOptimization || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
-                .sensoryFeedback(.impact(weight: .medium), trigger: model.active)
-                .sensoryFeedback(.success, trigger: model.connected)
-
-                statusBlock
+            if model.connected {
+                RadialGradient(
+                    colors: [
+                        DSTheme.emerald.opacity(isDark ? 0.20 : 0.11),
+                        DSTheme.sapphire.opacity(isDark ? 0.10 : 0.06),
+                        .clear
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.28),
+                    startRadius: 20,
+                    endRadius: 340
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
-            .padding(.horizontal, 24)
 
-            Spacer(minLength: 24)
+            VStack(spacing: 0) {
+                Spacer(minLength: 20)
 
-            // Bottom floating iOS 26 Liquid Glass control bar
-            bottomControlBar
+                // Center stage: Sculpted Power Button + Status + Location Badge
+                VStack(spacing: 18) {
+                    Button {
+                        if model.active { model.disconnect() } else { Task { await model.connect() } }
+                    } label: {
+                        ConnectionPowerButton(status: model.displayedVPNStatus, diameter: 152)
+                            .id(model.hasLoadedVPNStatus)
+                            .opacity(model.hasLoadedVPNStatus ? 1 : 0)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel(t(model.active ? "断开连接" : "连接 WARP"))
+                    .accessibilityValue(t(LocalizedText(model.statusLabel)))
+                    .accessibilityIdentifier("connectButton")
+                    .disabled(model.switching || model.disconnectingForOptimization || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
+                    .sensoryFeedback(.impact(weight: .medium), trigger: model.active)
+                    .sensoryFeedback(.success, trigger: model.connected)
+
+                    statusBlock
+                }
                 .padding(.horizontal, 24)
-                .padding(.bottom, 28)
+
+                Spacer(minLength: 24)
+
+                // Anchored Bottom Dock Panel (Option 3: Zero popup menu, inline pill switch + node picker row)
+                bottomDockCard
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 26)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .animation(.easeInOut(duration: 0.35), value: model.connected)
         .id(model.settings.language)
         .disabled(model.preparingApp || model.authorizingVPN)
         .navigationBarTitleDisplayMode(.inline)
@@ -64,7 +88,10 @@ struct ContentView: View {
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                         .foregroundStyle(model.connected ? DSTheme.sapphire : Color.primary)
                 }
+                .fixedSize()
             }
+            .sharedBackgroundVisibility(.hidden)
+
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     path.append(.settings)
@@ -72,6 +99,7 @@ struct ContentView: View {
                     Image(systemName: "gearshape")
                         .foregroundStyle(.primary)
                 }
+                .tint(.primary)
                 .disabled(model.preparingApp || model.authorizingVPN)
                 .accessibilityLabel(t("设置"))
                 .accessibilityIdentifier("settingsButton")
@@ -102,7 +130,7 @@ struct ContentView: View {
             if model.connected {
                 Text(t("已安全连接"))
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(DSTheme.emerald)
+                    .foregroundStyle(isDark ? DSTheme.cyan : DSTheme.emerald)
                     .accessibilityIdentifier("homeConnectionStatus")
 
                 HStack(spacing: 8) {
@@ -128,7 +156,18 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .glassEffect(.regular, in: .capsule)
+                .background(
+                    Capsule()
+                        .fill(isDark ? DSTheme.cyan.opacity(0.14) : Color(.secondarySystemGroupedBackground))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isDark ? DSTheme.cyan.opacity(0.28) : Color.black.opacity(0.06),
+                            lineWidth: 1
+                        )
+                )
+                .shadow(color: Color.black.opacity(isDark ? 0 : 0.05), radius: 8, y: 3)
                 .accessibilityIdentifier("connectionLocation")
 
                 if model.settings.autoFailover && model.displayAutomatic {
@@ -168,63 +207,109 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: model.connected)
     }
 
-    private var bottomControlBar: some View {
-        HStack(spacing: 0) {
-            Menu {
-                ForEach(RoutingMode.allCases) { mode in
-                    Button { model.selectRoutingMode(mode) } label: {
-                        if mode == model.settings.routing.mode {
-                            Label(t(mode.label), systemImage: "checkmark")
-                        } else {
-                            Text(t(mode.label))
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(model.settings.routing.mode == .split ? t("智能分流") : t("全局代理"))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .contentShape(Rectangle())
+    private var bottomDockCard: some View {
+        VStack(spacing: 0) {
+            // Row 1: 路由模式 + 内嵌一键滑块 [ 智能分流 | 全局 ]
+            HStack(spacing: 12) {
+                Text(t("路由模式"))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                inlineRoutingToggle
             }
-            .disabled(!model.canChangeProtocol)
-            .accessibilityIdentifier("homeRoutingPicker")
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
 
             Divider()
-                .frame(height: 22)
+                .padding(.horizontal, 18)
 
+            // Row 2: 当前线路 + 跳转半屏选线
             Button {
                 showingNodePicker = true
             } label: {
-                HStack(spacing: 5) {
-                    Text(nodeSummaryLabel)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Text(t("当前线路"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Text(nodeSummaryLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 15)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("nodePickerButton")
         }
-        .padding(.horizontal, 8)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .frame(maxWidth: 340)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(
+                    isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.06), radius: 16, y: 6)
+        .frame(maxWidth: 420)
+    }
+
+    private var inlineRoutingToggle: some View {
+        HStack(spacing: 2) {
+            routingSegment(mode: .split, title: t("智能分流"))
+            routingSegment(mode: .global, title: t("全局"))
+        }
+        .padding(3)
+        .background(
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.08) : Color(.tertiarySystemFill))
+        )
+        .disabled(!model.canChangeProtocol)
+        .opacity(model.canChangeProtocol ? 1 : 0.55)
+        .accessibilityIdentifier("homeRoutingPicker")
+    }
+
+    private func routingSegment(mode: RoutingMode, title: String) -> some View {
+        let selected = model.settings.routing.mode == mode
+        return Button {
+            guard model.settings.routing.mode != mode else { return }
+            withAnimation(.snappy(duration: 0.25)) {
+                model.selectRoutingMode(mode)
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.18) : Color.white)
+                            .shadow(color: Color.black.opacity(isDark ? 0 : 0.08), radius: 3, y: 1)
+                            .matchedGeometryEffect(id: "routingSelectionPill", in: routingSwitchNamespace)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: model.settings.routing.mode)
     }
 
     private var nodeSummaryLabel: String {

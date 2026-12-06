@@ -102,9 +102,11 @@ struct SettingsView: View {
                         .accessibilityIdentifier("downloadRoutingRules")
                     }
                     if let update = model.routingUpdateProgress {
+                        let isError = update.title.key.hasPrefix("更新失败") || update.title.key.hasPrefix("路由切换失败")
                         Text(t(update.title))
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isError ? Color.orange : Color.secondary)
+                            .padding(.top, 2)
                             .accessibilityIdentifier("routingDownloadStatus")
                         if model.routingDownloading {
                             if let fraction = update.fraction {

@@ -142,8 +142,8 @@ struct WARPEndpoint: Identifiable, Codable, Equatable, Sendable {
 }
 
 enum WARPConfiguration {
-    static let group = AppIdentity.appGroup
-    static let providerID = AppIdentity.providerID
+    static var group: String { AppIdentity.effectiveAppGroup }
+    static var providerID: String { AppIdentity.effectiveProviderID }
     static let testURL = "https://cp.cloudflare.com/generate_204"
     #if DEBUG
     static let peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="

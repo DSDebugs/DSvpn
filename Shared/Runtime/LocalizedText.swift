@@ -28,10 +28,10 @@ enum AppLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
     var isRightToLeft: Bool { resolved == .persian }
     // Shared with the provider so its user-visible errors follow the app's language.
     static var current: Self {
-        (UserDefaults(suiteName: AppIdentity.appGroup)?.string(forKey: "appLanguage").flatMap(Self.init(rawValue:)) ?? .system).resolved
+        (UserDefaults(suiteName: AppIdentity.effectiveAppGroup)?.string(forKey: "appLanguage").flatMap(Self.init(rawValue:)) ?? .system).resolved
     }
     func persistSelection() {
-        UserDefaults(suiteName: AppIdentity.appGroup)?.set(rawValue, forKey: "appLanguage")
+        UserDefaults(suiteName: AppIdentity.effectiveAppGroup)?.set(rawValue, forKey: "appLanguage")
     }
     var bundle: Bundle {
         guard let path = Bundle.main.path(forResource: resolved.rawValue, ofType: "lproj"), let bundle = Bundle(path: path) else { return .main }

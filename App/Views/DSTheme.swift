@@ -1,9 +1,15 @@
 import SwiftUI
+import UIKit
 
 enum DSTheme {
-    static let sapphire = Color(red: 0.0, green: 0.48, blue: 1.0)
-    static let cyan = Color(red: 0.02, green: 0.71, blue: 0.83)
-    static let emerald = Color(red: 0.06, green: 0.73, blue: 0.51)
+    /// Adapts automatically: #007AFF in Light Mode, brighter #0A84FF in Dark Mode for crisp OLED contrast.
+    static let sapphire = Color(UIColor.systemBlue)
+    static let cyan = Color(UIColor.systemCyan)
+    static let emerald = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.18, green: 0.83, blue: 0.58, alpha: 1)
+            : UIColor(red: 0.06, green: 0.73, blue: 0.51, alpha: 1)
+    })
 
     static let connectedGradient = LinearGradient(
         colors: [sapphire, cyan, emerald],

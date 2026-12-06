@@ -196,9 +196,12 @@ struct AdvancedSettingsView: View {
                     )) { $0.label }
                     .accessibilityIdentifier("exportFormatMenu")
 
+                    Divider().frame(height: 18)
+
                     Button(t(exportCopied ? "已复制" : "复制")) { copyNodes() }
                         .buttonStyle(.borderless)
-                        .foregroundStyle(DSTheme.sapphire)
+                        .foregroundStyle(exportCount == 0 ? Color.secondary : DSTheme.sapphire)
+                        .opacity(exportCount == 0 ? 0.5 : 1)
                         .disabled(exportCount == 0)
                         .accessibilityIdentifier("copyNodesButton")
                 }
@@ -214,7 +217,9 @@ struct AdvancedSettingsView: View {
                     confirmingResetIdentity = true
                 } label: {
                     Label(t("重置设备身份"), systemImage: "arrow.counterclockwise")
+                        .foregroundStyle(.red)
                 }
+                .tint(.red)
                 .disabled(model.switching || model.measuring)
                 .accessibilityIdentifier("resetIdentityButton")
             } header: {

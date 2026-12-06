@@ -75,47 +75,99 @@ protocol AccountStoring: Sendable {
 }
 
 struct KeychainAccountStore: AccountStoring {
-    private func query(_ kind: WARPProtocol) throws -> [String: Any] {
-        guard let group = Bundle.main.object(forInfoDictionaryKey: "WARPKeychainGroup") as? String,
-              !group.contains("$("), !group.isEmpty else { throw WARPError.message("共享钥匙串签名配置缺失。") }
-        return [kSecClass as String: kSecClassGenericPassword,
+    private func keychainQuery(_ kind: WARPProtocol) -> [String: Any]? {
+        guard let group = AppIdentity.effectiveKeychainGroup else { return nil }
+        return [
+            kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: AppIdentity.keychainService,
-            kSecAttrAccount as String: kind.rawValue, kSecAttrAccessGroup as String: group]
+            kSecAttrAccount as String: kind.rawValue,
+            kSecAttrAccessGroup as String: group
+        ]
     }
 
-    func load(_ kind: WARPProtocol) throws -> WARPAccount? {
-        var request = try query(kind)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else {
-            throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
-        }
+    private func fallbackDirectory() throws -> URL {
+        let dir = try WARPConfiguration.container().appendingPathComponent("warp-accounts", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication, .posixPermissions: 0o700]
+        )
+        return dir
+    }
+
+    private func fallbackURL(_ kind: WARPProtocol) throws -> URL {
+        try fallbackDirectory().appendingPathComponent("\(kind.rawValue).json")
+    }
+
+    private func loadFromFallback(_ kind: WARPProtocol) throws -> WARPAccount? {
+        let url = try fallbackURL(kind)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
         let account = try JSONDecoder().decode(WARPAccount.self, from: data)
         guard account.kind == kind else { throw WARPError.message("注册身份的协议不匹配。") }
         return account
     }
 
-    func save(_ account: WARPAccount) throws {
-        let request = try query(account.kind)
-        let attributes: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(account),
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+    private func saveToFallback(_ account: WARPAccount) throws {
+        let url = try fallbackURL(account.kind)
+        let data = try JSONEncoder().encode(account)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func load(_ kind: WARPProtocol) throws -> WARPAccount? {
+        if var request = keychainQuery(kind) {
+            request[kSecReturnData as String] = true
+            request[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(request as CFDictionary, &item)
+            if status == errSecSuccess, let data = item as? Data {
+                let account = try JSONDecoder().decode(WARPAccount.self, from: data)
+                guard account.kind == kind else { throw WARPError.message("注册身份的协议不匹配。") }
+                return account
+            }
+            if status != errSecItemNotFound && status != errSecMissingEntitlement {
+                throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
+            }
         }
-        guard status == errSecSuccess else { throw WARPError.message("无法保存注册身份（钥匙串 \(status)）。") }
+        return try loadFromFallback(kind)
+    }
+
+    func save(_ account: WARPAccount) throws {
+        let encoded = try JSONEncoder().encode(account)
+        if let request = keychainQuery(account.kind) {
+            let attributes: [String: Any] = [
+                kSecValueData as String: encoded,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+            }
+            if status == errSecSuccess {
+                // Keep fallback clean if keychain succeeded.
+                if let url = try? fallbackURL(account.kind) { try? FileManager.default.removeItem(at: url) }
+                return
+            }
+            if status != errSecMissingEntitlement {
+                throw WARPError.message("无法保存注册身份（钥匙串 \(status)）。")
+            }
+        }
+        // Self-signed IPA without matching keychain-access-groups: persist safely in App Group container.
+        try saveToFallback(account)
     }
 
     func deleteAll() throws {
         for kind in WARPProtocol.allCases {
-            let request = try query(kind)
-            let status = SecItemDelete(request as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw WARPError.message("无法清除注册身份（钥匙串 \(status)）。")
+            if let request = keychainQuery(kind) {
+                let status = SecItemDelete(request as CFDictionary)
+                if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement {
+                    throw WARPError.message("无法清除注册身份（钥匙串 \(status)）。")
+                }
             }
+        }
+        if let dir = try? WARPConfiguration.container().appendingPathComponent("warp-accounts", isDirectory: true) {
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 }
