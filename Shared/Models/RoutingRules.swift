@@ -133,7 +133,7 @@ struct RoutingRuleStore: Sendable {
     private var bundled: URL? { Bundle.main.url(forResource: "BundledRoutingRules", withExtension: nil) }
 
     private func directory(_ region: RoutingRegion) throws -> URL {
-        try (home ?? CoreRuntime.directory(isExtension: true).appendingPathComponent("working", isDirectory: true))
+        try (home ?? WARPConfiguration.container().appendingPathComponent("t", isDirectory: true).appendingPathComponent("working", isDirectory: true))
             .appendingPathComponent("routing", isDirectory: true).appendingPathComponent(region.rawValue, isDirectory: true)
     }
 
