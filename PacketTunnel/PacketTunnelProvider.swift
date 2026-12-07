@@ -20,12 +20,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var runningConfiguration = ""
     private let runtimeStore = ActiveTunnelStore()
     private let routingStore = RoutingRuleStore()
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var memoryGuardTimer: DispatchSourceTimer?
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { [self] in
             do {
                 signal(SIGPIPE, SIG_IGN)
-                Diagnostics.reset("tunnel")
+                Diagnostics.rotatePreservingTail("tunnel", maxLines: 40)
                 guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
                       let endpoint = WARPEndpoint.fromProviderConfiguration(config),
                       let family = IPAddressFamily(rawValue: config["family"] as? String ?? "ipv4") else {
@@ -78,7 +80,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 try runtimeStore.save(state)
                 runtimeState = state
                 runningCache = cache
-                Diagnostics.record("tunnel started core=\(ClashVersion())", process: "tunnel")
+                startMemoryGuards()
+                Diagnostics.record("tunnel started core=\(ClashVersion()) rss=\(ClashMemoryFootprint() / 1_048_576)MiB", process: "tunnel")
                 completionHandler(nil)
             } catch {
                 cleanup()
@@ -106,7 +109,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         tunDNSAddress = try options.getDNSServerAddress().value
         tunOpenCount += 1
         installedOuterHosts = [selected.transportEndpoint.host]
-        let made = PacketFlowBridge(packetFlow: packetFlow, maxPendingPackets: 128, maxPendingBytes: 256 * 1024,
+        let made = PacketFlowBridge(packetFlow: packetFlow, maxPendingPackets: 64, maxPendingBytes: 128 * 1024,
             logLine: { Diagnostics.record($0, process: "tunnel") }) { [weak self] error in
                 self?.cancelTunnelWithError(error)
             }
@@ -124,7 +127,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private func startMemoryGuards() {
+        stopMemoryGuards()
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        pressure.setEventHandler { [weak self] in
+            guard self != nil else { return }
+            let event = pressure.data
+            let level = event.contains(.critical) ? "critical" : "warning"
+            let beforeMB = ClashMemoryFootprint() / 1_048_576
+            ClashFreeMemory()
+            let afterMB = ClashMemoryFootprint() / 1_048_576
+            Diagnostics.record("memory pressure (\(level)) rss=\(beforeMB)MiB -> \(afterMB)MiB", process: "tunnel")
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.core != nil else { return }
+            let bytes = ClashMemoryFootprint()
+            if bytes >= 28 * 1_048_576 {
+                let beforeMB = bytes / 1_048_576
+                ClashFreeMemory()
+                let afterMB = ClashMemoryFootprint() / 1_048_576
+                Diagnostics.record("memory guard high-water rss=\(beforeMB)MiB -> \(afterMB)MiB", process: "tunnel")
+            }
+        }
+        timer.resume()
+        memoryGuardTimer = timer
+    }
+
+    private func stopMemoryGuards() {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        memoryGuardTimer?.cancel()
+        memoryGuardTimer = nil
+    }
+
     private func cleanup() {
+        stopMemoryGuards()
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
         }

@@ -2,6 +2,9 @@ import Foundation
 
 struct NodeMeasurement: Codable, Equatable, Sendable {
     var latencyMS: Int?
+    var exitCountry: String? = nil
+    var exitColo: String? = nil
+    var exitIP: String? = nil
 }
 
 struct NodeMeasurementStore {

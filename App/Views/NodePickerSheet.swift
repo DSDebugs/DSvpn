@@ -257,8 +257,7 @@ struct NodePickerSheet: View {
         let isActiveAuto = model.displayAutomatic && model.automaticEndpoint == endpoint
         let isActive = isSelected || isActiveAuto
         let isSwitchingThis = model.switching && model.switchingTargetID == endpoint.id
-        let knownLocation = (model.connected && model.displaySelected == endpoint ? model.connectionLocation : nil)
-            ?? model.nodeLocations[endpoint.id]
+        let knownLocation = model.location(for: endpoint)
         let probeSpeed = model.probeResult(for: endpoint)?.speedMbps
 
         return Button {
@@ -310,6 +309,13 @@ struct NodePickerSheet: View {
                         }
                     }
                     .lineLimit(1)
+
+                    if let ip = knownLocation?.ip, !ip.isEmpty {
+                        Text("\(t("出口 IP")) \(ip)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 8)

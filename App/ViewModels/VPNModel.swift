@@ -588,7 +588,13 @@ final class VPNModel {
 
     private func syncConnectionLatency() {
         guard let cache, let connectionLatency, cache.results.contains(where: { $0.endpoint == selected }) else { return }
-        measurements[selected.id] = NodeMeasurement(latencyMS: connectionLatency)
+        let existing = measurements[selected.id]
+        measurements[selected.id] = NodeMeasurement(
+            latencyMS: connectionLatency,
+            exitCountry: connectionLocation?.country ?? existing?.exitCountry,
+            exitColo: connectionLocation?.colo ?? existing?.exitColo,
+            exitIP: connectionLocation?.ip ?? existing?.exitIP
+        )
         do { try NodeMeasurementStore().save(measurements, for: cache) }
         catch { Diagnostics.record("could not save connected node latency: \(error.localizedDescription)", process: "app") }
     }
@@ -662,6 +668,7 @@ final class VPNModel {
                         testingNodeIDs = [endpoint.id]
                         message = "延迟测试 · \(index + 1)/\(cached.results.count) · \(nodeName(endpoint))"
                         var delay = -1
+                        var observedLocation: ConnectionLocation?
                         do {
                             if selected != endpoint {
                                 clearConnectionVerification()
@@ -669,18 +676,19 @@ final class VPNModel {
                             }
                             let trace = try await verifyCurrentTunnel()
                             delay = trace.milliseconds
+                            observedLocation = trace.location
                             markConnected(trace)
                         } catch {
                             try Task.checkCancellation()
                             clearConnectionVerification()
                             Diagnostics.record("cached latency \(endpoint.id) failed: \(error.localizedDescription)", process: "app")
                         }
-                        try recordLatency(endpoint: endpoint, delay: delay, cache: cached)
+                        try recordLatency(endpoint: endpoint, delay: delay, location: observedLocation, cache: cached)
                     }
                 } else {
                     try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
                         started: { wave in await self.showLatencyWave(wave) },
-                        measured: { endpoint, delay in try await self.recordLatency(endpoint: endpoint, delay: delay, cache: cached) })
+                        measured: { endpoint, delay, location in try await self.recordLatency(endpoint: endpoint, delay: delay, location: location, cache: cached) })
                 }
                 message = "延迟测试完成"
             } catch {
@@ -709,12 +717,35 @@ final class VPNModel {
         testingNodeIDs = Set(endpoints.map(\.id))
         message = "延迟测试"
     }
-    private func recordLatency(endpoint: WARPEndpoint, delay: Int, cache: NodeCache) throws {
+    private func recordLatency(endpoint: WARPEndpoint, delay: Int, location: ConnectionLocation? = nil, cache: NodeCache) throws {
         try Task.checkCancellation()
         testingNodeIDs.remove(endpoint.id)
-        measurements[endpoint.id] = NodeMeasurement(latencyMS: delay)
+        if let location { nodeLocations[endpoint.id] = location }
+        let existing = measurements[endpoint.id]
+        measurements[endpoint.id] = NodeMeasurement(
+            latencyMS: delay,
+            exitCountry: location?.country ?? existing?.exitCountry,
+            exitColo: location?.colo ?? existing?.exitColo,
+            exitIP: location?.ip ?? existing?.exitIP
+        )
         try NodeMeasurementStore().save(measurements, for: cache)
         Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
+    }
+
+    func location(for endpoint: WARPEndpoint) -> ConnectionLocation? {
+        if connected && displaySelected == endpoint, let connectionLocation {
+            return connectionLocation
+        }
+        if let live = nodeLocations[endpoint.id] {
+            return live
+        }
+        if let m = measurements[endpoint.id], let country = m.exitCountry, let colo = m.exitColo {
+            return ConnectionLocation(country: country, colo: colo, ip: m.exitIP)
+        }
+        if let pr = probeResult(for: endpoint), let country = pr.exitCountry, let colo = pr.exitColo {
+            return ConnectionLocation(country: country, colo: colo, ip: pr.exitIP)
+        }
+        return nil
     }
 
     func cachedExportCount(kind: WARPProtocol, family: IPAddressFamily) throws -> Int {

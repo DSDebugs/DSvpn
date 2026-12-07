@@ -9,81 +9,40 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            // Section 1: 连接
+            // Section 1: 通用
             Section {
-                choiceMenu("路由模式", choices: RoutingMode.allCases, selection: setting(\.routing.mode)) {
-                    $0 == .split ? t("智能分流") : t("全局代理")
-                }
-                .disabled(!model.canChangeProtocol)
-                .accessibilityIdentifier("routingModePicker")
-
-                choiceMenu("连接协议", choices: UserSettings.ProtocolPreference.allCases, selection: Binding(
-                    get: { model.settings.protocolPreference },
-                    set: { pref in model.selectProtocolPreference(pref) }
-                )) { pref in
-                    pref == .auto ? t("自动推荐") : pref.label
-                }
-                .disabled(!model.canChangeProtocol)
-                .accessibilityIdentifier("protocolPreferencePicker")
-
-                if model.settings.activeLayers != nil {
-                    choiceMenu("内层协议", choices: WARPLayerProtocol.allCases, selection: setting(\.warpLayers.inner)) { $0.kind.label }
-                        .disabled(!model.canChangeProtocol)
-                        .accessibilityIdentifier("innerProtocolPicker")
-                    choiceMenu("外层协议", choices: WARPLayerProtocol.allCases, selection: setting(\.warpLayers.outer)) { $0.kind.label }
-                        .disabled(!model.canChangeProtocol)
-                        .accessibilityIdentifier("outerProtocolPicker")
-                }
-
-                Toggle(t("断流自动切换线路"), isOn: setting(\.autoFailover))
-                    .tint(DSTheme.sapphire)
-                    .accessibilityIdentifier("autoFailoverSwitch")
-            } header: {
-                Text(t("连接"))
-            }
-
-            // Section 2: 通用
-            Section {
-                Menu {
-                    ForEach(UserSettings.Theme.allCases) { theme in
-                        Button { setting(\.theme).wrappedValue = theme } label: {
-                            if theme == model.settings.theme { Label(t(LocalizedText(theme.label)), systemImage: "checkmark") }
-                            else { Text(t(LocalizedText(theme.label))) }
-                        }
-                    }
-                } label: {
-                    menuLabel("外观", value: t(LocalizedText(model.settings.theme.label)))
+                choiceRow("外观", icon: "sun.max.fill", iconColor: DSTheme.sapphire,
+                          choices: UserSettings.Theme.allCases, selection: setting(\.theme)) {
+                    t(LocalizedText($0.label))
                 }
                 .accessibilityIdentifier("themePicker")
 
-                Menu {
-                    ForEach(AppLanguage.supported) { language in
-                        Button { setting(\.language).wrappedValue = language } label: {
-                            if language == model.settings.language.resolved { Label(language.resolved.nativeName, systemImage: "checkmark") }
-                            else { Text(language.resolved.nativeName) }
-                        }
-                    }
-                } label: {
-                    menuLabel("语言", value: model.settings.language.resolved.nativeName)
-                }
+                choiceRow("语言", icon: "globe", iconColor: .orange,
+                          choices: AppLanguage.supported, selection: Binding(
+                    get: { model.settings.language.resolved },
+                    set: { setting(\.language).wrappedValue = $0 }
+                )) { $0.resolved.nativeName }
                 .accessibilityIdentifier("languagePicker")
             } header: {
                 Text(t("通用"))
             }
 
-            // Section 3: 分流规则
+            // Section 2: 分流规则
             Section {
-                choiceMenu("当前地区", choices: RoutingRegion.allCases, selection: setting(\.routing.region)) { t($0.label) }
+                choiceRow("当前地区", icon: "map.fill", iconColor: .purple,
+                          choices: RoutingRegion.allCases, selection: setting(\.routing.region)) { t($0.label) }
                     .disabled(!model.canChangeProtocol)
                     .accessibilityIdentifier("routingRegionPicker")
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
+                        settingsIcon("checkmark.shield.fill", color: DSTheme.emerald)
                         let date = model.routingLastUpdated?.formatted(.dateTime.year().month().day().locale(model.settings.language.locale))
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(t("规则状态"))
+                                .foregroundStyle(Color(.label))
                             Text(date.map { "\(t("已最新")) · \($0)" } ?? t("尚未下载"))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color(.secondaryLabel))
                                 .font(.caption)
                                 .accessibilityIdentifier("routingUpdatedAt")
                         }
@@ -105,7 +64,7 @@ struct SettingsView: View {
                         let isError = update.title.key.hasPrefix("更新失败") || update.title.key.hasPrefix("路由切换失败")
                         Text(t(update.title))
                             .font(.caption)
-                            .foregroundStyle(isError ? Color.orange : Color.secondary)
+                            .foregroundStyle(isError ? Color.orange : Color(.secondaryLabel))
                             .padding(.top, 2)
                             .accessibilityIdentifier("routingDownloadStatus")
                         if model.routingDownloading {
@@ -125,37 +84,44 @@ struct SettingsView: View {
                 }
             }
 
-            // Section 4: 更多 -> 高级选项二级页 + 版本与作者
+            // Section 3: 更多
             Section {
                 NavigationLink {
                     AdvancedSettingsView(model: model)
                 } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(t("高级选项"))
-                            .foregroundStyle(.primary)
-                        Text(t("DNS、MTU、节点导出与连接诊断"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        settingsIcon("slider.horizontal.3", color: Color(.systemGray))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(t("高级选项"))
+                                .foregroundStyle(Color(.label))
+                            Text(t("DNS、MTU、节点缓存、导出与诊断"))
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                        .padding(.vertical, 1)
                     }
-                    .padding(.vertical, 2)
                 }
                 .accessibilityIdentifier("advancedSettingsButton")
 
-                HStack {
+                HStack(spacing: 12) {
+                    settingsIcon("info.circle.fill", color: Color(.systemGray2))
                     Text(t("版本"))
+                        .foregroundStyle(Color(.label))
                     Spacer()
                     Text(model.shortVersionLabel)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(.secondaryLabel))
                         .monospacedDigit()
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("versionRow")
 
-                HStack {
+                HStack(spacing: 12) {
+                    settingsIcon("person.fill", color: .pink)
                     Text(t("作者"))
+                        .foregroundStyle(Color(.label))
                     Spacer()
                     Text(AppIdentity.author)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(.secondaryLabel))
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("authorRow")
@@ -185,33 +151,43 @@ struct SettingsView: View {
         .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
-    private func choiceMenu<Value: Hashable>(
+    private func settingsIcon(_ systemName: String, color: Color) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(color)
+                .frame(width: 28, height: 28)
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+    }
+
+    private func choiceRow<Value: Hashable>(
         _ title: LocalizedText,
+        icon: String,
+        iconColor: Color,
         choices: [Value],
         selection: Binding<Value>,
         label: @escaping (Value) -> String
     ) -> some View {
-        Menu {
-            ForEach(choices, id: \.self) { choice in
-                Button { selection.wrappedValue = choice } label: {
-                    if choice == selection.wrappedValue { Label(label(choice), systemImage: "checkmark") }
-                    else { Text(label(choice)) }
-                }
-            }
+        NavigationLink {
+            SettingsSelectionList(
+                title: t(title),
+                choices: choices,
+                selection: selection,
+                label: label
+            )
         } label: {
-            menuLabel(title, value: label(selection.wrappedValue))
+            HStack(spacing: 12) {
+                settingsIcon(icon, color: iconColor)
+                Text(t(title))
+                    .foregroundStyle(Color(.label))
+                Spacer(minLength: 12)
+                Text(label(selection.wrappedValue))
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .lineLimit(1)
+            }
         }
-    }
-
-    private func menuLabel(_ title: LocalizedText, value: String) -> some View {
-        HStack(spacing: 12) {
-            Text(t(title)).foregroundStyle(Color.primary)
-            Spacer(minLength: 12)
-            Text(value).lineLimit(1).fixedSize(horizontal: true, vertical: false).foregroundStyle(.secondary)
-            Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-        }
-        .font(.body)
-        .contentShape(Rectangle())
     }
 
     private func setting<Value>(_ keyPath: WritableKeyPath<UserSettings, Value>) -> Binding<Value> {
@@ -251,11 +227,14 @@ private struct SettingsBackGesture: UIViewControllerRepresentable {
         }
 
         func updateGesture() {
-            if !edgeOnly {
-                restoreGesture()
-            } else if let gesture = navigationController?.interactiveContentPopGestureRecognizer, gesture.isEnabled {
-                gesture.isEnabled = false
-                disabledGesture = gesture
+            guard edgeOnly else { restoreGesture(); return }
+            guard let navigationController else { return }
+            let edge = navigationController.interactivePopGestureRecognizer
+            if let content = navigationController.view.gestureRecognizers?.first(where: {
+                $0 !== edge && $0 is UIPanGestureRecognizer && String(describing: type(of: $0)).contains("Content")
+            }), content.isEnabled {
+                content.isEnabled = false
+                disabledGesture = content
             }
         }
 
@@ -266,12 +245,36 @@ private struct SettingsBackGesture: UIViewControllerRepresentable {
     }
 }
 
-extension UserSettings.Theme {
-    var colorScheme: ColorScheme? {
-        switch self {
-        case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
+struct SettingsSelectionList<Value: Hashable>: View {
+    let title: String
+    let choices: [Value]
+    @Binding var selection: Value
+    let label: (Value) -> String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        List {
+            ForEach(choices, id: \.self) { choice in
+                Button {
+                    selection = choice
+                    dismiss()
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(label(choice))
+                            .foregroundStyle(Color(.label))
+                        Spacer()
+                        if choice == selection {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(DSTheme.sapphire)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

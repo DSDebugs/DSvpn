@@ -115,7 +115,8 @@ enum EndpointProbe {
         targetCount: Int, scansOuter: Bool, journal: OptimizationJournal,
         progress: @Sendable (PreparationUpdate) async -> Void) async throws -> Bool {
         let tier = settings.strength
-        let result = try await verify(endpoint: endpoint, tier: tier, configured: Double(settings.probeTimeout), deadline: deadline) { round, timeout in
+        let observedLocation = LockedBox<ConnectionLocation?>(nil)
+        let verifiedResult = try await verify(endpoint: endpoint, tier: tier, configured: Double(settings.probeTimeout), deadline: deadline) { round, timeout in
             let fraction = (Double(count) + Double(round) / Double(tier.minimumRounds)) / Double(targetCount)
             let chained = endpoint.kind == .wwarp
             let path = chained ? endpoint.name : endpoint.address
@@ -124,7 +125,15 @@ enum EndpointProbe {
                 title: scansOuter ? "验证外层 WARP 出口" : chained ? "验证双层 WARP 出口" : "验证 WARP 出口",
                 detail: "\(path) · \(count)/\(targetCount)",
                 substep: round, substepTotal: tier.minimumRounds, substepLabel: "出口验证")))
-            return try await NodeQualityProbe(port: port, handshakeOnly: false).run(timeout: timeout)
+            let outcome = try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
+            if let loc = outcome.location { observedLocation.set(loc) }
+            return outcome.latencyMS
+        }
+        var result = verifiedResult
+        if let loc = observedLocation.get() {
+            result?.exitCountry = loc.country
+            result?.exitColo = loc.colo
+            result?.exitIP = loc.ip
         }
         try Task.checkCancellation()
         try await journal.finish(result)
@@ -135,7 +144,7 @@ enum EndpointProbe {
 
     static func measureLatency(nodes: [WARPEndpoint], account: WARPAccount, settings: UserSettings,
                                started: @escaping @Sendable ([WARPEndpoint]) async -> Void,
-                               measured: @escaping @Sendable (WARPEndpoint, Int) async throws -> Void) async throws {
+                               measured: @escaping @Sendable (WARPEndpoint, Int, ConnectionLocation?) async throws -> Void) async throws {
         try await AppProbeCore.shared.use {
             try await measure(nodes: nodes, account: account, settings: settings, started: started, measured: measured)
         }
@@ -143,7 +152,7 @@ enum EndpointProbe {
 
     private static func measure(nodes: [WARPEndpoint], account: WARPAccount, settings: UserSettings,
         started: @escaping @Sendable ([WARPEndpoint]) async -> Void,
-        measured: @escaping @Sendable (WARPEndpoint, Int) async throws -> Void) async throws {
+        measured: @escaping @Sendable (WARPEndpoint, Int, ConnectionLocation?) async throws -> Void) async throws {
         let platform = CorePlatform(isExtension: false)
         try platform.prepare(family: settings.addressFamily)
         defer { platform.shutdown() }
@@ -154,15 +163,15 @@ enum EndpointProbe {
             let wave = Array(nodes.dropFirst(offset).prefix(workers))
             await started(wave)
             try await withListeners(wave, account: account, settings: settings, platform: platform, coarse: false) { ports in
-                try await withThrowingTaskGroup(of: (WARPEndpoint, Int).self) { group in
+                try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
                     for (endpoint, port) in zip(wave, ports) {
                         group.addTask {
-                            let delay = try? await NodeQualityProbe(port: port, handshakeOnly: false).run(timeout: Double(settings.probeTimeout))
+                            let outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
                             try Task.checkCancellation()
-                            return (endpoint, delay.map(Int.init) ?? -1)
+                            return (endpoint, outcome.map { Int($0.latencyMS) } ?? -1, outcome?.location)
                         }
                     }
-                    for try await (endpoint, delay) in group { try await measured(endpoint, delay) }
+                    for try await (endpoint, delay, location) in group { try await measured(endpoint, delay, location) }
                 }
             }
         }

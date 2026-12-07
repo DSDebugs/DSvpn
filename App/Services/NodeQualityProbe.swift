@@ -5,9 +5,14 @@ import Security
 /// A new TLS connection for each measurement, through a fixed-destination Mihomo listener.
 final class NodeQualityProbe: @unchecked Sendable {
     enum Failure: Error { case transport, invalidResponse }
+    struct TraceOutcome: Sendable {
+        let latencyMS: Int32
+        let location: ConnectionLocation?
+    }
+
     private let queue = DispatchQueue(label: AppIdentity.traceQueueLabel)
     private let connection: NWConnection
-    private var continuation: CheckedContinuation<Int32, Error>?
+    private var continuation: CheckedContinuation<TraceOutcome, Error>?
     private var timer: DispatchWorkItem?
     private var cancelled = false
     private var response = Data()
@@ -30,6 +35,10 @@ final class NodeQualityProbe: @unchecked Sendable {
     }
 
     func run(timeout: TimeInterval) async throws -> Int32 {
+        try await runWithLocation(timeout: timeout).latencyMS
+    }
+
+    func runWithLocation(timeout: TimeInterval) async throws -> TraceOutcome {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { self.start(continuation, timeout: timeout) }
@@ -42,7 +51,7 @@ final class NodeQualityProbe: @unchecked Sendable {
         })
     }
 
-    private func start(_ callback: CheckedContinuation<Int32, Error>, timeout: TimeInterval) {
+    private func start(_ callback: CheckedContinuation<TraceOutcome, Error>, timeout: TimeInterval) {
         guard !cancelled else { callback.resume(throwing: CancellationError()); return }
         continuation = callback
         started = ProcessInfo.processInfo.systemUptime
@@ -53,7 +62,7 @@ final class NodeQualityProbe: @unchecked Sendable {
             guard let self, self.continuation != nil else { return }
             switch state {
             case .ready:
-                if self.handshakeOnly { self.succeed(); return }
+                if self.handshakeOnly { self.succeed(location: nil); return }
                 let request = "GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
                 self.connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
                     if let error { self.finish(.failure(error)) } else { self.read() }
@@ -64,23 +73,39 @@ final class NodeQualityProbe: @unchecked Sendable {
         }
         connection.start(queue: queue)
     }
+
     private func read() {
         guard continuation != nil else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, complete, error in
             if let data { self.response.append(data) }
             if self.response.count > 32_768 { self.finish(.failure(Failure.invalidResponse)); return }
-            if complete, Self.verified(self.response) { self.succeed(); return }
+            if complete, Self.verified(self.response) {
+                self.succeed(location: Self.parseLocation(self.response))
+                return
+            }
             if let error { self.finish(.failure(error)); return }
             if complete { self.finish(.failure(Failure.invalidResponse)); return }
             self.read()
         }
     }
+
     static func verified(_ response: Data) -> Bool {
+        guard let body = responseBody(response) else { return false }
+        return LiveNodeProbe.confirmsWARP(body)
+    }
+
+    static func parseLocation(_ response: Data) -> ConnectionLocation? {
+        guard let body = responseBody(response) else { return nil }
+        return ConnectionLocation(trace: body)
+    }
+
+    private static func responseBody(_ response: Data) -> Data? {
         guard let boundary = response.range(of: Data("\r\n\r\n".utf8)),
               let headers = String(data: response[..<boundary.lowerBound], encoding: .utf8),
-              headers.hasPrefix("HTTP/1.0 200 ") || headers.hasPrefix("HTTP/1.1 200 ") else { return false }
-        return LiveNodeProbe.confirmsWARP(Data(response[boundary.upperBound...]))
+              headers.hasPrefix("HTTP/1.0 200 ") || headers.hasPrefix("HTTP/1.1 200 ") else { return nil }
+        return Data(response[boundary.upperBound...])
     }
+
     static func transient(_ error: Error) -> Bool {
         if error as? Failure == .transport { return true }
         guard let error = error as? NWError else { return false }
@@ -90,10 +115,13 @@ final class NodeQualityProbe: @unchecked Sendable {
         default: return false
         }
     }
-    private func succeed() {
-        finish(.success(max(1, Int32((ProcessInfo.processInfo.systemUptime - started) * 1000))))
+
+    private func succeed(location: ConnectionLocation?) {
+        let elapsed = max(1, Int32((ProcessInfo.processInfo.systemUptime - started) * 1000))
+        finish(.success(TraceOutcome(latencyMS: elapsed, location: location)))
     }
-    private func finish(_ result: Result<Int32, Error>) {
+
+    private func finish(_ result: Result<TraceOutcome, Error>) {
         guard let callback = continuation else { return }
         continuation = nil
         timer?.cancel()

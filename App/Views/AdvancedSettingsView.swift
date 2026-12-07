@@ -19,7 +19,6 @@ struct AdvancedSettingsView: View {
     @State private var exportCount = 0
     @State private var exportCopied = false
     @State private var exportAvailabilityError: String?
-    @State private var confirmingResetIdentity = false
 
     private var exportFormats: [NodeExportFormat] { NodeExportFormat.available(for: model.settings.tunnelProtocol) }
     private var activeExportFormat: NodeExportFormat { exportFormats.contains(exportFormat) ? exportFormat : .clash }
@@ -189,22 +188,28 @@ struct AdvancedSettingsView: View {
 
             // Section 3: 工具（导出 & 诊断）
             Section {
-                HStack(spacing: 14) {
-                    choiceMenu("导出节点配置", choices: exportFormats, selection: Binding(
-                        get: { activeExportFormat },
-                        set: { exportFormat = $0; exportCopied = false }
-                    )) { $0.label }
-                    .accessibilityIdentifier("exportFormatMenu")
+                choiceMenu("导出格式", choices: exportFormats, selection: Binding(
+                    get: { activeExportFormat },
+                    set: { exportFormat = $0; exportCopied = false }
+                )) { $0.label }
+                .accessibilityIdentifier("exportFormatMenu")
 
-                    Divider().frame(height: 18)
-
-                    Button(t(exportCopied ? "已复制" : "复制")) { copyNodes() }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(exportCount == 0 ? Color.secondary : DSTheme.sapphire)
-                        .opacity(exportCount == 0 ? 0.5 : 1)
-                        .disabled(exportCount == 0)
-                        .accessibilityIdentifier("copyNodesButton")
+                Button {
+                    copyNodes()
+                } label: {
+                    HStack {
+                        Label(t(exportCopied ? "已复制节点配置" : "复制节点配置"), systemImage: exportCopied ? "checkmark.circle.fill" : "doc.on.doc")
+                            .foregroundStyle(exportCount == 0 ? Color(.secondaryLabel) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire))
+                        Spacer()
+                        if exportCount > 0 {
+                            Text("\(exportCount) \(t("条"))")
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                    }
                 }
+                .disabled(exportCount == 0)
+                .accessibilityIdentifier("copyNodesButton")
 
                 NavigationLink {
                     DiagnosticsView(model: model)
@@ -213,15 +218,6 @@ struct AdvancedSettingsView: View {
                 }
                 .accessibilityIdentifier("diagnosticsButton")
 
-                Button(role: .destructive) {
-                    confirmingResetIdentity = true
-                } label: {
-                    Label(t("重置设备身份"), systemImage: "arrow.counterclockwise")
-                        .foregroundStyle(.red)
-                }
-                .tint(.red)
-                .disabled(model.switching || model.measuring)
-                .accessibilityIdentifier("resetIdentityButton")
             } header: {
                 Text(t("工具"))
             } footer: {
@@ -272,12 +268,6 @@ struct AdvancedSettingsView: View {
         } message: {
             Text(validationError ?? "")
         }
-        .alert(t("重置设备身份"), isPresented: $confirmingResetIdentity) {
-            Button(t("取消"), role: .cancel) {}
-            Button(t("确认重置"), role: .destructive) { model.resetIdentity() }
-        } message: {
-            Text(t("将清除当前 WARP 注册私钥与本地节点缓存，并重新注册新身份。"))
-        }
     }
 
     private var dnsInput: some View {
@@ -302,21 +292,22 @@ struct AdvancedSettingsView: View {
         selection: Binding<Value>,
         label: @escaping (Value) -> String
     ) -> some View {
-        Menu {
-            ForEach(choices, id: \.self) { choice in
-                Button { selection.wrappedValue = choice } label: {
-                    if choice == selection.wrappedValue { Label(label(choice), systemImage: "checkmark") }
-                    else { Text(label(choice)) }
-                }
-            }
+        NavigationLink {
+            SettingsSelectionList(
+                title: t(title),
+                choices: choices,
+                selection: selection,
+                label: label
+            )
         } label: {
             HStack(spacing: 12) {
-                Text(t(title)).foregroundStyle(Color.primary)
+                Text(t(title))
+                    .foregroundStyle(Color(.label))
                 Spacer(minLength: 12)
-                Text(label(selection.wrappedValue)).lineLimit(1).fixedSize(horizontal: true, vertical: false).foregroundStyle(.secondary)
-                Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                Text(label(selection.wrappedValue))
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .lineLimit(1)
             }
-            .contentShape(Rectangle())
         }
     }
 

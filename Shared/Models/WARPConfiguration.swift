@@ -270,7 +270,7 @@ enum WARPConfiguration {
             "secret": UUID().uuidString,
             "find-process-mode": "off", "geo-auto-update": false,
             "profile": ["store-selected": false, "store-fake-ip": tunnel],
-            "dns": ["enable": true, "ipv6": ipv6, "enhanced-mode": configuration.doNotSetDNS ? "redir-host" : "fake-ip",
+            "dns": ["enable": true, "ipv6": ipv6, "cache-max-size": tunnel ? 256 : 1024, "enhanced-mode": configuration.doNotSetDNS ? "redir-host" : "fake-ip",
                     "fake-ip-range": "198.18.0.1/16",
                     "fake-ip-range6": "fc00::/18",
                     "nameserver": servers.map(routed),
@@ -279,7 +279,7 @@ enum WARPConfiguration {
             "tun": ["enable": tunnel, "stack": "gvisor", "auto-route": false,
                     "auto-detect-interface": false, "mtu": configuration.effectiveMTU,
                     "inet4-address": ["198.18.0.1/30"], "inet6-address": ["fdfe:dcba:9876::1/126"],
-                    "dns-hijack": configuration.doNotSetDNS ? [] : ["any:53"]],
+                    "udp-timeout": 30, "dns-hijack": configuration.doNotSetDNS ? [] : ["any:53"]],
             "proxies": proxies, "rules": ["MATCH,\(selected.name)"]
         ]
         if tunnel, configuration.routing.mode == .split, let routing, routing.region == configuration.routing.region {

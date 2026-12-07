@@ -16,6 +16,9 @@ struct ProbeResult: Codable, Equatable, Sendable {
     var googleSuccesses: Int? = nil
     var qualityVersion: Int? = nil
     var qualityProfile: ProbeQualityProfile? = nil
+    var exitCountry: String? = nil
+    var exitColo: String? = nil
+    var exitIP: String? = nil
     static let minimumMbps = 3.0
     var speedMbps: Double? {
         guard let values = downloadMbps, !values.isEmpty else { return nil }

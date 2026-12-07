@@ -304,7 +304,7 @@ private final class PacketFlowSourceCancellation: @unchecked Sendable {
 final class PacketFlowBridge: @unchecked Sendable {
     private static let headerSize = 4
     private static let maxIPPacketSize = 65_535
-    private static let requestedSocketBufferBytes: Int32 = 1 * 1_024 * 1_024
+    private static let requestedSocketBufferBytes: Int32 = 256 * 1_024
 
     private let packetFlow: PacketFlowIO
     private let queue = DispatchQueue(label: "app.clash.adapter.packetflow")

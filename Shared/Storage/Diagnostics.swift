@@ -14,6 +14,25 @@ enum Diagnostics {
         try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log.1"))
     }
 
+    static func rotatePreservingTail(_ process: String, maxLines: Int = 40) {
+        lock.lock(); defer { lock.unlock() }
+        guard let root = try? WARPConfiguration.container() else { return }
+        let url = root.appendingPathComponent("\(process).log")
+        let archive = root.appendingPathComponent("\(process).log.1")
+        let previous = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        try? FileManager.default.removeItem(at: archive)
+        let lines = previous.split(separator: "\n", omittingEmptySubsequences: true)
+        if lines.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let tail = lines.suffix(maxLines).joined(separator: "\n")
+        let header = "--- previous tunnel tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n--- new tunnel session ---\n"
+        if let data = header.data(using: .utf8) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+    }
+
     static func record(_ message: String, process: String) {
         // Never log configuration or key material.
         logger.notice("\(process, privacy: .public): \(message, privacy: .public)")
