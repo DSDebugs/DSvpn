@@ -382,7 +382,7 @@ final class VPNModel {
             do {
                 if let cached = try CachedTunnelTarget.load(kind: kind, running: running, latest: settings, accounts: accounts, caches: caches),
                    let choice = CachedNodeChoice.resolve(cached, stored: UserDefaults.standard.string(forKey: nodeChoiceKey(kind,
-                    family: cached.addressFamily, layers: cached.warpLayers)), measurements: NodeMeasurementStore().load(for: cached)) {
+                    family: cached.addressFamily)), measurements: NodeMeasurementStore().load(for: cached)) {
                     let candidates = choice.automatic
                         ? CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
                         : [choice.endpoint]
@@ -459,13 +459,13 @@ final class VPNModel {
         }
         refreshStatus()
     }
-    private func nodeChoiceKey(_ kind: WARPProtocol, family: IPAddressFamily, layers: WARPLayers?) -> String {
-        "node-choice.\(kind.storageKey(layers: layers)):\(family.rawValue)"
+    private func nodeChoiceKey(_ kind: WARPProtocol, family: IPAddressFamily) -> String {
+        "node-choice.\(kind.storageKey()):\(family.rawValue)"
     }
     private func storeChoice(endpoint: WARPEndpoint, automatic: Bool) {
         automaticSelection = automatic
         UserDefaults.standard.set(automatic ? "auto" : endpoint.id,
-            forKey: nodeChoiceKey(endpoint.kind, family: endpoint.family ?? addressFamily, layers: endpoint.route?.layers))
+            forKey: nodeChoiceKey(endpoint.kind, family: endpoint.family ?? addressFamily))
     }
     private func acceptRuntime(_ state: ActiveTunnelState, preservingVerification: Bool = false) {
         guard state.endpoint.matches(state.settings) else { return }
@@ -559,7 +559,7 @@ final class VPNModel {
             defer { connectionTask = nil; endBackgroundExecution() }
             do {
                 let cached = try CachedTunnelTarget.load(kind: runtime.endpoint.kind, running: runtime.settings, latest: settings,
-                                                         accounts: accounts, caches: caches, layers: runtime.settings.activeLayers)
+                                                         accounts: accounts, caches: caches)
                 var candidates = [runtime.endpoint]
                 if runtime.automatic, let cached {
                     candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
@@ -750,12 +750,12 @@ final class VPNModel {
 
     func cachedExportCount(kind: WARPProtocol, family: IPAddressFamily) throws -> Int {
         guard offlineSettingsRoot == nil else { return 0 }
-        return try NodeExportService(accounts: accounts, caches: caches).count(kind: kind, family: family, layers: settings.activeLayers)
+        return try NodeExportService(accounts: accounts, caches: caches).count(kind: kind, family: family)
     }
     func exportCachedNodes(kind: WARPProtocol, family: IPAddressFamily, format: NodeExportFormat) throws -> NodeExportPayload {
         guard kind == settings.tunnelProtocol else { throw WARPError.message("请先在设置中选择需要导出的协议。") }
         return try NodeExportService(accounts: accounts, caches: caches).export(kind: kind, family: family, format: format,
-            mtu: settings.effectiveMTU, layers: settings.activeLayers)
+            mtu: settings.effectiveMTU)
     }
 
     private func refreshStatus() {
@@ -789,7 +789,7 @@ final class VPNModel {
             stopTrafficPolling()
             runningSettings = nil; runtimeState = nil
             stoppingConnection = false
-            if connectionTask == nil && (selected.kind != settings.tunnelProtocol || selected.route?.layers != settings.activeLayers
+            if connectionTask == nil && (selected.kind != settings.tunnelProtocol
                 || selected.family != settings.connectionSettings.addressFamily && old != status) {
                 selected = WARPEndpoint.placeholder(for: settings)
             }
@@ -846,7 +846,7 @@ final class VPNModel {
             } catch { fail(error); return }
         }
         guard allowOptimization else { return }
-        if cache?.kind != kind || cache?.addressFamily != family || cache?.warpLayers != configuration.activeLayers {
+        if cache?.kind != kind || cache?.addressFamily != family {
             cache = nil; results = [:]; endpoints = []
         }
         let previous = preparationTask
@@ -950,7 +950,7 @@ final class VPNModel {
     }
 
     private func apply(_ cache: NodeCache) {
-        guard cache.kind == selected.kind, cache.addressFamily == addressFamily, cache.warpLayers == effectiveSettings.activeLayers else { return }
+        guard cache.kind == selected.kind, cache.addressFamily == addressFamily else { return }
         results = Dictionary(cache.results.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, new in new })
         endpoints = cache.results.map(\.endpoint)
         measurements = NodeMeasurementStore().load(for: cache)
@@ -1346,7 +1346,7 @@ final class VPNModel {
         return text
     }
     private func nextAutoProtocol(after failed: WARPProtocol) -> WARPProtocol? {
-        let order: [WARPProtocol] = [.awg, .masque, .wg]
+        let order: [WARPProtocol] = [.awg, .wg]
         var tried = autoProtocolAttempted
         tried.insert(failed)
         return order.first { !tried.contains($0) }

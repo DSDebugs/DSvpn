@@ -5,11 +5,7 @@ import Security
 
 struct WARPAccount: Codable, Equatable, Sendable {
     enum State: String, Codable { case created, enrolling, registered }
-    // Only the double-hop account contains a second credential, stored in the same keychain entry.
-    indirect enum Outer: Codable, Equatable, Sendable {
-        case carrier(WARPAccount)
-        var identity: WARPAccount { switch self { case .carrier(let account): return account } }
-    }
+
     private(set) var kind: WARPProtocol
     var id: String
     var token: String
@@ -22,49 +18,21 @@ struct WARPAccount: Codable, Equatable, Sendable {
     var endpoints: [WARPEndpoint]
     var state: State
     let createdAt: Date
-    var outer: Outer? = nil
 
     var fingerprint: String {
-        var value = "\(kind.rawValue):\(id):\(publicKey)"
-        if kind == .wwarp, let carrier = outer?.identity { value += ":\(carrier.id):\(carrier.publicKey)" }
+        let value = "\(kind.rawValue):\(id):\(publicKey)"
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     var hasDeviceRegistration: Bool {
         state == .registered && !id.isEmpty && !token.isEmpty && !peerPublicKey.isEmpty && !ipv4.isEmpty
     }
-    var isRegistered: Bool {
-        guard hasDeviceRegistration else { return false }
-        if kind != .wwarp { return outer == nil }
-        guard let carrier = outer?.identity, carrier.kind == .wg, carrier.outer == nil,
-              carrier.id != id, carrier.publicKey != publicKey, carrier.privateKey != privateKey else { return false }
-        return carrier.hasDeviceRegistration && IPv4Address(ipv4) != nil && IPv4Address(carrier.ipv4) != nil
-    }
-
-    func identity(for layer: WARPLayerProtocol) -> Self {
-        var value = self
-        value.kind = layer.kind
-        value.outer = nil
-        value.endpoints = endpoints.map { WARPEndpoint(host: $0.host, port: $0.port, kind: layer.kind) }
-        return value
-    }
+    var isRegistered: Bool { hasDeviceRegistration }
 
     static func make(kind: WARPProtocol, now: Date = Date()) -> WARPAccount {
-        let privateKey: String
-        let publicKey: String
-        if kind == .masque {
-            let key = P256.Signing.PrivateKey()
-            // The core expects SEC1 ECPrivateKey, while CryptoKit exports PKCS#8.
-            let sec1 = Data([0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20]) + key.rawRepresentation
-                + Data([0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
-                        0xa1, 0x44, 0x03, 0x42, 0x00]) + key.publicKey.x963Representation
-            privateKey = sec1.base64EncodedString()
-            publicKey = key.publicKey.derRepresentation.base64EncodedString()
-        } else {
-            let key = Curve25519.KeyAgreement.PrivateKey()
-            privateKey = key.rawRepresentation.base64EncodedString()
-            publicKey = key.publicKey.rawRepresentation.base64EncodedString()
-        }
-        return WARPAccount(kind: kind, id: "", token: "", privateKey: privateKey, publicKey: publicKey,
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        return WARPAccount(kind: kind, id: "", token: "",
+            privateKey: key.rawRepresentation.base64EncodedString(),
+            publicKey: key.publicKey.rawRepresentation.base64EncodedString(),
             peerPublicKey: "", ipv4: "", ipv6: "", reserved: [], endpoints: [], state: .created, createdAt: now)
     }
 }

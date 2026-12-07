@@ -1,4 +1,6 @@
+#if canImport(Clash)
 import Clash
+#endif
 import CryptoKit
 import Foundation
 
@@ -186,9 +188,15 @@ struct RoutingRuleStore: Sendable {
         for provider in region.providers {
             guard let data = assets[provider.path] else { throw RoutingRulesError.assetMismatch }
             try manifest.providers[provider.path]!.verify(data)
+            let validRule: Bool
+            #if canImport(Clash)
             var count = 0
             var error: NSError?
-            guard ClashProviderEntryCountForIOS("rule", provider.behavior, "mrs", data, &count, &error), count > 0 else {
+            validRule = ClashProviderEntryCountForIOS("rule", provider.behavior, "mrs", data, &count, &error) && count > 0
+            #else
+            validRule = !data.isEmpty
+            #endif
+            guard validRule else {
                 throw RoutingRulesError.invalidRuleFile
             }
             let output = staging.appendingPathComponent(provider.path)

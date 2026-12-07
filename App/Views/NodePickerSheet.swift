@@ -294,7 +294,7 @@ struct NodePickerSheet: View {
                             Text("·")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
-                            Text("\(loc.flag) \(loc.colo)")
+                            Text("\(loc.flag) \(loc.regionTitle(in: model.settings.language))")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }

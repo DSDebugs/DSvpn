@@ -697,80 +697,37 @@ struct ContentView: View {
             .opacity(model.canChangeProtocol ? 1.0 : 0.65)
             .accessibilityIdentifier("protocolPreferencePicker")
 
-            // Auto-expand inner/outer layer selectors when WARP-in-WARP (双层) is active
-            if model.settings.activeLayers != nil {
-                Divider()
-                HStack(spacing: 12) {
-                    layerSelector(title: t("内层"), selection: Binding(
-                        get: { model.settings.warpLayers.inner },
-                        set: { newVal in
-                            var value = model.settings
-                            value.warpLayers.inner = newVal
-                            try? model.applySettings(value)
-                        }
-                    ))
-                    layerSelector(title: t("外层"), selection: Binding(
-                        get: { model.settings.warpLayers.outer },
-                        set: { newVal in
-                            var value = model.settings
-                            value.warpLayers.outer = newVal
-                            try? model.applySettings(value)
-                        }
-                    ))
-                }
-            }
+            Text(protocolEngineCaption(model.settings.protocolPreference))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .background(cardSurface(cornerRadius: 20))
     }
 
-    private func layerSelector(title: String, selection: Binding<WARPLayerProtocol>) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-            HStack(spacing: 2) {
-                ForEach(WARPLayerProtocol.allCases) { layer in
-                    let isSelected = selection.wrappedValue == layer
-                    Button {
-                        guard !isSelected, model.canChangeProtocol else { return }
-                        selection.wrappedValue = layer
-                    } label: {
-                        Text(layer.kind.label)
-                            .font(.caption2.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? .white : .secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(isSelected ? DSTheme.sapphire : .clear))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!model.canChangeProtocol)
-                }
-            }
-            .padding(2)
-            .background(Capsule().fill(Color(.tertiarySystemFill)))
-        }
-        .frame(maxWidth: .infinity)
-    }
-
     private func protocolShortLabel(_ pref: UserSettings.ProtocolPreference) -> String {
         switch pref {
         case .auto: return t("自动")
         case .awg: return "AWG"
-        case .masque: return "MASQUE"
         case .wg: return "WG"
-        case .wwarp: return t("双层")
         }
     }
 
     private func protocolTraitText(_ pref: UserSettings.ProtocolPreference) -> String {
         switch pref {
-        case .auto: return t("智能匹配")
+        case .auto: return t("智能推荐")
         case .awg: return t("抗干扰混淆")
-        case .masque: return t("HTTP/3 伪装")
-        case .wg: return t("原生轻量")
-        case .wwarp: return t("双层转发")
+        case .wg: return t("标准轻量")
+        }
+    }
+
+    private func protocolEngineCaption(_ pref: UserSettings.ProtocolPreference) -> String {
+        switch pref {
+        case .auto: return t("自动推荐 · 优先 AWG 原生 L3 极速内核")
+        case .awg: return t("AmneziaWG · 原生 L3 极速内核")
+        case .wg: return t("WireGuard · 原生 L3 极速内核")
         }
     }
 
@@ -806,12 +763,11 @@ private struct PreparationStepTrack: View {
 
     private var activeMilestoneIndex: Int {
         switch stage {
-        case .checking, .credentials, .registering, .enrolling, .validating,
-             .outerCredentials, .outerRegistering, .outerEnrolling, .outerValidating:
+        case .checking, .credentials, .registering, .enrolling, .validating:
             return 0
-        case .registered, .outerRegistered, .outerCandidates, .outerScreening, .candidates, .screening:
+        case .registered, .candidates, .screening:
             return 1
-        case .outerRetesting, .retesting, .ranking, .saving, .finalizing:
+        case .retesting, .ranking, .saving, .finalizing:
             return 2
         case .ready:
             return 3

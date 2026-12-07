@@ -21,6 +21,25 @@ jobs:
           path: Downloads/Clash.xcframework.zip
           key: clash-xcframework-v1.19.33-clash.4-914516ee009606cf
 
+      - name: Cache RustL3 Cargo Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            RustL3/target
+          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/src/lib.rs') }}
+          restore-keys: |
+            rust-l3-${{ runner.os }}-
+
+      - name: Build Native Rust L3 Core (BoringTun)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios 2>&1 | tee build/logs/rust-l3.log
+
       - name: Bootstrap SDK & Generate Xcode Project
         shell: bash
         run: |
@@ -80,6 +99,9 @@ jobs:
             elif [ -f build/logs/bootstrap.log ]; then
               echo "--- Bootstrap Log Tail ---"
               tail -n 120 build/logs/bootstrap.log
+            elif [ -f build/logs/rust-l3.log ]; then
+              echo "--- RustL3 Build Log Tail ---"
+              tail -n 120 build/logs/rust-l3.log
             else
               echo "No build logs were produced before failure."
             fi

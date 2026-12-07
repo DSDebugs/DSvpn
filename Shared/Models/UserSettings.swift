@@ -9,25 +9,25 @@ struct UserSettings: Codable, Equatable, Sendable {
         var label: String { switch self { case .system: return "跟随系统"; case .light: return "浅色"; case .dark: return "深色" } }
     }
     enum ProtocolPreference: String, Codable, CaseIterable, Identifiable, Sendable {
-        case auto, awg, masque, wg, wwarp
+        case auto, awg, wg
         var id: String { rawValue }
         var label: String {
             switch self {
             case .auto: return "自动推荐"
             case .awg: return "AmneziaWG"
-            case .masque: return "MASQUE"
             case .wg: return "WireGuard"
-            case .wwarp: return "WARP-in-WARP"
             }
         }
         var concreteProtocol: WARPProtocol? {
             switch self {
             case .auto: return nil
             case .awg: return .awg
-            case .masque: return .masque
             case .wg: return .wg
-            case .wwarp: return .wwarp
             }
+        }
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .auto
         }
     }
     enum Strength: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -36,10 +36,10 @@ struct UserSettings: Codable, Equatable, Sendable {
         var label: String { switch self { case .low: return "低"; case .medium: return "中"; case .high: return "高" } }
         var candidates: Int { switch self { case .low: return 48; case .medium: return 112; case .high: return 224 } }
         var workers: Int { switch self { case .low: return 6; case .medium: return 8; case .high: return 10 } }
-        var desiredResults: Int { switch self { case .low: return 2; case .medium: return 4; case .high: return 8 } }
+        var desiredResults: Int { switch self { case .low: return 3; case .medium: return 6; case .high: return 10 } }
         var budgetSeconds: Int { switch self { case .low: return 30; case .medium: return 65; case .high: return 130 } }
         var historyHints: Int { switch self { case .low: return 1; case .medium: return 2; case .high: return 4 } }
-        var cacheSize: Int { self == .medium ? 5 : desiredResults }
+        var cacheSize: Int { switch self { case .low: return 2; case .medium: return 5; case .high: return 8 } }
         var minimumRounds: Int { switch self { case .low: return 3; case .medium: return 4; case .high: return 5 } }
 
         // Only used to validate records persisted by older app versions.
@@ -56,7 +56,6 @@ struct UserSettings: Codable, Equatable, Sendable {
     var protocolPreference: ProtocolPreference = .auto
     var tunnelProtocol: WARPProtocol = .awg
     var autoFailover = true
-    var warpLayers = WARPLayers()
     var routing = RoutingPreferences()
     var theme: Theme = .system
     var language: AppLanguage = AppLanguage.system.resolved
@@ -73,7 +72,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     init() {}
     enum CodingKeys: String, CodingKey {
         case protocolPreference, tunnelProtocol, autoFailover, theme, language, addressFamily, mtu, customDNS, dnsLeakProtection, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
-        case autoConnectAfterOptimization, warpLayers, routing
+        case autoConnectAfterOptimization, routing
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours }
     init(from decoder: Decoder) throws {
@@ -82,7 +81,6 @@ struct UserSettings: Codable, Equatable, Sendable {
         protocolPreference = try c.decodeIfPresent(ProtocolPreference.self, forKey: .protocolPreference) ?? protocolPreference
         tunnelProtocol = try c.decodeIfPresent(WARPProtocol.self, forKey: .tunnelProtocol) ?? tunnelProtocol
         autoFailover = try c.decodeIfPresent(Bool.self, forKey: .autoFailover) ?? autoFailover
-        warpLayers = try c.decodeIfPresent(WARPLayers.self, forKey: .warpLayers) ?? warpLayers
         routing = try c.decodeIfPresent(RoutingPreferences.self, forKey: .routing) ?? routing
         theme = try c.decodeIfPresent(Theme.self, forKey: .theme) ?? theme
         language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
@@ -102,18 +100,12 @@ struct UserSettings: Codable, Equatable, Sendable {
         switch hours {
         case 12, 24: return 1
         case 48: return 2
-        default: return defaultCacheDays // Six hours was the old default.
+        default: return defaultCacheDays
         }
     }
     var effectiveMTU: Int { mtu == 0 ? 1280 : mtu }
-    var activeLayers: WARPLayers? { tunnelProtocol == .wwarp ? warpLayers : nil }
-    var protocolKey: String { tunnelProtocol.storageKey(layers: activeLayers) }
-    var connectionSettings: Self {
-        guard activeLayers != nil else { return self }
-        var value = self
-        value.addressFamily = .ipv4
-        return value
-    }
+    var protocolKey: String { tunnelProtocol.rawValue }
+    var connectionSettings: Self { self }
     var cacheDurationLabel: String { cacheDurationText.source }
     var cacheDurationText: LocalizedText {
         if cacheNeverExpires { return "永不过期" }
@@ -140,7 +132,6 @@ struct UserSettings: Codable, Equatable, Sendable {
         return value
     }
 
-    /// Transport syntax owned by the app; routing fragments cannot be supplied by user text.
     func dnsServers() throws -> [String] {
         let entries = customDNS.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" }).map(String.init)
         guard entries.count <= 8 else { throw WARPError.message("自定义 DNS 最多填写 8 个地址。") }
@@ -168,11 +159,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         return result
     }
 
-    /// Preference-only changes do not invalidate measured nodes or move their original timestamp.
     var measurementFingerprint: String {
-        var components = ["warp-trace-v4", connectionSettings.addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
+        let components = ["warp-trace-v4", connectionSettings.addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
             String(dnsLeakProtection), String(doNotSetDNS), strength.rawValue, String(probeTimeout)]
-        if let activeLayers { components.append(activeLayers.id) }
         return SHA256.hash(data: Data(components.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
     }
     var supportsLegacyCache: Bool {
@@ -194,7 +183,6 @@ struct UserSettings: Codable, Equatable, Sendable {
             value.addressFamily = preferences.addressFamily
         }
         if let raw = UserDefaults.standard.string(forKey: "selectedProtocol"), let kind = WARPProtocol(rawValue: raw) { value.tunnelProtocol = kind }
-        // Pin the initial system-language match once; later launches keep the user's choice.
         try value.save(root: root)
         return value
     }

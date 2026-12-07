@@ -102,6 +102,9 @@ struct ProbeResult: Codable, Equatable, Sendable {
             let left = (lhs.successes.count + 1) * (rhs.samples.count + 2)
             let right = (rhs.successes.count + 1) * (lhs.samples.count + 2)
             if left != right { return left > right }
+            let leftBand = (lhs.median ?? .max) / 100
+            let rightBand = (rhs.median ?? .max) / 100
+            if leftBand != rightBand { return leftBand < rightBand }
             if lhs.jitterBand != rhs.jitterBand { return lhs.jitterBand < rhs.jitterBand }
             if lhs.p90 != rhs.p90 { return lhs.p90 < rhs.p90 }
             if lhs.mean != rhs.mean { return lhs.mean < rhs.mean }

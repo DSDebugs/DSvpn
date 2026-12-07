@@ -10,8 +10,6 @@ enum NodeExportFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .v2ray: return "适用于 v2rayN / v2rayNG 的 WireGuard 分享链接，每行一个节点。"
         case .clash:
-            if kind == .masque { return "Clash YAML 节点配置块，合并到现有配置使用；MASQUE 需要兼容 ProjectClash 的内核。" }
-            if kind == .wwarp { return "包含内外两层的 Clash YAML，需要支持 dialer-proxy 的内核。" }
             return "Clash YAML 节点配置块，合并到现有配置使用。"
         case .singBox: return "sing-box 1.11+ 的 WireGuard 节点配置块，合并到现有配置使用。"
         }
@@ -27,17 +25,16 @@ struct NodeExportPayload: Sendable {
 struct NodeExportService {
     var accounts: any AccountStoring = KeychainAccountStore()
     var caches: any NodeCacheStoring = NodeCacheStore()
-    private func snapshot(kind: WARPProtocol, family: IPAddressFamily, layers: WARPLayers?) throws -> (WARPAccount, NodeCache)? {
-        guard let account = try accounts.load(kind), let cache = try caches.load(kind, family: family, layers: layers),
+    private func snapshot(kind: WARPProtocol, family: IPAddressFamily) throws -> (WARPAccount, NodeCache)? {
+        guard let account = try accounts.load(kind), let cache = try caches.load(kind, family: family),
               cache.canExport(for: account, family: family) else { return nil }
         return (account, cache)
     }
-    func count(kind: WARPProtocol, family: IPAddressFamily, layers: WARPLayers? = nil) throws -> Int {
-        try snapshot(kind: kind, family: family, layers: layers)?.1.results.count ?? 0
+    func count(kind: WARPProtocol, family: IPAddressFamily) throws -> Int {
+        try snapshot(kind: kind, family: family)?.1.results.count ?? 0
     }
-    func export(kind: WARPProtocol, family: IPAddressFamily, format: NodeExportFormat, mtu: Int,
-        layers: WARPLayers? = nil) throws -> NodeExportPayload {
-        guard let (account, cache) = try snapshot(kind: kind, family: family, layers: layers) else {
+    func export(kind: WARPProtocol, family: IPAddressFamily, format: NodeExportFormat, mtu: Int) throws -> NodeExportPayload {
+        guard let (account, cache) = try snapshot(kind: kind, family: family) else {
             throw WARPError.message("\(kind.label) · \(family.label) 尚无可导出的已完成优选缓存。")
         }
         return try NodeExporter.render(cache: cache, account: account, format: format, mtu: mtu)

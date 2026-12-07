@@ -27,16 +27,14 @@ enum EndpointProbe {
     private static func scan(journal: OptimizationJournal, account: WARPAccount, settings: UserSettings,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
         let tier = settings.strength
-        let deadline = now + Double(tier.budgetSeconds - (account.kind == .masque ? 1 : 0))
+        let deadline = now + Double(tier.budgetSeconds)
         let platform = CorePlatform(isExtension: false)
         try platform.prepare(family: settings.addressFamily)
         defer { platform.shutdown() }
         try CoreRuntime.setup(isExtension: false, family: settings.addressFamily, mtu: settings.effectiveMTU)
         var state = await journal.snapshot()
-        let scansOuter = state.scansOuter
-        let chained = account.kind == .wwarp
-        let targetCount = scansOuter ? 2 : tier.desiredResults
-        Diagnostics.record("selection protocol=\(account.kind.rawValue) outer=\(scansOuter) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) tun=false", process: "probe")
+        let targetCount = tier.desiredResults
+        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) tun=false", process: "probe")
         var waves = 0
         while state.completed.count < targetCount {
             try Task.checkCancellation()
@@ -44,14 +42,12 @@ enum EndpointProbe {
             if state.pending.isEmpty && remaining.isEmpty { break }
             do {
                 guard now < deadline else { throw BudgetReached() }
-                if chained {
-                    try await probeChainWave(state, account: account, settings: settings, platform: platform, deadline: deadline, progress: progress, journal: journal)
-                } else if state.pending.isEmpty || (account.kind != .masque && waves == 1 && !remaining.isEmpty) {
+                if state.pending.isEmpty || (waves == 1 && !remaining.isEmpty) {
                     let nodes = Array(remaining.prefix(tier.workers))
                     let fraction = Double(state.cursor) / Double(state.candidates.count)
-                    await progress(.progress(.init(stage: scansOuter ? .outerScreening : .screening,
-                        fraction: scansOuter ? 0.28 + 0.035 * fraction : 0.38 + 0.40 * fraction,
-                        title: scansOuter ? "外层握手筛选" : "并发握手筛选", detail: "通过候选节点建立 TLS 连接",
+                    await progress(.progress(.init(stage: .screening,
+                        fraction: 0.38 + 0.40 * fraction,
+                        title: "并发握手筛选", detail: "通过候选节点建立 TLS 连接",
                         substep: state.cursor + nodes.count, substepTotal: state.candidates.count, substepLabel: "候选节点")))
                     let passed = try await withListeners(nodes, account: account, settings: settings, platform: platform, coarse: true) { ports in
                         try await screen(nodes: nodes, ports: ports, timeout: Double(settings.probeTimeout), deadline: deadline)
@@ -61,11 +57,21 @@ enum EndpointProbe {
                     Diagnostics.record("TLS wave tested=\(nodes.count) passed=\(passed.count)", process: "probe")
                     waves += 1
                 } else {
-                    let endpoint = state.pending[0]
-                    let count = state.completed.count
-                    try await withListeners([endpoint], account: account, settings: settings, platform: platform, coarse: false) { ports in
-                        _ = try await retest(endpoint, port: ports[0], settings: settings, deadline: deadline, count: count,
-                            targetCount: targetCount, scansOuter: scansOuter, journal: journal, progress: progress)
+                    let needed = max(1, targetCount - state.completed.count)
+                    let batchSize = min(3, needed, state.pending.count)
+                    let batch = Array(state.pending.prefix(batchSize))
+                    let baseCount = state.completed.count
+                    try await withListeners(batch, account: account, settings: settings, platform: platform, coarse: false) { ports in
+                        try await withThrowingTaskGroup(of: Bool.self) { group in
+                            for (offset, endpoint) in batch.enumerated() {
+                                let port = ports[offset]
+                                group.addTask {
+                                    try await retest(endpoint, port: port, settings: settings, deadline: deadline, count: baseCount + offset,
+                                        targetCount: targetCount, journal: journal, progress: progress)
+                                }
+                            }
+                            for try await _ in group {}
+                        }
                     }
                 }
                 state = await journal.snapshot()
@@ -81,49 +87,17 @@ enum EndpointProbe {
         return state.completed
     }
 
-    private static func probeChainWave(_ state: OptimizationCheckpoint, account: WARPAccount, settings: UserSettings,
-        platform: CorePlatform, deadline: TimeInterval, progress: @escaping @Sendable (PreparationUpdate) async -> Void,
-        journal: OptimizationJournal) async throws {
-        // Keep verified carriers reachable across several inner candidates. Probe the shared identity serially.
-        let nodes = Array((state.pending + state.candidates.dropFirst(state.cursor).prefix(6)).prefix(6))
-        let target = settings.strength.desiredResults
-        try await withListeners(nodes, account: account, settings: settings, platform: platform, coarse: false) { ports in
-            var completed = state.completed.count
-            for (index, endpoint) in nodes.enumerated() {
-                try Task.checkCancellation()
-                if completed >= target { break }
-                if index >= state.pending.count {
-                    let cursor = state.cursor + index - state.pending.count
-                    let fraction = Double(cursor) / Double(state.candidates.count)
-                    await progress(.progress(.init(stage: .screening, fraction: 0.38 + 0.40 * fraction,
-                        title: "内层握手筛选", detail: "通过候选节点建立 TLS 连接",
-                        substep: cursor + 1, substepTotal: state.candidates.count, substepLabel: "候选节点")))
-                    let screened = try await handshake(index: index, kind: .wwarp, configured: Double(settings.probeTimeout), deadline: deadline) { timeout in
-                        try await NodeQualityProbe(port: ports[index], handshakeOnly: true).run(timeout: timeout)
-                    }
-                    try Task.checkCancellation()
-                    try await journal.advance(waveSize: 1, passed: screened == nil ? [] : [endpoint])
-                    if screened == nil { continue }
-                }
-                if try await retest(endpoint, port: ports[index], settings: settings, deadline: deadline, count: completed,
-                    targetCount: target, scansOuter: false, journal: journal, progress: progress) { completed += 1 }
-            }
-        }
-    }
-
     private static func retest(_ endpoint: WARPEndpoint, port: UInt16, settings: UserSettings, deadline: TimeInterval, count: Int,
-        targetCount: Int, scansOuter: Bool, journal: OptimizationJournal,
+        targetCount: Int, journal: OptimizationJournal,
         progress: @Sendable (PreparationUpdate) async -> Void) async throws -> Bool {
         let tier = settings.strength
         let observedLocation = LockedBox<ConnectionLocation?>(nil)
         let verifiedResult = try await verify(endpoint: endpoint, tier: tier, configured: Double(settings.probeTimeout), deadline: deadline) { round, timeout in
             let fraction = (Double(count) + Double(round) / Double(tier.minimumRounds)) / Double(targetCount)
-            let chained = endpoint.kind == .wwarp
-            let path = chained ? endpoint.name : endpoint.address
-            await progress(.progress(.init(stage: scansOuter ? .outerRetesting : .retesting,
-                fraction: scansOuter ? 0.315 + 0.04 * fraction : 0.55 + 0.39 * fraction,
-                title: scansOuter ? "验证外层 WARP 出口" : chained ? "验证双层 WARP 出口" : "验证 WARP 出口",
-                detail: "\(path) · \(count)/\(targetCount)",
+            await progress(.progress(.init(stage: .retesting,
+                fraction: 0.55 + 0.39 * fraction,
+                title: "验证 WARP 出口",
+                detail: "\(endpoint.address) · \(count)/\(targetCount)",
                 substep: round, substepTotal: tier.minimumRounds, substepLabel: "出口验证")))
             let outcome = try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
             if let loc = outcome.location { observedLocation.set(loc) }
@@ -136,9 +110,9 @@ enum EndpointProbe {
             result?.exitIP = loc.ip
         }
         try Task.checkCancellation()
-        try await journal.finish(result)
+        try await journal.finish(result, endpoint: endpoint)
         Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)", process: "probe")
-        if !scansOuter, let result { await progress(.sample(result)) }
+        if let result { await progress(.sample(result)) }
         return result != nil
     }
 
@@ -157,7 +131,7 @@ enum EndpointProbe {
         try platform.prepare(family: settings.addressFamily)
         defer { platform.shutdown() }
         try CoreRuntime.setup(isExtension: false, family: settings.addressFamily, mtu: settings.effectiveMTU)
-        let workers = account.kind == .wwarp ? 1 : 4
+        let workers = 4
         for offset in stride(from: 0, to: nodes.count, by: workers) {
             try Task.checkCancellation()
             let wave = Array(nodes.dropFirst(offset).prefix(workers))
@@ -216,24 +190,19 @@ enum EndpointProbe {
     }
     static func handshake(index: Int, kind: WARPProtocol, configured: TimeInterval, deadline: TimeInterval,
                           probe: (TimeInterval) async throws -> Int32) async throws -> Handshake? {
-        let cap = kind == .masque ? min(5, configured) : configured
-        var retry = false
-        while true {
+        try Task.checkCancellation()
+        let remaining = deadline - now
+        guard remaining > 0 else { throw BudgetReached() }
+        do {
+            let latency = try await probe(min(remaining, configured))
+            guard now < deadline else { throw BudgetReached() }
+            return Handshake(index: index, elapsed: latency, retried: false)
+        } catch {
             try Task.checkCancellation()
-            let remaining = deadline - now
-            guard remaining > 0, !retry || remaining >= 1 else { throw BudgetReached() }
-            do {
-                let latency = try await probe(min(remaining, cap))
-                guard now < deadline else { throw BudgetReached() }
-                return Handshake(index: index, elapsed: latency, retried: retry)
-            } catch {
-                try Task.checkCancellation()
-                guard now < deadline, !(error is BudgetReached) else { throw BudgetReached() }
-                guard NodeQualityProbe.transient(error) else { return nil }
-                if kind == .masque && !retry { retry = true; continue }
-                guard remaining >= cap else { throw BudgetReached() }
-                return nil
-            }
+            guard now < deadline, !(error is BudgetReached) else { throw BudgetReached() }
+            guard NodeQualityProbe.transient(error) else { return nil }
+            guard remaining >= configured else { throw BudgetReached() }
+            return nil
         }
     }
     static func verify(endpoint: WARPEndpoint, tier: UserSettings.Strength, configured: TimeInterval, deadline: TimeInterval,
@@ -267,7 +236,8 @@ enum EndpointProbe {
             if successes + rounds - round < 2 { return nil }
         }
         let result = ProbeResult(endpoint: endpoint, samples: samples, testedAt: Date(), qualityVersion: 4)
-        return result.passedTraceVerification ? result : nil
+        guard result.passedTraceVerification, let median = result.median, median <= 1200 else { return nil }
+        return result
     }
 }
 

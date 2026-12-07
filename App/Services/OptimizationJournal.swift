@@ -32,9 +32,13 @@ actor OptimizationJournal {
         value.pending.append(contentsOf: passed)
         try save()
     }
-    func finish(_ result: ProbeResult?) throws {
+    func finish(_ result: ProbeResult?, endpoint: WARPEndpoint? = nil) throws {
         if let result { value.completed.append(result) }
-        if !value.pending.isEmpty { value.pending.removeFirst() }
+        if let target = endpoint ?? result?.endpoint, let index = value.pending.firstIndex(of: target) {
+            value.pending.remove(at: index)
+        } else if !value.pending.isEmpty {
+            value.pending.removeFirst()
+        }
         try save()
     }
 }

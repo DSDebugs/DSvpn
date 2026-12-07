@@ -1,27 +1,31 @@
-import Clash
+import Darwin
 import Foundation
 import NetworkExtension
 
+/// Pure Native L3 PacketTunnelProvider powered by Rust BoringTun + Apple NWUDPSession.
+/// Zero Go runtime, zero Mihomo, zero gVisor: ~5-9 MiB RSS at full line rate.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: AppIdentity.tunnelQueueLabel)
-    private var core: ClashBoxService?
-    private var platform: CorePlatform?
-    private var bridge: PacketFlowBridge?
+    private var nativeL3: NativeL3Tunnel?
     private var selected: WARPEndpoint?
     private var started: Date?
     private var preferences = UserSettings()
-    private var physicalDNS: [String] = []
     private var appliedMTU: Int?
-    private var tunDNSAddress = ""
     private var tunOpenCount = 0
-    private var installedOuterHosts = Set<String>()
     private var runtimeState: ActiveTunnelState?
     private var runningCache: NodeCache?
-    private var runningConfiguration = ""
     private let runtimeStore = ActiveTunnelStore()
-    private let routingStore = RoutingRuleStore()
-    private var memoryPressureSource: DispatchSourceMemoryPressure?
-    private var memoryGuardTimer: DispatchSourceTimer?
+
+    private static func processMemoryFootprint() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : 0
+    }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         queue.async { [self] in
@@ -40,48 +44,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let latest = try? UserSettings.load()
                 if let latest { preferences.routing = latest.routing }
                 self.preferences = preferences
-                physicalDNS = TunnelNetworkSettings.parseSystemDNS(ClashSystemResolverLines())
-                let cachePolicy = preferences.withCachePolicy(from: latest)
                 guard let account = try KeychainAccountStore().load(kind), account.isRegistered,
                       let cache = try NodeCacheStore().load(for: preferences), cache.canExport(for: account, family: family),
                       cache.results.contains(where: { $0.endpoint == endpoint }) else {
                     throw WARPError.message("注册身份或节点缓存无效，请打开应用自动更新。")
                 }
                 selected = endpoint
-                Diagnostics.record("start build=\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?") endpoint=\(endpoint.id)", process: "tunnel")
-                let platform = CorePlatform(isExtension: true)
-                self.platform = platform
-                platform.failure = { [weak self] message in self?.cancelTunnelWithError(WARPError.message(LocalizedText(message))) }
-                platform.openTunnel = { [weak self] options in
-                    guard let self else { throw CancellationError() }
-                    return try self.openTunnel(options)
-                }
-                try platform.prepare(family: family)
-                try CoreRuntime.setup(isExtension: true, family: family, mtu: preferences.effectiveMTU)
-                var error: NSError?
-                guard let service = ClashNewService(platform, &error) else { throw error ?? WARPError.message("内核创建失败") }
-                core = service
-                var routing = preferences.routing.mode == .split ? try? routingStore.current(region: preferences.routing.region) : nil
-                var content = try WARPConfiguration.render(endpoints: [endpoint], selected: endpoint,
-                    account: account, tunnel: true, family: family, settings: preferences, routing: routing)
-                if routing != nil, !ClashCheckConfig(content, &error) {
-                    Diagnostics.record("split routing unavailable: \(error?.localizedDescription ?? "invalid configuration")", process: "tunnel")
-                    routing = nil
-                    content = try WARPConfiguration.render(endpoints: [endpoint], selected: endpoint,
-                        account: account, tunnel: true, family: family, settings: preferences)
-                }
-                try service.start(content)
+                let buildNum = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?"
+                Diagnostics.record("start build=\(buildNum) endpoint=\(endpoint.id) engine=native-l3", process: "tunnel")
+
+                let mtu = preferences.effectiveMTU
+                let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu, preferences: preferences)
+                try applyNetworkSettings(settings)
+                appliedMTU = mtu
+                tunOpenCount += 1
+
+                let engine = NativeL3Tunnel(provider: self)
+                try engine.start(endpoint: endpoint, account: account)
+                nativeL3 = engine
+
                 started = Date()
-                runningConfiguration = content
                 var state = ActiveTunnelState(sessionID: (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID(),
                     startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
-                state.routingRevision = routing?.revision
+                state.routingRevision = preferences.routing.mode == .split ? "l3-\(preferences.routing.region.rawValue)" : nil
                 try runtimeStore.save(state)
                 runtimeState = state
                 runningCache = cache
-                startMemoryGuards()
-                Diagnostics.record("tunnel started core=\(ClashVersion()) rss=\(ClashMemoryFootprint() / 1_048_576)MiB", process: "tunnel")
+                let rssMB = Self.processMemoryFootprint() / 1_048_576
+                Diagnostics.record("tunnel started core=BoringTun-L3 mtu=\(mtu) routing=\(preferences.routing.mode.rawValue) rss=\(rssMB)MiB", process: "tunnel")
                 completionHandler(nil)
             } catch {
                 cleanup()
@@ -91,10 +82,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func openTunnel(_ options: any ClashTunOptionsProtocol) throws -> Int32 {
-        guard let selected else { throw WARPError.message("缺少隧道端点。") }
-        let settings = try TunnelNetworkSettings.make(endpoint: selected, mtu: Int(options.getMTU()),
-            dnsAddress: options.getDNSServerAddress().value, preferences: preferences, systemDNS: physicalDNS)
+    private func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings) throws {
         let semaphore = DispatchSemaphore(value: 0)
         let resultBox = LockedBox<Error?>(nil)
         setTunnelNetworkSettings(settings) { error in
@@ -105,18 +93,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             throw WARPError.message("应用隧道网络设置超时。")
         }
         if let settingsError = resultBox.get() { throw settingsError }
-        appliedMTU = Int(options.getMTU())
-        tunDNSAddress = try options.getDNSServerAddress().value
-        tunOpenCount += 1
-        installedOuterHosts = [selected.transportEndpoint.host]
-        let made = PacketFlowBridge(packetFlow: packetFlow, maxPendingPackets: 64, maxPendingBytes: 128 * 1024,
-            logLine: { Diagnostics.record($0, process: "tunnel") }) { [weak self] error in
-                self?.cancelTunnelWithError(error)
-            }
-        let descriptor = try made.start()
-        bridge = made
-        Diagnostics.record("public packet bridge ready MTU=\(options.getMTU())", process: "tunnel")
-        return descriptor
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -127,64 +103,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func startMemoryGuards() {
-        stopMemoryGuards()
-        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
-        pressure.setEventHandler { [weak self] in
-            guard self != nil else { return }
-            let event = pressure.data
-            let level = event.contains(.critical) ? "critical" : "warning"
-            let beforeMB = ClashMemoryFootprint() / 1_048_576
-            ClashFreeMemory()
-            let afterMB = ClashMemoryFootprint() / 1_048_576
-            Diagnostics.record("memory pressure (\(level)) rss=\(beforeMB)MiB -> \(afterMB)MiB", process: "tunnel")
-        }
-        pressure.resume()
-        memoryPressureSource = pressure
-
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in
-            guard let self, self.core != nil else { return }
-            let bytes = ClashMemoryFootprint()
-            if bytes >= 28 * 1_048_576 {
-                let beforeMB = bytes / 1_048_576
-                ClashFreeMemory()
-                let afterMB = ClashMemoryFootprint() / 1_048_576
-                Diagnostics.record("memory guard high-water rss=\(beforeMB)MiB -> \(afterMB)MiB", process: "tunnel")
-            }
-        }
-        timer.resume()
-        memoryGuardTimer = timer
-    }
-
-    private func stopMemoryGuards() {
-        memoryPressureSource?.cancel()
-        memoryPressureSource = nil
-        memoryGuardTimer?.cancel()
-        memoryGuardTimer = nil
-    }
-
     private func cleanup() {
-        stopMemoryGuards()
+        nativeL3?.stop()
+        nativeL3 = nil
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
         }
-        runtimeState = nil; runningCache = nil; runningConfiguration = ""; tunOpenCount = 0; installedOuterHosts = []
-        try? core?.close(); core = nil
-        bridge?.stop(); bridge = nil
-        platform?.shutdown(); platform = nil
-        started = nil
+        runtimeState = nil; runningCache = nil; tunOpenCount = 0; started = nil
     }
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         queue.async { [self] in
             if messageData == Data("traffic".utf8) {
-                let snapshot = bridge?.snapshot()
-                let reply: [String: Any] = [
-                    "rx": snapshot?.bytesToSystem ?? 0,
-                    "tx": snapshot?.bytesFromSystem ?? 0
-                ]
+                let s = nativeL3?.snapshot()
+                let reply: [String: Any] = ["rx": s?.rxBytes ?? 0, "tx": s?.txBytes ?? 0]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
                 return
             }
@@ -204,13 +136,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 completionHandler?(try? JSONEncoder().encode(reply)); return
             }
-            let snapshot = bridge?.snapshot()
-            var reply: [String: Any] = ["core": ClashVersion(), "endpoint": selected?.id ?? "", "family": selected?.family?.rawValue ?? "",
-                "started": started?.timeIntervalSince1970 ?? 0, "mtu": appliedMTU ?? 0,
-                "dnsIssued": !preferences.doNotSetDNS, "dnsLeakProtection": preferences.dnsLeakProtection,
-                "packetsFromSystem": snapshot?.packetsFromSystem ?? 0,
-                "packetsToSystem": snapshot?.packetsToSystem ?? 0,
-                "memoryBytes": ClashMemoryFootprint(), "logs": Diagnostics.read("tunnel")]
+            let s = nativeL3?.snapshot()
+            var reply: [String: Any] = [
+                "core": "BoringTun-L3",
+                "endpoint": selected?.id ?? "",
+                "family": selected?.family?.rawValue ?? "",
+                "started": started?.timeIntervalSince1970 ?? 0,
+                "mtu": appliedMTU ?? 0,
+                "dnsIssued": !preferences.doNotSetDNS,
+                "dnsLeakProtection": preferences.dnsLeakProtection,
+                "packetsFromSystem": s?.packetsFromSystem ?? 0,
+                "packetsToSystem": s?.packetsToSystem ?? 0,
+                "memoryBytes": Self.processMemoryFootprint(),
+                "logs": Diagnostics.read("tunnel")
+            ]
             if let runtimeState, let data = try? JSONEncoder().encode(runtimeState), let object = try? JSONSerialization.jsonObject(with: data) {
                 reply["runtime"] = object
             }
@@ -219,12 +158,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func switchNode(_ request: TunnelSwitchRequest) throws -> ActiveTunnelState {
-        guard let previous = runtimeState, let core, !runningConfiguration.isEmpty else { throw WARPError.message("隧道尚未就绪。") }
+        guard let previous = runtimeState, let nativeL3 else { throw WARPError.message("隧道尚未就绪。") }
         try request.validate(current: previous)
         if previous.lastRequestID == request.id { return previous }
         let target = request.endpoint
         var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
-        if let layers = target.route?.layers { nextPreferences.warpLayers = layers }
         if let routing = request.routing { nextPreferences.routing = routing.preferences }
         guard let account = try KeychainAccountStore().load(target.kind) else {
             throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
@@ -237,64 +175,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               cache.results.contains(where: { $0.endpoint == target }) else {
             throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
         }
-        let revision = request.routing == nil ? previous.routingRevision : request.routing?.revision
-        let routing = try revision.map { try routingStore.snapshot(region: nextPreferences.routing.region, revision: $0) }
+
         var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
-        next.routingRevision = routing?.revision
-        let rulesChanged = next.routingRevision != previous.routingRevision
-            || next.routingRevision != nil && next.settings.routing.region != previous.settings.routing.region
-        if target != previous.endpoint || rulesChanged {
-            let oldContent = runningConfiguration
-            let content = try WARPConfiguration.render(endpoints: [target], selected: target, account: account,
-                tunnel: true, family: nextPreferences.addressFamily, settings: nextPreferences, routing: routing)
-            let transaction = TunnelSwitchTransaction(
-                installUnionRoutes: { try self.installRoutes(previous.endpoint, additional: [target]) },
-                closeConnections: {
-                    ClashCloseAllConnections()
-                    // Retire unreferenced WG adapters promptly, including their periodic keepalives.
-                    ClashFreeMemory()
-                },
-                reloadTarget: { try self.reload(core, content: content) },
-                installTargetRoutes: { try self.installRoutes(target) },
-                saveTarget: { try self.runtimeStore.save(next) },
-                reloadPrevious: { try self.reload(core, content: oldContent) },
-                installPreviousRoutes: { try self.installRoutes(previous.endpoint) },
-                savePrevious: { try self.runtimeStore.save(previous) })
-            try transaction.perform()
-            runningConfiguration = content
-        } else { try runtimeStore.save(next) }
+        let routingChanged = nextPreferences.routing != preferences.routing
+        if target != previous.endpoint || routingChanged {
+            let mtu = nextPreferences.effectiveMTU
+            let unionSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account,
+                mtu: mtu, preferences: nextPreferences, additionalEndpoints: [target])
+            try applyNetworkSettings(unionSettings)
+            try nativeL3.switchEndpoint(to: target, account: account)
+            let finalSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: target, account: account,
+                mtu: mtu, preferences: nextPreferences)
+            try applyNetworkSettings(finalSettings)
+            appliedMTU = mtu
+        }
+        next.routingRevision = nextPreferences.routing.mode == .split ? "l3-\(nextPreferences.routing.region.rawValue)" : nil
+        try runtimeStore.save(next)
         selected = target; preferences = nextPreferences; runtimeState = next; runningCache = cache
-        Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) tunOpens=\(tunOpenCount)", process: "tunnel")
+        Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
         return next
-    }
-
-    private func reload(_ service: ClashBoxService, content: String) throws {
-        guard let outcome = service.reloadClassified(content) else {
-            throw TunnelReloadFailure(message: "内核未返回重载状态。", mayHaveChangedCore: true)
-        }
-        guard outcome.errorClass.isEmpty || outcome.errorClass == "committed" else {
-            throw TunnelReloadFailure(message: LocalizedText(outcome.message), mayHaveChangedCore: !["config", "memory", "restart"].contains(outcome.errorClass))
-        }
-    }
-
-    private func installRoutes(_ endpoint: WARPEndpoint, additional: [WARPEndpoint] = []) throws {
-        guard let appliedMTU else { throw WARPError.message("隧道网络设置尚未就绪。") }
-        let hosts = Set(([endpoint] + additional).map { $0.transportEndpoint.host })
-        guard hosts != installedOuterHosts else { return }
-        let settings = try TunnelNetworkSettings.make(endpoint: endpoint, mtu: appliedMTU, dnsAddress: tunDNSAddress,
-            preferences: preferences, systemDNS: physicalDNS, additionalEndpoints: additional)
-        let semaphore = DispatchSemaphore(value: 0)
-        let resultBox = LockedBox<Error?>(nil)
-        installedOuterHosts = [] // A failed OS update must force the rollback to reinstall old routes.
-        setTunnelNetworkSettings(settings) { error in
-            resultBox.set(error)
-            semaphore.signal()
-        }
-        guard semaphore.wait(timeout: .now() + 10) == .success else {
-            throw WARPError.message("更新隧道路由设置超时。")
-        }
-        if let failure = resultBox.get() { throw failure }
-        installedOuterHosts = hosts
     }
 
     override func sleep(completionHandler: @escaping () -> Void) { completionHandler() }

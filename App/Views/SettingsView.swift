@@ -23,65 +23,49 @@ struct SettingsView: View {
                     set: { setting(\.language).wrappedValue = $0 }
                 )) { $0.resolved.nativeName }
                 .accessibilityIdentifier("languagePicker")
+
+                choiceRow("网络协议栈", icon: "network", iconColor: .pink,
+                          choices: IPAddressFamily.allCases, selection: setting(\.addressFamily)) {
+                    t(LocalizedText($0.label))
+                }
+                .disabled(!model.canChangeProtocol)
+                .accessibilityIdentifier("settingsAddressFamilyPicker")
+
+                choiceRow("优选强度", icon: "waveform.path.ecg", iconColor: DSTheme.emerald,
+                          choices: UserSettings.Strength.allCases, selection: setting(\.strength)) {
+                    t(LocalizedText($0.label))
+                }
+                .accessibilityIdentifier("settingsStrengthPicker")
             } header: {
                 Text(t("通用"))
             }
 
-            // Section 2: 分流规则
+            // Section 2: 内核与分流
             Section {
-                choiceRow("当前地区", icon: "map.fill", iconColor: .purple,
+                HStack(spacing: 12) {
+                    settingsIcon("bolt.shield.fill", color: .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(t("隧道引擎"))
+                            .foregroundStyle(Color(.label))
+                        Text(t("Rust BoringTun · 零限速低内存"))
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    }
+                    Spacer()
+                    Text(t("原生 L3"))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(DSTheme.emerald)
+                }
+                .accessibilityIdentifier("tunnelEngineRow")
+
+                choiceRow("直连区域", icon: "map.fill", iconColor: .red,
                           choices: RoutingRegion.allCases, selection: setting(\.routing.region)) { t($0.label) }
                     .disabled(!model.canChangeProtocol)
                     .accessibilityIdentifier("routingRegionPicker")
-
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 12) {
-                        settingsIcon("checkmark.shield.fill", color: DSTheme.emerald)
-                        let date = model.routingLastUpdated?.formatted(.dateTime.year().month().day().locale(model.settings.language.locale))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("规则状态"))
-                                .foregroundStyle(Color(.label))
-                            Text(date.map { "\(t("已最新")) · \($0)" } ?? t("尚未下载"))
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .font(.caption)
-                                .accessibilityIdentifier("routingUpdatedAt")
-                        }
-                        Spacer()
-                        Button {
-                            model.downloadRoutingRules()
-                        } label: {
-                            Text(t("更新"))
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(DSTheme.sapphire)
-                        .disabled(model.routingDownloading)
-                        .accessibilityIdentifier("downloadRoutingRules")
-                    }
-                    if let update = model.routingUpdateProgress {
-                        let isError = update.title.key.hasPrefix("更新失败") || update.title.key.hasPrefix("路由切换失败")
-                        Text(t(update.title))
-                            .font(.caption)
-                            .foregroundStyle(isError ? Color.orange : Color(.secondaryLabel))
-                            .padding(.top, 2)
-                            .accessibilityIdentifier("routingDownloadStatus")
-                        if model.routingDownloading {
-                            if let fraction = update.fraction {
-                                ProgressView(value: fraction).accessibilityIdentifier("routingDownloadProgress")
-                            } else {
-                                ProgressView().progressViewStyle(.linear).accessibilityIdentifier("routingDownloadProgress")
-                            }
-                        }
-                    }
-                }
             } header: {
-                Text(t("分流规则"))
+                Text(t("内核与分流"))
             } footer: {
-                if model.routingUsesGlobalFallback {
-                    Text(t("该地区规则暂不可用，分流就绪前使用全局路由。"))
-                }
+                Text(t("智能分流采用 iOS 内核级直连路由表，零扩展内存占用，无需下载规则文件。"))
             }
 
             // Section 3: 更多
@@ -90,9 +74,9 @@ struct SettingsView: View {
                     AdvancedSettingsView(model: model)
                 } label: {
                     HStack(spacing: 12) {
-                        settingsIcon("slider.horizontal.3", color: Color(.systemGray))
+                        settingsIcon("slider.horizontal.3", color: DSTheme.sapphire)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(t("高级选项"))
+                            Text(t("高级设置"))
                                 .foregroundStyle(Color(.label))
                             Text(t("DNS、MTU、节点缓存、导出与诊断"))
                                 .font(.caption)
@@ -103,8 +87,19 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("advancedSettingsButton")
 
+                NavigationLink {
+                    TermsOfUseView(language: model.settings.language, agree: {})
+                } label: {
+                    HStack(spacing: 12) {
+                        settingsIcon("doc.text.fill", color: .purple)
+                        Text(t("使用条款"))
+                            .foregroundStyle(Color(.label))
+                    }
+                }
+                .accessibilityIdentifier("termsOfUseRow")
+
                 HStack(spacing: 12) {
-                    settingsIcon("info.circle.fill", color: Color(.systemGray2))
+                    settingsIcon("info.circle.fill", color: Color(.systemGray))
                     Text(t("版本"))
                         .foregroundStyle(Color(.label))
                     Spacer()
@@ -116,7 +111,7 @@ struct SettingsView: View {
                 .accessibilityIdentifier("versionRow")
 
                 HStack(spacing: 12) {
-                    settingsIcon("person.fill", color: .pink)
+                    settingsIcon("person.fill", color: .indigo)
                     Text(t("作者"))
                         .foregroundStyle(Color(.label))
                     Spacer()
@@ -203,48 +198,7 @@ struct SettingsView: View {
     }
 }
 
-private struct SettingsBackGesture: UIViewControllerRepresentable {
-    let edgeOnly: Bool
-
-    func makeUIViewController(context: Context) -> Controller { Controller() }
-    func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.edgeOnly = edgeOnly
-        controller.updateGesture()
-    }
-
-    final class Controller: UIViewController {
-        var edgeOnly = false
-        private weak var disabledGesture: UIGestureRecognizer?
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            updateGesture()
-        }
-
-        override func viewDidDisappear(_ animated: Bool) {
-            super.viewDidDisappear(animated)
-            restoreGesture()
-        }
-
-        func updateGesture() {
-            guard edgeOnly else { restoreGesture(); return }
-            guard let navigationController else { return }
-            let edge = navigationController.interactivePopGestureRecognizer
-            if let content = navigationController.view.gestureRecognizers?.first(where: {
-                $0 !== edge && $0 is UIPanGestureRecognizer && String(describing: type(of: $0)).contains("Content")
-            }), content.isEnabled {
-                content.isEnabled = false
-                disabledGesture = content
-            }
-        }
-
-        private func restoreGesture() {
-            disabledGesture?.isEnabled = true
-            disabledGesture = nil
-        }
-    }
-}
-
+/// Native push-in selection list that replaces popup `Menu` pickers in Settings/Advanced forms.
 struct SettingsSelectionList<Value: Hashable>: View {
     let title: String
     let choices: [Value]
@@ -259,7 +213,7 @@ struct SettingsSelectionList<Value: Hashable>: View {
                     selection = choice
                     dismiss()
                 } label: {
-                    HStack(spacing: 12) {
+                    HStack {
                         Text(label(choice))
                             .foregroundStyle(Color(.label))
                         Spacer()
@@ -276,5 +230,71 @@ struct SettingsSelectionList<Value: Hashable>: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct SettingsBackGesture: UIViewControllerRepresentable {
+    let edgeOnly: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller()
+        controller.coordinator = context.coordinator
+        controller.edgeOnly = edgeOnly
+        return controller
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.edgeOnly = edgeOnly
+        controller.install()
+    }
+
+    static func dismantleUIViewController(_ controller: Controller, coordinator: Coordinator) {
+        coordinator.restore()
+    }
+
+    final class Controller: UIViewController {
+        weak var coordinator: Coordinator?
+        var edgeOnly = false
+        override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); install() }
+        func install() {
+            guard let navigation = navigationController else { return }
+            coordinator?.install(on: navigation, edgeOnly: edgeOnly)
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private weak var navigation: UINavigationController?
+        private weak var previousDelegate: (any UIGestureRecognizerDelegate)?
+        private var edgeOnly = false
+        private var installed = false
+
+        func install(on navigation: UINavigationController, edgeOnly: Bool) {
+            self.edgeOnly = edgeOnly
+            if !installed || self.navigation !== navigation {
+                restore()
+                self.navigation = navigation
+                previousDelegate = navigation.interactivePopGestureRecognizer?.delegate
+                installed = true
+            }
+            navigation.interactivePopGestureRecognizer?.isEnabled = true
+            navigation.interactivePopGestureRecognizer?.delegate = self
+        }
+
+        func restore() {
+            guard installed else { return }
+            navigation?.interactivePopGestureRecognizer?.delegate = previousDelegate
+            navigation = nil
+            previousDelegate = nil
+            installed = false
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let navigation, navigation.viewControllers.count > 1 else { return false }
+            guard edgeOnly, let view = gestureRecognizer.view else { return true }
+            let x = gestureRecognizer.location(in: view).x
+            return x <= 32 || x >= view.bounds.width - 32
+        }
     }
 }

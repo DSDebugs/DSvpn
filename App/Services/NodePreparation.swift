@@ -52,36 +52,13 @@ actor MihomoOptimizer: NodeOptimizing {
         }
         initial.progress.steps = initial.progress.steps ?? steps
         try checkpoints.save(initial)
-        if initial.scansOuter, let layers = config.activeLayers, let carrier = account.outer?.identity {
-            let outer = carrier.identity(for: layers.outer)
-            let journal = OptimizationJournal(initial, store: checkpoints)
-            await journal.publish(.progress(initial.progress), to: progress)
-            let measured = try await EndpointProbe.run(journal: journal, account: outer, settings: config.forProtocol(outer.kind),
-                progress: { await journal.publish($0, to: progress) })
-            try Task.checkCancellation()
-            guard !measured.isEmpty else {
-                try checkpoints.remove(for: config)
-                throw WARPError.message("没有外层节点通过 WARP 出口验证。")
-            }
-            let carriers = measured.sorted(by: ProbeResult.isBetter).map(\.endpoint)
-            let hints = NodeCacheStore().optimizationHints(for: account, family: .ipv4, strength: config.strength,
-                previous: previous, layers: layers)
-            let adjacent = compatibleHistory(account: account, settings: config, layers: layers)
-            let candidates = EndpointCatalog.chainedCandidates(inner: account.identity(for: layers.inner), carriers: carriers,
-                layers: layers, history: hints, strength: config.strength, preferred: adjacent.map(\.innerEndpoint))
-            initial = OptimizationCheckpoint(account: account, settings: config, candidates: candidates, now: initial.startedAt,
-                userInitiated: initial.userInitiated == true)
-            initial.progress.steps = steps
-            // The replacement only happens after the outer measurements and inner candidate list are ready.
-            try checkpoints.save(initial)
-            Diagnostics.record("chain outer verified=\(carriers.count) inner candidates=\(candidates.count)", process: "app")
-        }
+
         let journal = OptimizationJournal(initial, store: checkpoints)
         let publish: @Sendable (PreparationUpdate) async -> Void = { await journal.publish($0, to: progress) }
         await publish(.progress(initial.progress))
         for result in initial.completed { await publish(.sample(result)) }
         let measured = try await EndpointProbe.run(journal: journal, account: account, settings: config, progress: publish)
-        guard config.activeLayers == nil, !measured.isEmpty, let previous, previous.schema == 5,
+        guard !measured.isEmpty, let previous, previous.schema == 5,
               previous.isValid(for: account, now: Date(), family: config.addressFamily, settings: config) else { return measured }
         let state = await journal.snapshot()
         let seen = Set(state.candidates.prefix(state.cursor).map(\.id))
@@ -97,27 +74,10 @@ actor MihomoOptimizer: NodeOptimizing {
     private func makeCheckpoint(account: WARPAccount, settings: UserSettings, previous: NodeCache?) throws -> OptimizationCheckpoint {
         let history = NodeCacheStore()
         let hints = history.optimizationHints(for: account, family: settings.addressFamily, strength: settings.strength,
-            previous: previous, layers: settings.activeLayers)
-        if let layers = settings.activeLayers {
-            guard let outer = account.outer?.identity, account.isRegistered else {
-                throw WARPError.message("WARP-in-WARP 需要两个独立的有效注册身份。")
-            }
-            let sharedCarriers = compatibleHistory(account: account, settings: settings, layers: layers)
-            let identity = outer.identity(for: layers.outer)
-            let candidates = EndpointCatalog.candidates(account: identity,
-                history: (hints + sharedCarriers).map(\.transportEndpoint), strength: settings.strength,
-                preferred: identity.endpoints + WARPEndpoint.fixtures(for: identity.kind))
-            return OptimizationCheckpoint(account: account, settings: settings, candidates: candidates,
-                userInitiated: userInitiated, scansOuter: true)
-        }
+            previous: previous)
         let candidates = EndpointCatalog.candidates(account: account, history: hints,
             family: settings.addressFamily, strength: settings.strength)
         return OptimizationCheckpoint(account: account, settings: settings, candidates: candidates, userInitiated: userInitiated)
-    }
-
-    private func compatibleHistory(account: WARPAccount, settings: UserSettings, layers: WARPLayers) -> [WARPEndpoint] {
-        let adjacent = WARPLayers(inner: layers.inner == .wg ? .awg : .wg, outer: layers.outer)
-        return NodeCacheStore().optimizationHints(for: account, family: .ipv4, strength: settings.strength, previous: nil, layers: adjacent)
     }
 }
 

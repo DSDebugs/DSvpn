@@ -76,19 +76,10 @@ struct AdvancedSettingsView: View {
                 .opacity(model.settings.doNotSetDNS ? 0.45 : 1)
                 inputError(.dns)
 
-                if model.settings.activeLayers != nil {
-                    HStack {
-                        Text(t("地址族"))
-                        Spacer()
-                        Text("IPv4").foregroundStyle(.secondary)
-                    }
-                    .accessibilityIdentifier("addressFamilyPicker")
-                } else {
-                    choiceMenu("地址族", choices: IPAddressFamily.allCases, selection: setting(\.addressFamily)) {
-                        t(LocalizedText($0.label))
-                    }
-                    .accessibilityIdentifier("addressFamilyPicker")
+                choiceMenu("地址族", choices: IPAddressFamily.allCases, selection: setting(\.addressFamily)) {
+                    t(LocalizedText($0.label))
                 }
+                .accessibilityIdentifier("addressFamilyPicker")
 
                 HStack {
                     Text(t("MTU"))

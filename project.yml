@@ -8,8 +8,8 @@ options:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 1.2.1
-    CURRENT_PROJECT_VERSION: 10041
+    MARKETING_VERSION: 2.0.0
+    CURRENT_PROJECT_VERSION: 10046
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -108,12 +108,7 @@ targets:
         excludes: ['*.entitlements']
       - path: Localizations
         buildPhase: resources
-      - path: BundledRoutingRules
-        type: folder
-        buildPhase: resources
       - path: Shared
-      - path: Vendor/ClashAdapter
-        excludes: [LICENSE]
     info:
       path: PacketTunnel/Info.plist
       properties:
@@ -132,9 +127,10 @@ targets:
         CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
         APPLICATION_EXTENSION_API_ONLY: true
         LD_RUNPATH_SEARCH_PATHS: ['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']
-    dependencies:
-      - target: Clash
-        embed: false
+        SWIFT_INCLUDE_PATHS: ['$(inherited)', '$(SRCROOT)/RustL3/include']
+        HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/RustL3/include']
+        LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/Vendor/RustL3']
+        OTHER_LDFLAGS: ['$(inherited)', '-ldsvpn_l3']
   DSVPNTests:
     type: bundle.unit-test
     platform: iOS

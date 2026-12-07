@@ -11,22 +11,32 @@ struct CachedNodeChoice: Equatable, Sendable {
     }
 
     static func rankedEndpoints(in cache: NodeCache, measurements: [String: NodeMeasurement]) -> [WARPEndpoint] {
-        let endpoints = cache.results.map(\.endpoint)
-        // Keep the stability ranking within each group. A recent failure only defers that node.
-        let failed = Set(measurements.filter { ($0.value.latencyMS ?? 0) < 0 }.keys)
-        return endpoints.filter { !failed.contains($0.id) } + endpoints.filter { failed.contains($0.id) }
+        let indexed = Array(cache.results.map(\.endpoint).enumerated())
+        let measuredOK = indexed
+            .compactMap { idx, ep -> (Int, WARPEndpoint, Int)? in
+                guard let ms = measurements[ep.id]?.latencyMS, ms > 0 else { return nil }
+                return (idx, ep, ms)
+            }
+            .sorted { lhs, rhs in
+                if lhs.2 != rhs.2 { return lhs.2 < rhs.2 }
+                return lhs.0 < rhs.0
+            }
+            .map(\.1)
+        let unmeasured = indexed
+            .filter { measurements[$0.element.id]?.latencyMS == nil }
+            .map(\.element)
+        let failed = indexed
+            .filter { (measurements[$0.element.id]?.latencyMS ?? 0) < 0 }
+            .map(\.element)
+        return measuredOK + unmeasured + failed
     }
 }
 
 enum CachedTunnelTarget {
     /// A cache must match the running network snapshot; queued MTU/DNS changes stay queued.
     static func load(kind: WARPProtocol, running: UserSettings, latest: UserSettings,
-        accounts: any AccountStoring, caches: any NodeCacheStoring, now: Date = Date(),
-        layers: WARPLayers? = nil) throws -> NodeCache? {
-        var target = running.forProtocol(kind).withCachePolicy(from: latest)
-        if kind == .wwarp { target.warpLayers = layers ?? latest.warpLayers }
-        else if running.tunnelProtocol == .wwarp { target.addressFamily = latest.addressFamily }
-        let settings = target.connectionSettings
+        accounts: any AccountStoring, caches: any NodeCacheStoring, now: Date = Date()) throws -> NodeCache? {
+        let settings = running.forProtocol(kind).withCachePolicy(from: latest)
         guard settings.addressFamily == running.addressFamily,
               let account = try accounts.load(kind), let cache = try caches.load(for: settings),
               cache.isValid(for: account, now: now, family: settings.addressFamily, settings: settings) else { return nil }
@@ -90,7 +100,7 @@ struct TunnelSwitchRequest: Codable, Sendable {
     func usesMeasurementCache(_ cache: NodeCache, runningCache: NodeCache?, account: WARPAccount, current: ActiveTunnelState) -> Bool {
         // A live measurement may recheck expired nodes from the cache used by this tunnel.
         measurementCacheCreatedAt == cache.createdAt && runningCache == cache
-            && endpoint.kind == current.endpoint.kind && endpoint.route?.layers == current.settings.activeLayers
+            && endpoint.kind == current.endpoint.kind
             && cache.canExport(for: account, family: current.settings.addressFamily)
     }
     func isConfirmed(by state: ActiveTunnelState) -> Bool {
