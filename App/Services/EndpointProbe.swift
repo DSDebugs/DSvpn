@@ -270,3 +270,12 @@ enum EndpointProbe {
         return result.passedTraceVerification ? result : nil
     }
 }
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) { self.value = value }
+    func set(_ newValue: T) { lock.lock(); defer { lock.unlock() }; value = newValue }
+    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
+}
