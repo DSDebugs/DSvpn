@@ -3,7 +3,7 @@ import Foundation
 import NetworkExtension
 
 /// Pure Native L3 PacketTunnelProvider powered by Rust BoringTun + Apple NWUDPSession.
-/// Zero Go runtime, zero Mihomo, zero gVisor: ~5-9 MiB RSS at full line rate.
+/// Zero Go runtime, zero Mihomo, zero gVisor: ~3-9 MiB RSS at full line rate.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: AppIdentity.tunnelQueueLabel)
     private var nativeL3: NativeL3Tunnel?
@@ -16,6 +16,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var runningCache: NodeCache?
     private let runtimeStore = ActiveTunnelStore()
     private var lastFlushedSessionBytes: UInt64 = 0
+    private var cachedTrafficStats = TrafficStats.empty()
+    private var hasUnpersistedTrafficBytes = false
+    private var defaultPathObs: NSKeyValueObservation?
+    private var lastPathStatus: NWPathStatus = .invalid
     private var trafficFlushTimer: DispatchSourceTimer?
 
     private static func processMemoryFootprint() -> UInt64 {
@@ -62,17 +66,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 tunOpenCount += 1
 
                 lastFlushedSessionBytes = 0
+                cachedTrafficStats = TrafficStatsStore.shared.load()
+                hasUnpersistedTrafficBytes = false
                 let engine = NativeL3Tunnel(provider: self)
                 engine.reloadPacketFilter(splitMode: preferences.routing.mode == .split)
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
                 startTrafficFlushTimer()
+                lastPathStatus = self.defaultPath?.status ?? .satisfied
+                defaultPathObs?.invalidate()
+                defaultPathObs = self.observe(\.defaultPath, options: [.new]) { [weak self] provider, _ in
+                    guard let self, let path = provider.defaultPath else { return }
+                    self.queue.async {
+                        let prev = self.lastPathStatus
+                        self.lastPathStatus = path.status
+                        if path.status == .satisfied && prev != .invalid {
+                            self.nativeL3?.reconnectForWake(reason: "defaultPath")
+                        }
+                    }
+                }
 
                 started = Date()
                 var state = ActiveTunnelState(sessionID: (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID(),
                     startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
-                state.routingRevision = preferences.routing.mode == .split ? (SplitRuleStore.shared.loadCompiled()?.revision ?? "l3-\(preferences.routing.region.rawValue)") : nil
+                state.routingRevision = preferences.routing.mode == .split
+                    ? (SplitRuleStore.shared.loadCompiled()?.revision ?? CompiledPacketFilter.defaultRevision)
+                    : nil
                 try runtimeStore.save(state)
                 runtimeState = state
                 runningCache = cache
@@ -90,21 +110,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startTrafficFlushTimer() {
         trafficFlushTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
+        timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
-            _ = self?.flushTrafficStats()
+            _ = self?.currentTrafficStats(persist: true)
         }
         timer.resume()
         trafficFlushTimer = timer
     }
 
     @discardableResult
-    private func flushTrafficStats() -> TrafficStats {
+    private func currentTrafficStats(persist: Bool) -> TrafficStats {
         let s = nativeL3?.snapshot()
         let sessionTotal = (s?.rxBytes ?? 0) &+ (s?.txBytes ?? 0)
         let delta = sessionTotal >= lastFlushedSessionBytes ? sessionTotal - lastFlushedSessionBytes : 0
         lastFlushedSessionBytes = sessionTotal
-        return TrafficStatsStore.shared.add(deltaBytes: delta)
+        cachedTrafficStats = cachedTrafficStats.normalized()
+        if delta > 0 {
+            cachedTrafficStats.add(delta)
+            hasUnpersistedTrafficBytes = true
+        }
+        if persist && hasUnpersistedTrafficBytes {
+            TrafficStatsStore.shared.save(cachedTrafficStats)
+            hasUnpersistedTrafficBytes = false
+        }
+        return cachedTrafficStats
     }
 
     private func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings) throws {
@@ -129,12 +158,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func cleanup() {
+        defaultPathObs?.invalidate()
+        defaultPathObs = nil
+        lastPathStatus = .invalid
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
-        _ = flushTrafficStats()
+        _ = currentTrafficStats(persist: true)
         nativeL3?.stop()
         nativeL3 = nil
         lastFlushedSessionBytes = 0
+        hasUnpersistedTrafficBytes = false
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
         }
@@ -144,9 +177,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         queue.async { [self] in
             if messageData == Data("traffic".utf8) {
-                let stats = flushTrafficStats()
+                // Zero disk I/O on 1-second foreground polling; disk persistence runs every 30s and on sleep/stop.
+                let stats = currentTrafficStats(persist: false)
                 let reply: [String: Any] = ["today": stats.todayBytes, "total": stats.totalBytes]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
+                return
+            }
+            if messageData == Data("wake".utf8) {
+                nativeL3?.reconnectForWake(reason: "ipc-wake")
+                completionHandler?(Data("ok".utf8))
                 return
             }
             if messageData != Data("status".utf8) {
@@ -191,11 +230,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         try request.validate(current: previous)
         if previous.lastRequestID == request.id { return previous }
         let target = request.endpoint
+        let previousPreferences = preferences
         var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
         if let routing = request.routing { nextPreferences.routing = routing.preferences }
         guard let account = try KeychainAccountStore().load(target.kind) else {
             throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
         }
+        let previousAccount = try KeychainAccountStore().load(previous.endpoint.kind) ?? account
         let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
         guard let cache,
               cache.canExport(for: account, family: nextPreferences.addressFamily)
@@ -206,23 +247,73 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
-        let routingChanged = request.routing != nil || nextPreferences.routing != preferences.routing
-        if target != previous.endpoint || routingChanged {
-            let mtu = nextPreferences.effectiveMTU
-            nativeL3.reloadPacketFilter(splitMode: nextPreferences.routing.mode == .split)
-            if target != previous.endpoint {
-                let unionSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account,
-                    mtu: mtu, preferences: nextPreferences, additionalEndpoints: [target])
-                try applyNetworkSettings(unionSettings)
-                try nativeL3.switchEndpoint(to: target, account: account)
-            }
-            let finalSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: target, account: account,
-                mtu: mtu, preferences: nextPreferences)
-            try applyNetworkSettings(finalSettings)
-            appliedMTU = mtu
+        next.routingRevision = nextPreferences.routing.mode == .split
+            ? (SplitRuleStore.shared.loadCompiled()?.revision ?? CompiledPacketFilter.defaultRevision)
+            : nil
+
+        let endpointChanged = target != previous.endpoint
+        let routingChanged = request.routing != nil || nextPreferences.routing != previousPreferences.routing
+        if endpointChanged || routingChanged {
+            let nextMTU = nextPreferences.effectiveMTU
+            let prevMTU = appliedMTU ?? previousPreferences.effectiveMTU
+            let unionSettings: NEPacketTunnelNetworkSettings? = endpointChanged
+                ? try TunnelNetworkSettings.makeNativeL3(
+                    endpoint: previous.endpoint,
+                    account: account,
+                    mtu: nextMTU,
+                    preferences: nextPreferences,
+                    additionalEndpoints: [target]
+                )
+                : nil
+            let finalSettings = try TunnelNetworkSettings.makeNativeL3(
+                endpoint: target,
+                account: account,
+                mtu: nextMTU,
+                preferences: nextPreferences
+            )
+            let previousSettings = try TunnelNetworkSettings.makeNativeL3(
+                endpoint: previous.endpoint,
+                account: previousAccount,
+                mtu: prevMTU,
+                preferences: previousPreferences
+            )
+
+            let transaction = TunnelSwitchTransaction(
+                installUnionRoutes: {
+                    if let unionSettings { try self.applyNetworkSettings(unionSettings) }
+                },
+                closeConnections: {},
+                reloadTarget: {
+                    nativeL3.reloadPacketFilter(splitMode: nextPreferences.routing.mode == .split)
+                    if endpointChanged {
+                        try nativeL3.switchEndpoint(to: target, account: account)
+                    }
+                },
+                installTargetRoutes: {
+                    try self.applyNetworkSettings(finalSettings)
+                },
+                saveTarget: {
+                    try self.runtimeStore.save(next)
+                },
+                reloadPrevious: {
+                    nativeL3.reloadPacketFilter(splitMode: previousPreferences.routing.mode == .split)
+                    if endpointChanged {
+                        try nativeL3.switchEndpoint(to: previous.endpoint, account: previousAccount)
+                    }
+                },
+                installPreviousRoutes: {
+                    try self.applyNetworkSettings(previousSettings)
+                },
+                savePrevious: {
+                    try self.runtimeStore.save(previous)
+                }
+            )
+            try transaction.perform()
+            appliedMTU = nextMTU
+        } else {
+            try runtimeStore.save(next)
         }
-        next.routingRevision = nextPreferences.routing.mode == .split ? (SplitRuleStore.shared.loadCompiled()?.revision ?? "l3-\(nextPreferences.routing.region.rawValue)") : nil
-        try runtimeStore.save(next)
+
         selected = target; preferences = nextPreferences; runtimeState = next; runningCache = cache
         Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
         return next
@@ -230,11 +321,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func sleep(completionHandler: @escaping () -> Void) {
         queue.async { [self] in
-            _ = flushTrafficStats()
+            _ = currentTrafficStats(persist: true)
             completionHandler()
         }
     }
-    override func wake() { Diagnostics.record("device wake", process: "tunnel") }
+    override func wake() {
+        Diagnostics.record("device wake", process: "tunnel")
+        queue.async { [self] in
+            nativeL3?.reconnectForWake(reason: "wake")
+        }
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

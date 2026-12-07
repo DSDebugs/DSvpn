@@ -8,8 +8,8 @@ options:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 2.0.10
-    CURRENT_PROJECT_VERSION: 10056
+    MARKETING_VERSION: 2.0.12
+    CURRENT_PROJECT_VERSION: 10058
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -27,9 +27,6 @@ targets:
       - path: App
         excludes: ['*.entitlements', Licenses]
       - path: App/Licenses
-        type: folder
-        buildPhase: resources
-      - path: BundledRoutingRules
         type: folder
         buildPhase: resources
       - path: Localizations

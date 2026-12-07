@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NetworkExtension
 
@@ -108,20 +109,22 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
         (ip & mask) == network
     }
 
-    /// Merges overlapping/adjacent IPv4 ranges and optionally aggregates tiny gaps to stay within iOS route limits.
-    static func compact(_ cidrs: [IPv4CIDR], maxCount: Int) -> [IPv4CIDR] {
-        guard !cidrs.isEmpty else { return [] }
-        // 1. Convert to sorted closed intervals [start, end]
-        var intervals: [(UInt32, UInt32)] = cidrs.compactMap { c in
+    /// Converts CIDRs into sorted, non-overlapping, coalesced closed intervals `[start, end]`.
+    static func normalizedIntervals(from cidrs: [IPv4CIDR]) -> [(UInt32, UInt32)] {
+        let raw: [(UInt32, UInt32)] = cidrs.compactMap { c in
             guard c.prefix > 0 else { return nil } // Never accidentally swallow 0.0.0.0/0
             return (c.start, c.end)
         }
-        guard !intervals.isEmpty else { return [] }
-        intervals.sort { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 > $1.1) }
+        return mergeIntervals(raw)
+    }
 
+    /// Merges overlapping or adjacent closed intervals `[start, end]`.
+    static func mergeIntervals(_ raw: [(UInt32, UInt32)]) -> [(UInt32, UInt32)] {
+        guard !raw.isEmpty else { return [] }
+        let sorted = raw.sorted { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 > $1.1) }
         var merged: [(UInt32, UInt32)] = []
-        merged.reserveCapacity(intervals.count)
-        for (s, e) in intervals {
+        merged.reserveCapacity(sorted.count)
+        for (s, e) in sorted {
             if let last = merged.last {
                 if s <= last.1 || (last.1 < UInt32.max && s == last.1 + 1) {
                     if e > last.1 { merged[merged.count - 1].1 = e }
@@ -130,12 +133,58 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
             }
             merged.append((s, e))
         }
+        return merged
+    }
 
-        // 2. Convert merged intervals into exact minimal CIDRs
+    /// Subtracts sorted non-overlapping `removing` intervals from sorted non-overlapping `base` intervals.
+    /// Guarantees higher-priority rule subscriptions override lower-priority ones cleanly.
+    static func subtract(_ base: [(UInt32, UInt32)], removing: [(UInt32, UInt32)]) -> [(UInt32, UInt32)] {
+        guard !base.isEmpty, !removing.isEmpty else { return base }
+        var result: [(UInt32, UInt32)] = []
+        result.reserveCapacity(base.count)
+        var rIdx = 0
+        for (bStart, bEnd) in base {
+            var curStart = UInt64(bStart)
+            let curEnd = UInt64(bEnd)
+            while rIdx < removing.count && UInt64(removing[rIdx].1) < curStart {
+                rIdx += 1
+            }
+            var k = rIdx
+            while k < removing.count && curStart <= curEnd {
+                let rStart = UInt64(removing[k].0)
+                let rEnd = UInt64(removing[k].1)
+                if rStart > curEnd { break }
+                if rStart > curStart {
+                    result.append((UInt32(curStart), UInt32(rStart - 1)))
+                }
+                if rEnd >= curEnd {
+                    curStart = curEnd + 1
+                    break
+                }
+                curStart = rEnd + 1
+                k += 1
+            }
+            if curStart <= curEnd {
+                result.append((UInt32(curStart), UInt32(curEnd)))
+            }
+        }
+        return result
+    }
+
+    /// Merges overlapping/adjacent IPv4 ranges and optionally aggregates tiny gaps to stay within iOS route limits.
+    static func compact(_ cidrs: [IPv4CIDR], maxCount: Int) -> [IPv4CIDR] {
+        compactIntervals(normalizedIntervals(from: cidrs), maxCount: maxCount)
+    }
+
+    static func compactIntervals(_ intervals: [(UInt32, UInt32)], maxCount: Int) -> [IPv4CIDR] {
+        var merged = mergeIntervals(intervals)
+        guard !merged.isEmpty else { return [] }
+
+        // Convert merged intervals into exact minimal CIDRs
         var exact = intervalsToCIDRs(merged)
         if exact.count <= maxCount { return exact }
 
-        // 3. If count exceeds iOS route budget, progressively merge smallest gaps (up to /16 gap max)
+        // If count exceeds iOS route budget, progressively merge smallest gaps (up to /16 gap max)
         var maxGap: UInt32 = 256
         while exact.count > maxCount && maxGap <= 65_536 {
             var relaxed: [(UInt32, UInt32)] = []
@@ -274,6 +323,9 @@ struct SplitRuleConfig: Codable, Equatable, Sendable {
 }
 
 struct CompiledPacketFilter: Codable, Sendable {
+    /// Valid 64-char lowercase hex SHA-256 fallback digest (satisfies `RoutingManifest.isDigest`).
+    static let defaultRevision = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
     let revision: String
     let finalAction: RuleAction
     let directIPv4: [IPv4CIDR]
@@ -282,6 +334,67 @@ struct CompiledPacketFilter: Codable, Sendable {
     let rejectExactDomains: [String]
     let rejectDomainSuffixes: [String]
     let rejectDomainKeywords: [String]
+
+    /// Computes a deterministic 64-character lowercase hex SHA-256 digest of the compiled rule set.
+    static func computeRevision(
+        finalAction: RuleAction,
+        directIPv4: [IPv4CIDR],
+        proxyIPv4: [IPv4CIDR],
+        rejectIPv4: [IPv4CIDR],
+        rejectExactDomains: [String],
+        rejectDomainSuffixes: [String],
+        rejectDomainKeywords: [String]
+    ) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data("v2|\(finalAction.rawValue)|".utf8))
+        func feedCIDRs(_ tag: String, _ list: [IPv4CIDR]) {
+            hasher.update(data: Data(tag.utf8))
+            for c in list {
+                var n = c.network.bigEndian
+                withUnsafeBytes(of: &n) { hasher.update(bufferPointer: $0) }
+                var p = c.prefix
+                withUnsafeBytes(of: &p) { hasher.update(bufferPointer: $0) }
+            }
+        }
+        func feedStrings(_ tag: String, _ list: [String]) {
+            hasher.update(data: Data(tag.utf8))
+            for s in list.sorted() {
+                hasher.update(data: Data(s.utf8))
+                hasher.update(data: Data([0]))
+            }
+        }
+        feedCIDRs("D:", directIPv4)
+        feedCIDRs("P:", proxyIPv4)
+        feedCIDRs("R:", rejectIPv4)
+        feedStrings("E:", rejectExactDomains)
+        feedStrings("S:", rejectDomainSuffixes)
+        feedStrings("K:", rejectDomainKeywords)
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns a copy guaranteed to have a valid 64-char hex digest revision (migrates legacy UUID revisions).
+    func withValidDigestRevision() -> CompiledPacketFilter {
+        if RoutingManifest.isDigest(revision) { return self }
+        let digest = Self.computeRevision(
+            finalAction: finalAction,
+            directIPv4: directIPv4,
+            proxyIPv4: proxyIPv4,
+            rejectIPv4: rejectIPv4,
+            rejectExactDomains: rejectExactDomains,
+            rejectDomainSuffixes: rejectDomainSuffixes,
+            rejectDomainKeywords: rejectDomainKeywords
+        )
+        return CompiledPacketFilter(
+            revision: digest,
+            finalAction: finalAction,
+            directIPv4: directIPv4,
+            proxyIPv4: proxyIPv4,
+            rejectIPv4: rejectIPv4,
+            rejectExactDomains: rejectExactDomains,
+            rejectDomainSuffixes: rejectDomainSuffixes,
+            rejectDomainKeywords: rejectDomainKeywords
+        )
+    }
 }
 
 final class SplitRuleStore: @unchecked Sendable {
@@ -334,13 +447,16 @@ final class SplitRuleStore: @unchecked Sendable {
 
     @discardableResult
     func compileAndSave(config: SplitRuleConfig) -> CompiledPacketFilter {
-        var directIPs: [IPv4CIDR] = []
-        var proxyIPs: [IPv4CIDR] = []
-        var rejectIPs: [IPv4CIDR] = []
+        var directIntervals: [(UInt32, UInt32)] = []
+        var proxyIntervals: [(UInt32, UInt32)] = []
+        var rejectIntervals: [(UInt32, UInt32)] = []
+        var claimedIntervals: [(UInt32, UInt32)] = []
         var rejectExact = Set<String>()
         var rejectSuffix = Set<String>()
         var rejectKeyword = Set<String>()
 
+        // Honor subscription list order: higher-priority subscriptions claim IP ranges first,
+        // and lower-priority subscriptions have already-claimed ranges subtracted out.
         for sub in config.subscriptions where sub.enabled {
             let parsed = loadParsed(id: sub.id)
             let ips: [IPv4CIDR]
@@ -352,35 +468,54 @@ final class SplitRuleStore: @unchecked Sendable {
                 ips = []
             }
 
-            switch sub.action {
-            case .direct:
-                directIPs.append(contentsOf: ips)
-            case .proxy:
-                proxyIPs.append(contentsOf: ips)
-            case .reject:
-                rejectIPs.append(contentsOf: ips)
-                if let parsed {
-                    rejectExact.formUnion(parsed.exactDomains)
-                    rejectSuffix.formUnion(parsed.domainSuffixes)
-                    rejectKeyword.formUnion(parsed.domainKeywords)
+            let subIntervals = IPv4CIDR.normalizedIntervals(from: ips)
+            let effective = IPv4CIDR.subtract(subIntervals, removing: claimedIntervals)
+            if !effective.isEmpty {
+                switch sub.action {
+                case .direct:
+                    directIntervals.append(contentsOf: effective)
+                case .proxy:
+                    proxyIntervals.append(contentsOf: effective)
+                case .reject:
+                    rejectIntervals.append(contentsOf: effective)
                 }
+                claimedIntervals = IPv4CIDR.mergeIntervals(claimedIntervals + effective)
+            }
+
+            if sub.action == .reject, let parsed {
+                rejectExact.formUnion(parsed.exactDomains)
+                rejectSuffix.formUnion(parsed.domainSuffixes)
+                rejectKeyword.formUnion(parsed.domainKeywords)
             }
         }
 
         // Keep route count cleanly inside iOS NEIPv4Settings budget (~1200 routes max).
-        let compactedDirect = IPv4CIDR.compact(directIPs, maxCount: 1200)
-        let compactedProxy = IPv4CIDR.compact(proxyIPs, maxCount: 800)
-        let compactedReject = IPv4CIDR.compact(rejectIPs, maxCount: 800)
+        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 1200)
+        let compactedProxy = IPv4CIDR.compactIntervals(proxyIntervals, maxCount: 800)
+        let compactedReject = IPv4CIDR.compactIntervals(rejectIntervals, maxCount: 800)
+        let exactList = Array(rejectExact).sorted()
+        let suffixList = Array(rejectSuffix).sorted()
+        let keywordList = Array(rejectKeyword).sorted()
 
-        let compiled = CompiledPacketFilter(
-            revision: UUID().uuidString,
+        let revision = CompiledPacketFilter.computeRevision(
             finalAction: config.finalAction,
             directIPv4: compactedDirect,
             proxyIPv4: compactedProxy,
             rejectIPv4: compactedReject,
-            rejectExactDomains: Array(rejectExact),
-            rejectDomainSuffixes: Array(rejectSuffix),
-            rejectDomainKeywords: Array(rejectKeyword)
+            rejectExactDomains: exactList,
+            rejectDomainSuffixes: suffixList,
+            rejectDomainKeywords: keywordList
+        )
+
+        let compiled = CompiledPacketFilter(
+            revision: revision,
+            finalAction: config.finalAction,
+            directIPv4: compactedDirect,
+            proxyIPv4: compactedProxy,
+            rejectIPv4: compactedReject,
+            rejectExactDomains: exactList,
+            rejectDomainSuffixes: suffixList,
+            rejectDomainKeywords: keywordList
         )
 
         lock.lock()
@@ -395,8 +530,11 @@ final class SplitRuleStore: @unchecked Sendable {
     func loadCompiled() -> CompiledPacketFilter? {
         lock.lock(); defer { lock.unlock() }
         guard let url = try? directory().appendingPathComponent("compiled.json"),
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(CompiledPacketFilter.self, from: data)
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(CompiledPacketFilter.self, from: data) else {
+            return nil
+        }
+        return decoded.withValidDigestRevision()
     }
 }
 
@@ -416,6 +554,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let rejectKeywords: [String]
     private let hasDomainRejects: Bool
 
+    // Cloudflare IPv6 DNS (2606:4700:4700::1111 and ::1001) allowed in strict FINAL == .reject mode.
+    private static let cfDNSv6Prefix: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
     init(compiled: CompiledPacketFilter) {
         self.finalAction = compiled.finalAction
         self.proxyIPv4 = compiled.proxyIPv4
@@ -433,6 +574,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     func evaluateOutbound(_ packet: Data) -> Decision {
         guard needsInspection, packet.count >= 20 else { return .allow }
         let version = packet[0] >> 4
+        if version == 6 {
+            // In strict FINAL == .reject mode, only allow Cloudflare IPv6 DNS; drop other unmatched IPv6 traffic.
+            guard finalAction == .reject, packet.count >= 40 else { return .allow }
+            let dstMatchesCF = packet[24..<38].elementsEqual(Self.cfDNSv6Prefix)
+                && ((packet[38] == 0x11 && packet[39] == 0x11) || (packet[38] == 0x10 && packet[39] == 0x01))
+            return dstMatchesCF ? .allow : .drop
+        }
         guard version == 4 else { return .allow }
         let ihl = Int(packet[0] & 0x0F) * 4
         guard ihl >= 20, packet.count >= ihl else { return .allow }
@@ -527,10 +675,51 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return labels.isEmpty ? nil : labels.joined(separator: ".")
     }
 
+    /// Finds the exact byte offset immediately after all DNS Question records so trailing EDNS0 OPT
+    /// records in the Additional section can be cleanly truncated when zeroing ARCOUNT.
+    private static func findDNSQuestionEnd(packet: Data, dnsOffset: Int) -> Int? {
+        guard packet.count >= dnsOffset + 12 else { return nil }
+        let qdCount = Int((UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5]))
+        guard qdCount > 0, qdCount <= 16 else { return nil }
+        var pos = dnsOffset + 12
+        for _ in 0..<qdCount {
+            var guardSteps = 0
+            while pos < packet.count {
+                guardSteps += 1
+                if guardSteps > 128 { return nil }
+                let len = Int(packet[pos])
+                if len == 0 {
+                    pos += 1
+                    break
+                }
+                if (len & 0xC0) == 0xC0 {
+                    guard pos + 2 <= packet.count else { return nil }
+                    pos += 2
+                    break
+                }
+                guard (len & 0xC0) == 0, pos + 1 + len <= packet.count else { return nil }
+                pos += 1 + len
+            }
+            // Skip QTYPE (2 bytes) + QCLASS (2 bytes)
+            guard pos + 4 <= packet.count else { return nil }
+            pos += 4
+        }
+        return pos
+    }
+
     private static func buildNXDomainResponse(request: Data, ihl: Int) -> Data? {
         let dnsOffset = ihl + 8
-        guard request.count >= dnsOffset + 12 else { return nil }
-        var reply = request
+        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset),
+              questionEnd <= Int(UInt16.max) else { return nil }
+
+        // Truncate strictly at end of Question section so no trailing EDNS0 OPT bytes remain.
+        var reply = Data(request.prefix(questionEnd))
+
+        // Update IPv4 Total Length
+        let totalLen = UInt16(reply.count)
+        reply[2] = UInt8(totalLen >> 8)
+        reply[3] = UInt8(totalLen & 0xFF)
+
         // Swap IPv4 src (12..15) and dst (16..19)
         for i in 0..<4 {
             let tmp = reply[12 + i]
@@ -538,7 +727,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             reply[16 + i] = tmp
         }
         reply[8] = 64 // TTL
-        // Recompute IPv4 header checksum
+
+        // Recompute IPv4 header checksum after updating length & addresses
         reply[10] = 0
         reply[11] = 0
         var sum: UInt32 = 0
@@ -553,11 +743,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         reply[10] = UInt8(csum >> 8)
         reply[11] = UInt8(csum & 0xFF)
 
-        // Swap UDP srcPort and dstPort
+        // Swap UDP srcPort and dstPort, update UDP length, zero IPv4 UDP checksum
         let s0 = reply[ihl]; let s1 = reply[ihl + 1]
         reply[ihl] = reply[ihl + 2]; reply[ihl + 1] = reply[ihl + 3]
         reply[ihl + 2] = s0; reply[ihl + 3] = s1
-        // UDP checksum = 0 (valid optional for IPv4 UDP)
+        let udpLen = UInt16(reply.count - ihl)
+        reply[ihl + 4] = UInt8(udpLen >> 8)
+        reply[ihl + 5] = UInt8(udpLen & 0xFF)
         reply[ihl + 6] = 0
         reply[ihl + 7] = 0
 

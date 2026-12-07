@@ -5,7 +5,7 @@ import NetworkExtension
 import os
 
 /// Pure L3 WireGuard / AmneziaWG tunnel powered by Rust BoringTun + Apple NWUDPSession.
-/// Bypasses Go and gVisor completely so PacketTunnel RSS stays ~6-10 MiB at full line rate.
+/// Bypasses Go and gVisor completely so PacketTunnel RSS stays ~3-9 MiB at full line rate.
 final class NativeL3Tunnel: @unchecked Sendable {
     struct TrafficSnapshot: Equatable {
         let rxBytes: UInt64
@@ -24,8 +24,16 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var running = false
     private var readingFromFlow = false
     private var currentKind: WARPProtocol = .wg
+    private var currentEndpoint: WARPEndpoint?
+    private var currentAccount: WARPAccount?
+    private var sessionStateObs: NSKeyValueObservation?
+    private var betterPathObs: NSKeyValueObservation?
+    private var lastReconnectUptime: TimeInterval = 0
+    private var consecutiveWriteErrors = 0
     private var scratchOut = [UInt8](repeating: 0, count: 4096)
     private var packetFilter: L3PacketFilterRuntime?
+
+    private static let writeErrorReconnectThreshold = 5
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
     private static let awgI1Suffix: [UInt8] = [
@@ -55,8 +63,12 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.teardownLocked()
             self.handle = handle
             self.currentKind = endpoint.kind
+            self.currentEndpoint = endpoint
+            self.currentAccount = account
             self.udpSession = session
+            self.consecutiveWriteErrors = 0
             self.running = true
+            self.attachSessionObserversLocked(session)
             self.attachUDPReadHandler(session)
             self.startTimerLocked()
             self.sendForceHandshakeLocked()
@@ -71,6 +83,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
         let nextHandle = try makeHandle(account: account)
         let nextSession = try makeUDPSession(endpoint: endpoint)
         queue.sync {
+            self.sessionStateObs?.invalidate(); self.sessionStateObs = nil
+            self.betterPathObs?.invalidate(); self.betterPathObs = nil
             if let old = self.handle {
                 dsvpn_l3_free(old)
                 self.handle = nil
@@ -82,8 +96,12 @@ final class NativeL3Tunnel: @unchecked Sendable {
             }
             self.handle = nextHandle
             self.currentKind = endpoint.kind
+            self.currentEndpoint = endpoint
+            self.currentAccount = account
             self.udpSession = nextSession
+            self.consecutiveWriteErrors = 0
             self.running = true
+            self.attachSessionObserversLocked(nextSession)
             self.attachUDPReadHandler(nextSession)
             self.sendForceHandshakeLocked()
             self.startFlowReadLoopLocked()
@@ -97,6 +115,63 @@ final class NativeL3Tunnel: @unchecked Sendable {
         queue.async {
             self.packetFilter = nextFilter
         }
+    }
+
+    /// Rebuilds the underlying NWUDPSession and BoringTun session after device sleep/wake or network path changes.
+    func reconnectForWake(reason: String = "wake") {
+        queue.async { [weak self] in
+            self?.reconnectUDPLocked(reason: reason)
+        }
+    }
+
+    private func attachSessionObserversLocked(_ session: NWUDPSession) {
+        sessionStateObs?.invalidate()
+        betterPathObs?.invalidate()
+        betterPathObs = session.observe(\.hasBetterPath, options: [.new]) { [weak self] observed, _ in
+            guard observed.hasBetterPath else { return }
+            self?.queue.async {
+                guard let self, self.running, self.udpSession === observed else { return }
+                self.reconnectUDPLocked(reason: "betterPath")
+            }
+        }
+        sessionStateObs = session.observe(\.state, options: [.new]) { [weak self] observed, _ in
+            guard observed.state == .failed || observed.state == .cancelled else { return }
+            self?.queue.async {
+                guard let self, self.running, self.udpSession === observed else { return }
+                self.reconnectUDPLocked(reason: "sessionState-\(observed.state.rawValue)")
+            }
+        }
+    }
+
+    private func reconnectUDPLocked(reason: String) {
+        guard running, let endpoint = currentEndpoint, let account = currentAccount else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let minGap: TimeInterval = (reason == "wake" || reason == "ipc-wake") ? 0.5 : 1.5
+        guard now - lastReconnectUptime >= minGap else { return }
+        lastReconnectUptime = now
+
+        guard let nextHandle = try? makeHandle(account: account),
+              let nextSession = try? makeUDPSession(endpoint: endpoint) else { return }
+
+        sessionStateObs?.invalidate(); sessionStateObs = nil
+        betterPathObs?.invalidate(); betterPathObs = nil
+        if let old = handle {
+            dsvpn_l3_free(old)
+            handle = nil
+        }
+        if let oldSession = udpSession {
+            oldSession.setReadHandler({ _, _ in }, maxDatagrams: 0)
+            oldSession.cancel()
+            udpSession = nil
+        }
+        handle = nextHandle
+        udpSession = nextSession
+        consecutiveWriteErrors = 0
+        attachSessionObserversLocked(nextSession)
+        attachUDPReadHandler(nextSession)
+        sendForceHandshakeLocked()
+        startFlowReadLoopLocked()
+        Diagnostics.record("native L3 reconnected reason=\(reason) endpoint=\(endpoint.id)", process: "tunnel")
     }
 
     func stop() {
@@ -143,6 +218,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
     // MARK: - Lifecycle (queue-confined)
 
     private func teardownLocked() {
+        sessionStateObs?.invalidate(); sessionStateObs = nil
+        betterPathObs?.invalidate(); betterPathObs = nil
+        consecutiveWriteErrors = 0
         timer?.cancel()
         timer = nil
         if let session = udpSession {
@@ -332,23 +410,42 @@ final class NativeL3Tunnel: @unchecked Sendable {
     // MARK: - AmneziaWG Handshake Obfuscation & UDP Send
 
     private func sendNetworkDatagrams(_ datagrams: [Data], via session: NWUDPSession) {
+        let payload: [Data]
         if currentKind != .awg {
-            session.writeMultipleDatagrams(datagrams) { _ in }
-            return
+            payload = datagrams
+        } else {
+            var expanded: [Data] = []
+            expanded.reserveCapacity(datagrams.count + 7)
+            for pkt in datagrams {
+                // WireGuard Handshake Initiation has message type 1 in byte 0.
+                if pkt.first == 1 {
+                    expanded.append(makeAWGI1Packet())
+                    for _ in 0..<6 {
+                        expanded.append(makeRandomJunkPacket(minLen: 10, maxLen: 50))
+                    }
+                }
+                expanded.append(pkt)
+            }
+            payload = expanded
         }
-        var expanded: [Data] = []
-        expanded.reserveCapacity(datagrams.count + 7)
-        for pkt in datagrams {
-            // WireGuard Handshake Initiation has message type 1 in byte 0.
-            if pkt.first == 1 {
-                expanded.append(makeAWGI1Packet())
-                for _ in 0..<6 {
-                    expanded.append(makeRandomJunkPacket(minLen: 10, maxLen: 50))
+
+        session.writeMultipleDatagrams(payload) { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                guard self.running, self.udpSession === session else { return }
+                if let error {
+                    self.consecutiveWriteErrors += 1
+                    if self.consecutiveWriteErrors >= Self.writeErrorReconnectThreshold {
+                        let count = self.consecutiveWriteErrors
+                        self.consecutiveWriteErrors = 0
+                        Diagnostics.record("native L3 UDP write failed \(count)x: \(error.localizedDescription), reconnecting", process: "tunnel")
+                        self.reconnectUDPLocked(reason: "udp-write-error")
+                    }
+                } else if self.consecutiveWriteErrors != 0 {
+                    self.consecutiveWriteErrors = 0
                 }
             }
-            expanded.append(pkt)
         }
-        session.writeMultipleDatagrams(expanded) { _ in }
     }
 
     private func makeAWGI1Packet() -> Data {

@@ -18,8 +18,8 @@ struct DSVPNApp: App {
                 .task(id: scenePhase == .active) {
                     guard scenePhase == .active else { return }
                     while !Task.isCancelled {
-                        model.refreshRoutingIfNeeded()
-                        do { try await Task.sleep(for: .seconds(15 * 60)) } catch { break }
+                        _ = await model.refreshAllSplitRules(onlyDue: true)
+                        do { try await Task.sleep(for: .seconds(30 * 60)) } catch { break }
                     }
                 }
                 .onChange(of: scenePhase) { _, phase in

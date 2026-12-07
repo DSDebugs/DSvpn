@@ -5,7 +5,7 @@ enum Diagnostics {
     private static let lock = NSLock()
     private static let logger = Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "WARP")
     private static let dateFormatter = ISO8601DateFormatter()
-    private static let maxBytes: UInt64 = 256_000
+    private static let maxBytes: UInt64 = 32_000
 
     static func reset(_ process: String) {
         lock.lock(); defer { lock.unlock() }
@@ -66,6 +66,10 @@ enum Diagnostics {
         guard let root = try? WARPConfiguration.container() else { return "" }
         let archive = (try? String(contentsOf: root.appendingPathComponent("\(process).log.1"), encoding: .utf8)) ?? ""
         let current = (try? String(contentsOf: root.appendingPathComponent("\(process).log"), encoding: .utf8)) ?? ""
-        return archive + current
+        let combined = archive + current
+        if combined.utf8.count > Int(maxBytes) {
+            return String(combined.suffix(Int(maxBytes)))
+        }
+        return combined
     }
 }

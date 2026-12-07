@@ -1,12 +1,14 @@
 import Foundation
 
 /// Downloads and parses remote split-routing rule subscriptions in multiple formats:
-/// - MaxMind Country.mmdb (e.g. Hackl0us/GeoIP2-CN/Country.mmdb)
+/// - Single-region MaxMind Country.mmdb (e.g. Hackl0us/GeoIP2-CN/Country.mmdb) with multi-country circuit breaker
 /// - Clash classical YAML (payload: - DOMAIN-SUFFIX,xxx / - IP-CIDR,xxx)
 /// - Quantumult X .list / .conf (HOST, HOST-SUFFIX, HOST-KEYWORD, IP-CIDR)
 /// - Plain-text CIDR / domain lists (e.g. CN-ip-cidr.txt)
 enum SplitRuleFetcher {
     static let maxBytes = 15 * 1024 * 1024
+    /// Safety circuit-breaker: reject any single MMDB rule subscription covering > 50% of the entire IPv4 space.
+    private static let maxSafeIPv4Addresses: UInt64 = 1 << 31
 
     static func fetchAndParse(urlString: String) async throws -> ParsedRuleSet {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -32,8 +34,8 @@ enum SplitRuleFetcher {
             throw WARPError.message("规则文件为空或超过 15 MB 限制。")
         }
 
-        if let mmdb = try? parseMaxMindMMDB(data) {
-            return mmdb
+        if hasMMDBMarker(data) {
+            return try parseMaxMindMMDB(data)
         }
         return parseTextRules(data)
     }
@@ -108,56 +110,92 @@ enum SplitRuleFetcher {
         return s
     }
 
-    // MARK: - Lightweight MaxMind MMDB IPv4 Extractor (for Country.mmdb)
+    // MARK: - Lightweight MaxMind MMDB IPv4 Extractor with Multi-Country Circuit Breaker
 
     private static let mmdbMarker: [UInt8] = [0xAB, 0xCD, 0xEF] + Array("MaxMind.com".utf8)
 
+    private static func findMMDBMetadataOffset(_ bytes: [UInt8]) -> Int? {
+        guard bytes.count > 64, bytes.count >= mmdbMarker.count else { return nil }
+        let searchStart = max(0, bytes.count - 131_072)
+        var i = bytes.count - mmdbMarker.count
+        while i >= searchStart {
+            if bytes[i] == 0xAB && bytes[i + 1] == 0xCD && bytes[i + 2] == 0xEF {
+                var matched = true
+                for j in 3..<mmdbMarker.count where bytes[i + j] != mmdbMarker[j] {
+                    matched = false; break
+                }
+                if matched { return i + mmdbMarker.count }
+            }
+            i -= 1
+        }
+        return nil
+    }
+
+    private static func hasMMDBMarker(_ data: Data) -> Bool {
+        findMMDBMetadataOffset([UInt8](data)) != nil
+    }
+
     private static func parseMaxMindMMDB(_ data: Data) throws -> ParsedRuleSet {
         let bytes = [UInt8](data)
-        guard bytes.count > 64 else { throw WARPError.message("not mmdb") }
-        // Search marker within last 128 KB
-        let searchStart = max(0, bytes.count - 131_072)
-        var markerPos: Int? = nil
-        if bytes.count >= mmdbMarker.count {
-            var i = bytes.count - mmdbMarker.count
-            while i >= searchStart {
-                if bytes[i] == 0xAB && bytes[i + 1] == 0xCD && bytes[i + 2] == 0xEF {
-                    var matched = true
-                    for j in 3..<mmdbMarker.count where bytes[i + j] != mmdbMarker[j] {
-                        matched = false; break
-                    }
-                    if matched { markerPos = i + mmdbMarker.count; break }
-                }
-                i -= 1
-            }
+        guard let metaStart = findMMDBMetadataOffset(bytes) else {
+            throw WARPError.message("不是有效的 MMDB 文件。")
         }
-        guard let metaStart = markerPos else { throw WARPError.message("not mmdb") }
 
         let (nodeCount, recordSize, ipVersion) = parseMMDBMetadata(bytes: bytes, offset: metaStart)
         guard nodeCount > 0, recordSize == 24 || recordSize == 28 || recordSize == 32 else {
-            throw WARPError.message("unsupported mmdb metadata")
+            throw WARPError.message("不支持的 MMDB 元数据格式。")
         }
         let nodeByteSize = (recordSize * 2) / 8
         let treeSize = nodeCount * nodeByteSize
-        guard treeSize <= bytes.count else { throw WARPError.message("corrupt mmdb") }
+        let dataSectionStart = treeSize + 16
+        guard dataSectionStart <= bytes.count else {
+            throw WARPError.message("MMDB 文件结构损坏。")
+        }
 
-        // If IPv6 tree (ipVersion == 6), walk 96 zero bits to reach IPv4-mapped root (::/96)
+        // If IPv6 tree (ipVersion == 6), strictly walk 96 zero bits to reach IPv4-mapped root (::/96).
+        // Never break early onto a shallower subtree.
         var rootNode = 0
         if ipVersion == 6 {
             for _ in 0..<96 {
                 let next = readRecord(bytes: bytes, node: rootNode, bit: 0, recordSize: recordSize, nodeByteSize: nodeByteSize)
-                if next >= nodeCount { break }
+                if next == nodeCount {
+                    return ParsedRuleSet(ipv4CIDRs: [], exactDomains: [], domainSuffixes: [], domainKeywords: [])
+                }
+                if next > nodeCount {
+                    throw WARPError.message("不支持的 MMDB 树结构（IPv4 映射区异常）。")
+                }
                 rootNode = next
             }
         }
 
         var cidrs: [IPv4CIDR] = []
+        var totalIPCount: UInt64 = 0
+        var leafISOCache: [Int: String] = [:]
+        var distinctISOs = Set<String>()
         var stack: [(node: Int, prefix: UInt8, addr: UInt32)] = [(rootNode, 0, 0)]
         stack.reserveCapacity(128)
+
         while let (node, prefix, addr) = stack.popLast() {
             if node == nodeCount { continue } // empty leaf
             if node > nodeCount {
-                if prefix > 0 { cidrs.append(IPv4CIDR(network: addr, prefix: prefix)) }
+                if let iso = leafISOCache[node] {
+                    if !iso.isEmpty { distinctISOs.insert(iso) }
+                } else {
+                    let relOffset = (node - nodeCount) - 16
+                    let iso = extractISOCode(bytes: bytes, dataSectionStart: dataSectionStart, relativeOffset: relOffset) ?? ""
+                    leafISOCache[node] = iso
+                    if !iso.isEmpty { distinctISOs.insert(iso) }
+                }
+                if distinctISOs.count > 1 {
+                    throw WARPError.message("检测到多国家全量 MMDB 库，已触发安全保护防止全网误走直连，请改用单地区规则链接（如 CN-ip-cidr.txt 或 GeoIP2-CN）。")
+                }
+                if prefix > 0 {
+                    cidrs.append(IPv4CIDR(network: addr, prefix: prefix))
+                    totalIPCount &+= UInt64(1) << UInt64(32 - prefix)
+                    if totalIPCount > maxSafeIPv4Addresses {
+                        throw WARPError.message("该 MMDB 规则覆盖超过 50% 的全网 IPv4 地址，已触发安全保护拦截，请改用单地区规则链接。")
+                    }
+                }
                 continue
             }
             guard prefix < 32 else { continue }
@@ -169,6 +207,147 @@ enum SplitRuleFetcher {
         }
 
         return ParsedRuleSet(ipv4CIDRs: cidrs, exactDomains: [], domainSuffixes: [], domainKeywords: [])
+    }
+
+    /// Lightweight MMDB data-section walker that extracts the `iso_code` string for a data leaf.
+    private static func extractISOCode(bytes: [UInt8], dataSectionStart: Int, relativeOffset: Int, depth: Int = 0) -> String? {
+        guard depth < 6, relativeOffset >= 0 else { return nil }
+        let pos = dataSectionStart + relativeOffset
+        guard pos < bytes.count else { return nil }
+        let (iso, _) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: pos, depth: depth)
+        return iso
+    }
+
+    private static func scanForISOCode(bytes: [UInt8], dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
+        guard depth < 6, pos < bytes.count else { return (nil, bytes.count) }
+        let ctrl = bytes[pos]
+        var typeNum = Int(ctrl >> 5)
+        var cursor = pos + 1
+
+        if typeNum == 1 {
+            // Pointer
+            let ptrSize = Int((ctrl >> 3) & 0x03)
+            let baseVal = Int(ctrl & 0x07)
+            let targetRel: Int
+            switch ptrSize {
+            case 0:
+                guard cursor < bytes.count else { return (nil, bytes.count) }
+                targetRel = (baseVal << 8) | Int(bytes[cursor])
+                cursor += 1
+            case 1:
+                guard cursor + 1 < bytes.count else { return (nil, bytes.count) }
+                targetRel = (((baseVal << 16) | (Int(bytes[cursor]) << 8) | Int(bytes[cursor + 1])) + 2048)
+                cursor += 2
+            case 2:
+                guard cursor + 2 < bytes.count else { return (nil, bytes.count) }
+                targetRel = (((baseVal << 24) | (Int(bytes[cursor]) << 16) | (Int(bytes[cursor + 1]) << 8) | Int(bytes[cursor + 2])) + 526_336)
+                cursor += 3
+            default:
+                guard cursor + 3 < bytes.count else { return (nil, bytes.count) }
+                targetRel = (Int(bytes[cursor]) << 24) | (Int(bytes[cursor + 1]) << 16) | (Int(bytes[cursor + 2]) << 8) | Int(bytes[cursor + 3])
+                cursor += 4
+            }
+            let iso = extractISOCode(bytes: bytes, dataSectionStart: dataSectionStart, relativeOffset: targetRel, depth: depth + 1)
+            return (iso, cursor)
+        }
+
+        if typeNum == 0 {
+            guard cursor < bytes.count else { return (nil, bytes.count) }
+            typeNum = Int(bytes[cursor]) + 7
+            cursor += 1
+        }
+
+        var size = Int(ctrl & 0x1F)
+        if size == 29 {
+            guard cursor < bytes.count else { return (nil, bytes.count) }
+            size = 29 + Int(bytes[cursor]); cursor += 1
+        } else if size == 30 {
+            guard cursor + 1 < bytes.count else { return (nil, bytes.count) }
+            size = 285 + ((Int(bytes[cursor]) << 8) | Int(bytes[cursor + 1])); cursor += 2
+        } else if size == 31 {
+            guard cursor + 2 < bytes.count else { return (nil, bytes.count) }
+            size = 65_821 + ((Int(bytes[cursor]) << 16) | (Int(bytes[cursor + 1]) << 8) | Int(bytes[cursor + 2])); cursor += 3
+        }
+
+        switch typeNum {
+        case 7: // Map
+            for _ in 0..<size {
+                guard cursor < bytes.count else { break }
+                let (keyStr, afterKey) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                cursor = afterKey
+                if keyStr == "iso_code" {
+                    let (valStr, afterVal) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                    if let valStr, !valStr.isEmpty { return (valStr.uppercased(), afterVal) }
+                    cursor = afterVal
+                } else {
+                    let (nestedISO, afterVal) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                    if let nestedISO { return (nestedISO, afterVal) }
+                    cursor = afterVal
+                }
+            }
+            return (nil, cursor)
+        case 11: // Array
+            for _ in 0..<size {
+                let (nestedISO, nextPos) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                if let nestedISO { return (nestedISO, nextPos) }
+                cursor = nextPos
+            }
+            return (nil, cursor)
+        case 14: // Boolean (size encodes value, 0 payload bytes)
+            return (nil, cursor)
+        default:
+            return (nil, min(bytes.count, cursor + size))
+        }
+    }
+
+    private static func readStringValue(bytes: [UInt8], dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
+        guard depth < 6, pos < bytes.count else { return (nil, bytes.count) }
+        let ctrl = bytes[pos]
+        var typeNum = Int(ctrl >> 5)
+        var cursor = pos + 1
+        if typeNum == 1 {
+            let ptrSize = Int((ctrl >> 3) & 0x03)
+            let baseVal = Int(ctrl & 0x07)
+            let targetRel: Int
+            switch ptrSize {
+            case 0:
+                guard cursor < bytes.count else { return (nil, bytes.count) }
+                targetRel = (baseVal << 8) | Int(bytes[cursor]); cursor += 1
+            case 1:
+                guard cursor + 1 < bytes.count else { return (nil, bytes.count) }
+                targetRel = (((baseVal << 16) | (Int(bytes[cursor]) << 8) | Int(bytes[cursor + 1])) + 2048); cursor += 2
+            case 2:
+                guard cursor + 2 < bytes.count else { return (nil, bytes.count) }
+                targetRel = (((baseVal << 24) | (Int(bytes[cursor]) << 16) | (Int(bytes[cursor + 1]) << 8) | Int(bytes[cursor + 2])) + 526_336); cursor += 3
+            default:
+                guard cursor + 3 < bytes.count else { return (nil, bytes.count) }
+                targetRel = (Int(bytes[cursor]) << 24) | (Int(bytes[cursor + 1]) << 16) | (Int(bytes[cursor + 2]) << 8) | Int(bytes[cursor + 3]); cursor += 4
+            }
+            let targetPos = dataSectionStart + targetRel
+            let (s, _) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: targetPos, depth: depth + 1)
+            return (s, cursor)
+        }
+        if typeNum == 0 {
+            guard cursor < bytes.count else { return (nil, bytes.count) }
+            typeNum = Int(bytes[cursor]) + 7; cursor += 1
+        }
+        var size = Int(ctrl & 0x1F)
+        if size == 29 {
+            guard cursor < bytes.count else { return (nil, bytes.count) }
+            size = 29 + Int(bytes[cursor]); cursor += 1
+        } else if size == 30 {
+            guard cursor + 1 < bytes.count else { return (nil, bytes.count) }
+            size = 285 + ((Int(bytes[cursor]) << 8) | Int(bytes[cursor + 1])); cursor += 2
+        } else if size == 31 {
+            guard cursor + 2 < bytes.count else { return (nil, bytes.count) }
+            size = 65_821 + ((Int(bytes[cursor]) << 16) | (Int(bytes[cursor + 1]) << 8) | Int(bytes[cursor + 2])); cursor += 3
+        }
+        if typeNum == 2, cursor + size <= bytes.count {
+            let str = String(decoding: bytes[cursor..<(cursor + size)], as: UTF8.self)
+            return (str, cursor + size)
+        }
+        if typeNum == 14 { return (nil, cursor) }
+        return (nil, min(bytes.count, cursor + size))
     }
 
     private static func readRecord(bytes: [UInt8], node: Int, bit: Int, recordSize: Int, nodeByteSize: Int) -> Int {

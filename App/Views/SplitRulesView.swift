@@ -399,7 +399,7 @@ private struct RuleSubscriptionEditorSheet: View {
                 } header: {
                     Text(t("分流策略"))
                 } footer: {
-                    Text(t("IP 规则支持代理/直连/拒绝；域名规则支持 DNS 拦截（拒绝）与代理。"))
+                    Text(t("IP 规则支持代理/直连/拒绝（按列表顺序优先生效）；域名规则在原生 L3 模式下仅支持 DNS 拦截（拒绝）。"))
                 }
 
                 Section {

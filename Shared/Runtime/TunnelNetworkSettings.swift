@@ -2,56 +2,6 @@ import Foundation
 import NetworkExtension
 
 enum TunnelNetworkSettings {
-    static func make(endpoint: WARPEndpoint, mtu: Int, dnsAddress: String, preferences: UserSettings = UserSettings(),
-        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = []) throws -> NEPacketTunnelNetworkSettings {
-        guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
-        let transport = endpoint.transportEndpoint
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: transport.host)
-        settings.mtu = NSNumber(value: mtu)
-        let v4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
-        // Two half-routes cover the Internet without making this interface the DNS default.
-        // iOS otherwise reports an unsatisfied path when a default tunnel has no DNS settings.
-        v4.includedRoutes = preferences.doNotSetDNS
-            ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
-            : [NEIPv4Route.default()]
-        let v6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::1"], networkPrefixLengths: [126])
-        v6.includedRoutes = preferences.doNotSetDNS
-            ? [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1), NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
-            : [NEIPv6Route.default()]
-        // Binding a socket to the physical interface alone does not avoid iOS route recursion.
-        // Exclude only the outer server, using the correct address family and host prefix.
-        var seen = Set<String>()
-        for server in ([endpoint] + additionalEndpoints).map(\.transportEndpoint) where seen.insert(server.host).inserted {
-            if server.family == .ipv6 {
-                var routes = v6.excludedRoutes ?? []
-                routes.append(NEIPv6Route(destinationAddress: server.host, networkPrefixLength: 128)); v6.excludedRoutes = routes
-            } else {
-                var routes = v4.excludedRoutes ?? []
-                routes.append(NEIPv4Route(destinationAddress: server.host, subnetMask: "255.255.255.255")); v4.excludedRoutes = routes
-            }
-        }
-        if preferences.doNotSetDNS {
-            for server in Set(systemDNS) where !seen.contains(server) {
-                if IPAddressFamily.ipv4.contains(server) {
-                    var routes = v4.excludedRoutes ?? []
-                    routes.append(NEIPv4Route(destinationAddress: server, subnetMask: "255.255.255.255")); v4.excludedRoutes = routes
-                } else if IPAddressFamily.ipv6.contains(server) {
-                    var routes = v6.excludedRoutes ?? []
-                    routes.append(NEIPv6Route(destinationAddress: server, networkPrefixLength: 128)); v6.excludedRoutes = routes
-                }
-            }
-        }
-        settings.ipv4Settings = v4
-        settings.ipv6Settings = v6
-        if !preferences.doNotSetDNS {
-            let dns = NEDNSSettings(servers: [dnsAddress])
-            dns.matchDomains = [""]
-            dns.matchDomainsNoSearch = true
-            settings.dnsSettings = dns
-        }
-        return settings
-    }
-
     /// Builds NEPacketTunnelNetworkSettings for Native L3 (Rust BoringTun) mode.
     /// Uses Cloudflare WARP's real assigned interface IPv4/IPv6 and kernel-level excludedRoutes for split routing.
     static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings = UserSettings(),
@@ -129,15 +79,7 @@ enum TunnelNetworkSettings {
         }
 
         if !preferences.doNotSetDNS {
-            let customIPs = ((try? preferences.dnsServers()) ?? []).compactMap { entry -> String? in
-                guard let url = URLComponents(string: entry), let host = url.host else { return nil }
-                let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                return IPAddressFamily.allCases.contains(where: { $0.contains(clean) }) ? clean : nil
-            }
-            let servers = customIPs.isEmpty
-                ? (preferences.addressFamily == .ipv6 ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"])
-                : customIPs
-            let dns = NEDNSSettings(servers: servers)
+            let dns = NEDNSSettings(servers: activeDNSServers)
             dns.matchDomains = [""]
             dns.matchDomainsNoSearch = true
             settings.dnsSettings = dns

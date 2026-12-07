@@ -14,7 +14,6 @@ final class VPNModel {
     private(set) var selected = WARPEndpoint.placeholder(for: UserSettings())
     private(set) var settings = UserSettings()
     private(set) var routingLastUpdated: Date?
-    private(set) var routingUpdateProgress: RoutingUpdateProgress?
     private(set) var routingDownloading = false
     private(set) var splitRuleConfig: SplitRuleConfig = SplitRuleStore.shared.loadConfig()
     private(set) var updatingSplitRules = false
@@ -191,7 +190,6 @@ final class VPNModel {
             discardRetiredRoutingRules()
             if foreground {
                 verifyRestoredTunnel()
-                refreshRoutingIfNeeded()
             }
         }
         if let offlineSettingsRoot {
@@ -300,7 +298,6 @@ final class VPNModel {
         if old.routing != value.routing {
             if regionChanged {
                 routingJob?.task.cancel()
-                routingUpdateProgress = nil
                 if offlineSettingsRoot == nil { UserDefaults.standard.removeObject(forKey: routingCheckKey(old.routing.region)) }
                 loadRoutingDate()
                 beginRoutingUpdate(force: routingLastUpdated == nil)
@@ -451,7 +448,15 @@ final class VPNModel {
         let request = TunnelSwitchRequest(id: UUID(), sessionID: current.sessionID, expectedRevision: current.revision,
             endpoint: endpoint, automatic: automatic, measurementCacheCreatedAt: measurementCache?.createdAt, routing: routing)
         do {
-            let data = try await ProviderMessageClient.send(JSONEncoder().encode(request)) { try session.sendProviderMessage($0, responseHandler: $1) }
+            let payload = try JSONEncoder().encode(request)
+            let data: Data
+            do {
+                data = try await ProviderMessageClient.send(payload) { try session.sendProviderMessage($0, responseHandler: $1) }
+            } catch {
+                guard session.status == .connected, error.localizedDescription.contains("未返回响应") else { throw error }
+                try await Task.sleep(for: .milliseconds(300))
+                data = try await ProviderMessageClient.send(payload) { try session.sendProviderMessage($0, responseHandler: $1) }
+            }
             let reply = try JSONDecoder().decode(TunnelSwitchReply.self, from: data)
             guard reply.requestID == request.id, reply.success, let state = reply.state, request.isConfirmed(by: state) else {
                 throw WARPError.message(LocalizedText(reply.error ?? "无法确认热切换结果。"))
@@ -568,12 +573,17 @@ final class VPNModel {
         watchdog.stop()
         connectionProgress = nil
         clearConnectionVerification()
-        if let manager, manager.isOnDemandEnabled {
+        guard let manager else { return }
+        if manager.isOnDemandEnabled {
             manager.isOnDemandEnabled = false
             manager.onDemandRules = nil
-            Task { try? await manager.saveToPreferences() }
+            Task { @MainActor in
+                try? await manager.saveToPreferences()
+                manager.connection.stopVPNTunnel()
+            }
+        } else {
+            manager.connection.stopVPNTunnel()
         }
-        manager?.connection.stopVPNTunnel()
     }
 
     private func verifyRestoredTunnel() {
@@ -582,9 +592,17 @@ final class VPNModel {
         connectionTask = Task { [self] in
             defer { connectionTask = nil; endBackgroundExecution() }
             do {
+                // Nudge PacketTunnel to rebuild UDP socket & handshake after device sleep/wake.
+                if let session = manager?.connection as? NETunnelProviderSession {
+                    _ = try? await ProviderMessageClient.send(Data("wake".utf8), timeout: 2) {
+                        try session.sendProviderMessage($0, responseHandler: $1)
+                    }
+                    try? await Task.sleep(for: .milliseconds(450))
+                }
                 let cached = try CachedTunnelTarget.load(kind: runtime.endpoint.kind, running: runtime.settings, latest: settings,
                                                          accounts: accounts, caches: caches)
-                var candidates = [runtime.endpoint]
+                // Retry current endpoint once in case iOS Wi-Fi is still re-associating right after unlock.
+                var candidates = [runtime.endpoint, runtime.endpoint]
                 if runtime.automatic, let cached {
                     candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
                         .filter { $0 != runtime.endpoint }
@@ -859,6 +877,9 @@ final class VPNModel {
            let endpoint = WARPEndpoint.fromProviderConfiguration(config) {
             if let id = (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)),
                let state = try? ActiveTunnelStore().load(), state.sessionID == id {
+                if stoppingConnection && status == .connected && runtimeState?.sessionID != state.sessionID {
+                    stoppingConnection = false
+                }
                 acceptRuntime(state)
             } else if runtimeState == nil {
                 selected = endpoint
@@ -1405,7 +1426,6 @@ final class VPNModel {
         else { startPreparation() }
         verifyRestoredTunnel()
         discardRetiredRoutingRules()
-        refreshRoutingIfNeeded()
         updateWatchdog()
         updateTrafficPolling()
     }
@@ -1752,7 +1772,7 @@ final class VPNModel {
     }
 
     var diagnosticsOverview: String {
-        var text = "MTU: \(effectiveSettings.effectiveMTU)\nDNS issued: \(!effectiveSettings.doNotSetDNS)\nDNS protection: \(effectiveSettings.dnsLeakProtection)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: \(ClashVersion())\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
+        var text = "MTU: \(effectiveSettings.effectiveMTU)\nDNS issued: \(!effectiveSettings.doNotSetDNS)\nDNS protection: \(effectiveSettings.dnsLeakProtection)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: BoringTun-L3 (Rust 0.6.0) · Probe: \(ClashVersion())\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
         if let connectionLocation { text += "Connection location: \(connectionLocation.country) \(connectionLocation.colo)\n" }
         return text
     }
@@ -1942,80 +1962,10 @@ extension VPNModel {
         catch { Diagnostics.record("old routing rule cleanup failed: \(error.localizedDescription)", process: "app") }
     }
 
-    func downloadRoutingRules() { beginRoutingUpdate(force: true) }
+    /// Legacy `.mrs` rule updater has been retired in favor of `SplitRuleStore` + `SplitRuleFetcher`.
+    func downloadRoutingRules() {}
 
-    func refreshRoutingIfNeeded() { beginRoutingUpdate(force: false) }
-
-    private func beginRoutingUpdate(force: Bool) {
-        guard foreground, initialized, offlineSettingsRoot == nil, hasLoadedVPNStatus else { return }
-        let region = settings.routing.region
-        if let existing = routingJob, existing.region == region, !existing.task.isCancelled { return }
-        guard force || Date() >= nextRoutingCheck else { return }
-        let previous = routingJob?.task
-        previous?.cancel()
-        let id = UUID()
-        let preferences = settings
-        routingDownloading = true
-        routingUpdateProgress = .init(title: "正在检查路由规则", fraction: nil)
-        let task = Task { [self] in
-            await previous?.value
-            defer {
-                if routingJob?.id == id {
-                    routingJob = nil
-                    routingDownloading = false
-                    discardRetiredRoutingRules()
-                }
-            }
-            do {
-                try Task.checkCancellation()
-                _ = await routingSyncTask?.value
-                try Task.checkCancellation()
-                discardRetiredRoutingRules(downloadID: id)
-                let current = try routingStore.current(region: region)
-                let updater = RoutingRuleUpdater(path: { [weak self] in await self?.routingDownloadPath() ?? .changing })
-                let snapshot = try await updater.fetch(settings: preferences, current: current) { [weak self] progress in
-                    await self?.showRoutingProgress(progress, id: id)
-                }
-                try Task.checkCancellation()
-                guard settings.routing.region == region, routingJob?.id == id else { return }
-                if let snapshot {
-                    _ = await routingSyncTask?.value
-                    try Task.checkCancellation()
-                    guard settings.routing.region == region else { return }
-                    try await applyRouting(snapshot: snapshot)
-                    try routingStore.activate(snapshot)
-                    loadRoutingDate()
-                    scheduleRoutingSync()
-                }
-                UserDefaults.standard.set(Date().addingTimeInterval(Self.routingRefreshInterval), forKey: routingCheckKey(region))
-                routingUpdateProgress = .init(title: snapshot == nil ? "路由规则已是最新" : "路由规则已更新", fraction: nil)
-            } catch {
-                guard routingJob?.id == id, settings.routing.region == region else { return }
-                if Task.isCancelled {
-                    routingUpdateProgress = nil
-                } else {
-                    UserDefaults.standard.set(Date().addingTimeInterval(30 * 60), forKey: routingCheckKey(region))
-                    routingUpdateProgress = .init(title: "更新失败 · \(error.localizedDescription)", fraction: nil)
-                    Diagnostics.record("routing update failed: \(error.localizedDescription)", process: "app")
-                }
-            }
-        }
-        routingJob = (region, id, task)
-    }
-
-    private func showRoutingProgress(_ update: RoutingUpdateProgress, id: UUID) {
-        guard routingDownloading, routingJob?.id == id else { return }
-        if let fraction = update.fraction, let current = routingUpdateProgress?.fraction, fraction < current { return }
-        routingUpdateProgress = update
-    }
-
-    private func routingDownloadPath() -> RoutingDownloadPath {
-        switch manager?.connection.status ?? .invalid {
-        case .connected: return .vpn
-        case .connecting, .reasserting, .disconnecting: return .changing
-        default: return authorizingVPN ? .changing : .direct
-        }
-    }
+    func refreshRoutingIfNeeded() {}
 
     private func scheduleRoutingSync() {
         routingSyncPending = true
@@ -2029,7 +1979,6 @@ extension VPNModel {
             defer { routingSyncTask = nil; resumeRoutingSync() }
             do { try await applyRouting() }
             catch {
-                routingUpdateProgress = .init(title: "路由切换失败 · \(error.localizedDescription)", fraction: nil)
                 Diagnostics.record("route reload failed: \(error.localizedDescription)", process: "app")
             }
         }
@@ -2039,7 +1988,7 @@ extension VPNModel {
         guard connected, !switching, !measuring, let current = runtimeState else { return }
         let desired = settings.routing
         let desiredRevision: String? = desired.mode == .split
-            ? (SplitRuleStore.shared.loadCompiled()?.revision ?? snapshot?.revision)
+            ? (SplitRuleStore.shared.loadCompiled()?.revision ?? CompiledPacketFilter.defaultRevision)
             : nil
         guard desired != current.settings.routing || desiredRevision != current.routingRevision else { return }
         switching = true

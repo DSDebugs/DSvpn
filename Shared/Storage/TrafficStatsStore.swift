@@ -47,6 +47,12 @@ final class TrafficStatsStore: @unchecked Sendable {
         return loadLocked(now: now)
     }
 
+    func save(_ stats: TrafficStats) {
+        lock.lock()
+        defer { lock.unlock() }
+        saveLocked(stats)
+    }
+
     @discardableResult
     func add(deltaBytes: UInt64, now: Date = Date()) -> TrafficStats {
         lock.lock()

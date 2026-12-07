@@ -2,6 +2,8 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::slice;
 
+const MAX_PACKET_LEN: usize = 65_535;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DSVPNL3Action {
@@ -125,7 +127,14 @@ pub unsafe extern "C" fn dsvpn_l3_encapsulate(
     dst: *mut u8,
     dst_cap: usize,
 ) -> DSVPNL3Result {
-    if tunnel.is_null() || src.is_null() || dst.is_null() || dst_cap == 0 {
+    if tunnel.is_null()
+        || src.is_null()
+        || dst.is_null()
+        || src_len == 0
+        || src_len > MAX_PACKET_LEN
+        || dst_cap == 0
+        || dst_cap > MAX_PACKET_LEN
+    {
         return DSVPNL3Result {
             action: DSVPNL3Action::Err,
             len: 0,
@@ -146,7 +155,12 @@ pub unsafe extern "C" fn dsvpn_l3_decapsulate(
     dst: *mut u8,
     dst_cap: usize,
 ) -> DSVPNL3Result {
-    if tunnel.is_null() || dst.is_null() || dst_cap == 0 {
+    if tunnel.is_null()
+        || dst.is_null()
+        || src_len > MAX_PACKET_LEN
+        || dst_cap == 0
+        || dst_cap > MAX_PACKET_LEN
+    {
         return DSVPNL3Result {
             action: DSVPNL3Action::Err,
             len: 0,
@@ -181,7 +195,7 @@ pub unsafe extern "C" fn dsvpn_l3_tick(
     dst: *mut u8,
     dst_cap: usize,
 ) -> DSVPNL3Result {
-    if tunnel.is_null() || dst.is_null() || dst_cap == 0 {
+    if tunnel.is_null() || dst.is_null() || dst_cap == 0 || dst_cap > MAX_PACKET_LEN {
         return DSVPNL3Result {
             action: DSVPNL3Action::Err,
             len: 0,
@@ -199,7 +213,7 @@ pub unsafe extern "C" fn dsvpn_l3_force_handshake(
     dst: *mut u8,
     dst_cap: usize,
 ) -> DSVPNL3Result {
-    if tunnel.is_null() || dst.is_null() || dst_cap == 0 {
+    if tunnel.is_null() || dst.is_null() || dst_cap == 0 || dst_cap > MAX_PACKET_LEN {
         return DSVPNL3Result {
             action: DSVPNL3Action::Err,
             len: 0,
