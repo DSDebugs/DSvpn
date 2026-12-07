@@ -514,7 +514,7 @@ final class VPNModel {
         for (index, endpoint) in attempts.enumerated() {
             try Task.checkCancellation()
             guard !stoppingConnection else { break }
-            let attempt: LocalizedText = "正在验证节点 \(index + 1)/\(attempts.count) · \(endpoint.route == nil ? endpoint.address : endpoint.name)"
+            let attempt: LocalizedText = "正在验证节点 \(index + 1)/\(attempts.count) · \(endpoint.address)"
             connectionProgress = attempt
             message = attempt
             do {
