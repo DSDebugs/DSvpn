@@ -63,13 +63,40 @@ enum TunnelNetworkSettings {
         settings.mtu = NSNumber(value: mtu)
 
         let v4 = NEIPv4Settings(addresses: [account.ipv4], subnetMasks: ["255.255.255.255"])
-        v4.includedRoutes = preferences.doNotSetDNS
-            ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
-            : [NEIPv4Route.default()]
+        let compiledSplit = preferences.routing.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
+        let effectiveFinal = compiledSplit?.finalAction ?? .proxy
 
-        var v4Excluded: [NEIPv4Route] = preferences.routing.mode == .split
-            ? CNExcludedRoutes.splitRoutes(for: preferences.routing.region)
-            : CNExcludedRoutes.lanRoutes()
+        let customIPsForRoutes = ((try? preferences.dnsServers()) ?? []).compactMap { entry -> String? in
+            guard let url = URLComponents(string: entry), let host = url.host else { return nil }
+            let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return IPAddressFamily.allCases.contains(where: { $0.contains(clean) }) ? clean : nil
+        }
+        let activeDNSServers = customIPsForRoutes.isEmpty
+            ? (preferences.addressFamily == .ipv6 ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"])
+            : customIPsForRoutes
+
+        var v4Excluded: [NEIPv4Route] = CNExcludedRoutes.lanRoutes()
+        if preferences.routing.mode == .split, let compiledSplit, effectiveFinal == .direct {
+            // Blacklist mode (FINAL == DIRECT): only route proxy/reject IP rules + tunnel DNS into the tunnel.
+            var included: [NEIPv4Route] = []
+            for server in activeDNSServers where IPAddressFamily.ipv4.contains(server) {
+                included.append(NEIPv4Route(destinationAddress: server, subnetMask: "255.255.255.255"))
+            }
+            included.append(contentsOf: compiledSplit.proxyIPv4.map(\.neIPv4Route))
+            included.append(contentsOf: compiledSplit.rejectIPv4.map(\.neIPv4Route))
+            v4.includedRoutes = included.isEmpty ? [NEIPv4Route(destinationAddress: "1.1.1.1", subnetMask: "255.255.255.255")] : included
+        } else {
+            v4.includedRoutes = preferences.doNotSetDNS
+                ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
+                : [NEIPv4Route.default()]
+            if preferences.routing.mode == .split {
+                if let compiledSplit {
+                    v4Excluded.append(contentsOf: compiledSplit.directIPv4.map(\.neIPv4Route))
+                } else {
+                    v4Excluded = CNExcludedRoutes.splitRoutes(for: preferences.routing.region)
+                }
+            }
+        }
         var v6Excluded: [NEIPv6Route] = []
 
         var seen = Set<String>()

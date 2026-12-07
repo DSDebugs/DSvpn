@@ -51,17 +51,23 @@ struct ContentView: View {
                     // Card 1: Unified Bento Hero Core Card (Power Ring + Exit Info + Progress + 3-Col Telemetry)
                     heroCoreCard
 
-                    // Card 2: Full-Width Current Node Card
+                    // Card 2: Full-Width Unified Protocol Segmented Track Card
+                    protocolBentoCard
+
+                    // Card 3: Full-Width Current Node Card
                     currentNodeCard
 
-                    // Card 3: 2-Column Equal-Height Bento Cards (Routing Mode + Auto Failover)
+                    // Card 4: 2-Column Equal-Height Bento Cards (Routing Mode + Auto Failover)
                     HStack(spacing: 12) {
                         routingModeBentoCard
                         autoFailoverBentoCard
                     }
 
-                    // Card 4: Full-Width Unified Protocol Segmented Track Card
-                    protocolBentoCard
+                    // Card 5: 2-Column Equal-Height Bento Cards (Network Status + Node Cache)
+                    HStack(spacing: 12) {
+                        networkStatusBentoCard
+                        nodeCacheBentoCard
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -119,20 +125,17 @@ struct ContentView: View {
                 .accessibilityIdentifier("settingsButton")
             }
         }
-        .sheet(isPresented: $showingNodePicker) {
+        .fullScreenCover(isPresented: $showingNodePicker) {
             NodePickerSheet(model: model)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
         }
-        .confirmationDialog(
+        .alert(
             t("重置设备身份？"),
-            isPresented: $confirmingResetIdentity,
-            titleVisibility: .visible
+            isPresented: $confirmingResetIdentity
         ) {
+            Button(t("取消"), role: .cancel) {}
             Button(t("重置设备身份"), role: .destructive) {
                 model.resetIdentity()
             }
-            Button(t("取消"), role: .cancel) {}
         } message: {
             Text(t("将清除当前 WARP 注册身份与节点缓存，重新注册后即可获取全新身份。"))
         }
@@ -235,9 +238,10 @@ struct ContentView: View {
                         }
 
                         if let location = model.connectionLocation {
-                            HStack(spacing: 5) {
-                                Text(verbatim: location.flag)
-                                    .font(.title3)
+                            HStack(spacing: 6) {
+                                Image(systemName: "globe")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DSTheme.sapphire)
                                 Text(location.regionTitle(in: model.settings.language))
                                     .font(.headline.weight(.bold))
                                     .foregroundStyle(.primary)
@@ -392,21 +396,21 @@ struct ContentView: View {
                 Divider().frame(height: 28)
 
                 telemetryCell(
-                    icon: "arrow.down",
-                    iconColor: model.connected ? DSTheme.emerald : .secondary,
-                    title: t("下行"),
-                    value: model.connected ? VPNModel.formatSpeed(model.downloadBytesPerSecond) : "--",
-                    valueColor: model.connected ? .primary : Color(.secondaryLabel)
+                    icon: "calendar.badge.clock",
+                    iconColor: DSTheme.sapphire,
+                    title: t("今日流量"),
+                    value: VPNModel.formatTraffic(model.todayTrafficBytes),
+                    valueColor: .primary
                 )
 
                 Divider().frame(height: 28)
 
                 telemetryCell(
-                    icon: "arrow.up",
-                    iconColor: model.connected ? DSTheme.sapphire : .secondary,
-                    title: t("上行"),
-                    value: model.connected ? VPNModel.formatSpeed(model.uploadBytesPerSecond) : "--",
-                    valueColor: model.connected ? .primary : Color(.secondaryLabel)
+                    icon: "externaldrive.fill",
+                    iconColor: DSTheme.emerald,
+                    title: t("总流量"),
+                    value: VPNModel.formatTraffic(model.totalTrafficBytes),
+                    valueColor: .primary
                 )
             }
         }
@@ -469,23 +473,17 @@ struct ContentView: View {
                 }
 
                 HStack(spacing: 12) {
-                    // Circular flag / globe badge
                     ZStack {
                         Circle()
-                            .fill(isDark ? Color.white.opacity(0.08) : Color(.tertiarySystemFill))
+                            .fill(DSTheme.sapphire.opacity(isDark ? 0.18 : 0.12))
                             .frame(width: 38, height: 38)
-                        if let loc = knownLoc {
-                            Text(verbatim: loc.flag)
-                                .font(.title3)
-                        } else {
-                            Image(systemName: "globe")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(DSTheme.sapphire)
-                        }
+                        Image(systemName: "globe")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(DSTheme.sapphire)
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
                             Text(
                                 model.endpoints.isEmpty
                                     ? t("暂无可用线路")
@@ -495,21 +493,32 @@ struct ContentView: View {
                             .foregroundStyle(.primary)
 
                             if let loc = knownLoc {
-                                Text("· \(loc.regionTitle(in: model.settings.language))")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                                Text(loc.regionTitle(in: model.settings.language))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(DSTheme.sapphire)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12)))
                                     .lineLimit(1)
                             }
                         }
 
-                        Text(
-                            model.endpoints.isEmpty
-                                ? t("点击查看或刷新节点")
-                                : activeEndpoint.address
-                        )
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        if model.endpoints.isEmpty {
+                            Text(t("点击查看或刷新节点"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let ip = knownLoc?.ip, !ip.isEmpty {
+                            Text(verbatim: ip)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(t("连接后获取 IP"))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
 
                     Spacer(minLength: 6)
@@ -697,13 +706,93 @@ struct ContentView: View {
             .opacity(model.canChangeProtocol ? 1.0 : 0.65)
             .accessibilityIdentifier("protocolPreferencePicker")
 
-            Text(protocolEngineCaption(model.settings.protocolPreference))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
+        .background(cardSurface(cornerRadius: 20))
+    }
+
+    private var networkStatusBentoCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.indigo)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: model.networkTypeLabel == "蜂窝" ? "antenna.radiowaves.left.and.right" : "wifi")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                Text(t("网络状态"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
+
+            Spacer(minLength: 0)
+
+            Text("\(t(LocalizedText(model.networkTypeLabel))) · \(model.settings.addressFamily.label)")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(model.settings.dnsLeakProtection ? DSTheme.emerald : Color(.systemGray3))
+                    .frame(width: 6, height: 6)
+                Text(t(model.settings.dnsLeakProtection ? "DNS 防泄漏已开启" : "DNS 防泄漏已关闭"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .padding(14)
+        .background(cardSurface(cornerRadius: 20))
+    }
+
+    private var nodeCacheBentoCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.purple)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                Text(t("节点缓存"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                Button {
+                    model.refreshFromHomeCard()
+                } label: {
+                    Text(t(model.scanning || model.measuring ? "刷新中" : "刷新"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(DSTheme.sapphire)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.scanning || model.measuring || model.switching)
+            }
+
+            Spacer(minLength: 0)
+
+            Text("\(model.endpoints.count) \(t("条可用节点"))")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Text(t(LocalizedText(model.cacheExpiryShortText)))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+        .padding(14)
         .background(cardSurface(cornerRadius: 20))
     }
 
@@ -717,17 +806,9 @@ struct ContentView: View {
 
     private func protocolTraitText(_ pref: UserSettings.ProtocolPreference) -> String {
         switch pref {
-        case .auto: return t("智能推荐")
+        case .auto: return t("双协议择优")
         case .awg: return t("抗干扰混淆")
         case .wg: return t("标准轻量")
-        }
-    }
-
-    private func protocolEngineCaption(_ pref: UserSettings.ProtocolPreference) -> String {
-        switch pref {
-        case .auto: return t("自动推荐 · 优先 AWG 原生 L3 极速内核")
-        case .awg: return t("AmneziaWG · 原生 L3 极速内核")
-        case .wg: return t("WireGuard · 原生 L3 极速内核")
         }
     }
 

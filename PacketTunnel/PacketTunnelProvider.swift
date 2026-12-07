@@ -15,6 +15,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var runtimeState: ActiveTunnelState?
     private var runningCache: NodeCache?
     private let runtimeStore = ActiveTunnelStore()
+    private var lastFlushedSessionBytes: UInt64 = 0
+    private var trafficFlushTimer: DispatchSourceTimer?
 
     private static func processMemoryFootprint() -> UInt64 {
         var info = task_vm_info_data_t()
@@ -59,15 +61,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 appliedMTU = mtu
                 tunOpenCount += 1
 
+                lastFlushedSessionBytes = 0
                 let engine = NativeL3Tunnel(provider: self)
+                engine.reloadPacketFilter(splitMode: preferences.routing.mode == .split)
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
+                startTrafficFlushTimer()
 
                 started = Date()
                 var state = ActiveTunnelState(sessionID: (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID(),
                     startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
-                state.routingRevision = preferences.routing.mode == .split ? "l3-\(preferences.routing.region.rawValue)" : nil
+                state.routingRevision = preferences.routing.mode == .split ? (SplitRuleStore.shared.loadCompiled()?.revision ?? "l3-\(preferences.routing.region.rawValue)") : nil
                 try runtimeStore.save(state)
                 runtimeState = state
                 runningCache = cache
@@ -80,6 +85,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 completionHandler(error)
             }
         }
+    }
+
+    private func startTrafficFlushTimer() {
+        trafficFlushTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            _ = self?.flushTrafficStats()
+        }
+        timer.resume()
+        trafficFlushTimer = timer
+    }
+
+    @discardableResult
+    private func flushTrafficStats() -> TrafficStats {
+        let s = nativeL3?.snapshot()
+        let sessionTotal = (s?.rxBytes ?? 0) &+ (s?.txBytes ?? 0)
+        let delta = sessionTotal >= lastFlushedSessionBytes ? sessionTotal - lastFlushedSessionBytes : 0
+        lastFlushedSessionBytes = sessionTotal
+        return TrafficStatsStore.shared.add(deltaBytes: delta)
     }
 
     private func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings) throws {
@@ -104,8 +129,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func cleanup() {
+        trafficFlushTimer?.cancel()
+        trafficFlushTimer = nil
+        _ = flushTrafficStats()
         nativeL3?.stop()
         nativeL3 = nil
+        lastFlushedSessionBytes = 0
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
         }
@@ -115,8 +144,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         queue.async { [self] in
             if messageData == Data("traffic".utf8) {
-                let s = nativeL3?.snapshot()
-                let reply: [String: Any] = ["rx": s?.rxBytes ?? 0, "tx": s?.txBytes ?? 0]
+                let stats = flushTrafficStats()
+                let reply: [String: Any] = ["today": stats.todayBytes, "total": stats.totalBytes]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
                 return
             }
@@ -177,26 +206,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
-        let routingChanged = nextPreferences.routing != preferences.routing
+        let routingChanged = request.routing != nil || nextPreferences.routing != preferences.routing
         if target != previous.endpoint || routingChanged {
             let mtu = nextPreferences.effectiveMTU
-            let unionSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account,
-                mtu: mtu, preferences: nextPreferences, additionalEndpoints: [target])
-            try applyNetworkSettings(unionSettings)
-            try nativeL3.switchEndpoint(to: target, account: account)
+            nativeL3.reloadPacketFilter(splitMode: nextPreferences.routing.mode == .split)
+            if target != previous.endpoint {
+                let unionSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account,
+                    mtu: mtu, preferences: nextPreferences, additionalEndpoints: [target])
+                try applyNetworkSettings(unionSettings)
+                try nativeL3.switchEndpoint(to: target, account: account)
+            }
             let finalSettings = try TunnelNetworkSettings.makeNativeL3(endpoint: target, account: account,
                 mtu: mtu, preferences: nextPreferences)
             try applyNetworkSettings(finalSettings)
             appliedMTU = mtu
         }
-        next.routingRevision = nextPreferences.routing.mode == .split ? "l3-\(nextPreferences.routing.region.rawValue)" : nil
+        next.routingRevision = nextPreferences.routing.mode == .split ? (SplitRuleStore.shared.loadCompiled()?.revision ?? "l3-\(nextPreferences.routing.region.rawValue)") : nil
         try runtimeStore.save(next)
         selected = target; preferences = nextPreferences; runtimeState = next; runningCache = cache
         Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
         return next
     }
 
-    override func sleep(completionHandler: @escaping () -> Void) { completionHandler() }
+    override func sleep(completionHandler: @escaping () -> Void) {
+        queue.async { [self] in
+            _ = flushTrafficStats()
+            completionHandler()
+        }
+    }
     override func wake() { Diagnostics.record("device wake", process: "tunnel") }
 }
 

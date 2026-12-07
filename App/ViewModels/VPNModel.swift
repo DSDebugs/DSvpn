@@ -1,5 +1,6 @@
 import Clash
 import Foundation
+import Network
 import NetworkExtension
 import Observation
 import SwiftUI
@@ -15,6 +16,8 @@ final class VPNModel {
     private(set) var routingLastUpdated: Date?
     private(set) var routingUpdateProgress: RoutingUpdateProgress?
     private(set) var routingDownloading = false
+    private(set) var splitRuleConfig: SplitRuleConfig = SplitRuleStore.shared.loadConfig()
+    private(set) var updatingSplitRules = false
     @ObservationIgnored private var routingJob: (region: RoutingRegion, id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var routingSyncPending = false
     @ObservationIgnored private var routingSyncTask: Task<Void, Never>?
@@ -35,13 +38,22 @@ final class VPNModel {
     private(set) var connectionLocation: ConnectionLocation?
     private(set) var connectionLatency: Int?
     private(set) var connectedAt: Date?
-    private(set) var downloadBytesPerSecond: Double = 0
-    private(set) var uploadBytesPerSecond: Double = 0
+    private(set) var todayTrafficBytes: UInt64 = 0
+    private(set) var totalTrafficBytes: UInt64 = 0
+    private(set) var networkTypeLabel: String = "Wi-Fi"
     private(set) var nodeLocations: [String: ConnectionLocation] = [:]
     private(set) var switchingTargetID: String?
     var nodeSwitchError: String?
+    var nodeRefreshNotice: String?
+    private struct RefreshBenchmark {
+        let endpoint: WARPEndpoint
+        let latencyMS: Int
+        let probeResult: ProbeResult?
+        let measurement: NodeMeasurement?
+    }
+    @ObservationIgnored private var pendingRefreshBenchmark: RefreshBenchmark?
     @ObservationIgnored private var trafficPollTask: Task<Void, Never>?
-    @ObservationIgnored private var lastTrafficSample: (rx: UInt64, tx: UInt64, uptime: TimeInterval)?
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
     private(set) var preparingApp = false
     private(set) var hasLoadedVPNStatus = false
     private(set) var authorizingVPN = false
@@ -97,6 +109,7 @@ final class VPNModel {
     @ObservationIgnored private var pendingAutoConnect: UUID?
     @ObservationIgnored private var taskKind: WARPProtocol?
     @ObservationIgnored private var taskFamily: IPAddressFamily?
+    @ObservationIgnored private var taskPreference: UserSettings.ProtocolPreference?
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored private var diagnosticsReportTask: Task<String, Never>?
     @ObservationIgnored private let offlineSettingsRoot: URL? = {
@@ -163,6 +176,9 @@ final class VPNModel {
     }
 
     func prepare(allowOptimization: Bool = true) async {
+        reloadPersistedTraffic()
+        reloadSplitRules()
+        startNetworkPathMonitor()
         guard !initialized, !preparingApp else { return }
         // Unit-test hosts must not register real devices or start the process-global core.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -248,7 +264,7 @@ final class VPNModel {
             value.tunnelProtocol = concrete
         } else {
             autoProtocolAttempted.removeAll()
-            value.tunnelProtocol = .awg
+            value.tunnelProtocol = bestCachedProtocol(family: value.addressFamily)
         }
         do { try applySettings(value) } catch { fail(error) }
     }
@@ -275,6 +291,7 @@ final class VPNModel {
         guard !switching, !measuring, !disconnectingForOptimization else { throw WARPError.message("正在切换或测试，请稍候。") }
         let old = settings
         let protocolChanged = old.protocolKey != value.protocolKey
+        let preferenceChanged = old.protocolPreference != value.protocolPreference
         let regionChanged = old.routing.region != value.routing.region
         guard !active || connected || !protocolChanged else { throw WARPError.message("连接状态正在变化，请稍后切换协议。") }
         if regionChanged { try routingStore.retire(region: old.routing.region) }
@@ -299,7 +316,12 @@ final class VPNModel {
             return
         }
         if active {
-            if old.measurementFingerprint != value.measurementFingerprint || old.cacheLifetime != value.cacheLifetime {
+            if preferenceChanged && value.protocolPreference == .auto {
+                let sibling: WARPProtocol = (value.tunnelProtocol == .awg) ? .wg : .awg
+                if !hasValidCache(for: sibling, family: addressFamily, settings: effectiveSettings) {
+                    message = "另一协议暂无缓存，断开后将自动补测并择优"
+                }
+            } else if old.measurementFingerprint != value.measurementFingerprint || old.cacheLifetime != value.cacheLifetime {
                 message = "设置已保存，网络与优选设置将在断开后应用"
             }
             return
@@ -310,7 +332,9 @@ final class VPNModel {
             selected = WARPEndpoint.placeholder(for: value)
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
         }
-        if changed || old.cacheLifetime != value.cacheLifetime { startPreparation() }
+        if changed || old.cacheLifetime != value.cacheLifetime || (preferenceChanged && value.protocolPreference == .auto) {
+            startPreparation()
+        }
     }
 
     func chooseAutomatic() {
@@ -643,7 +667,37 @@ final class VPNModel {
         startPreparation(force: true)
     }
 
-    func testCachedNodes() {
+    var canRefreshFromNodePicker: Bool {
+        guard initialized, !switching, !measuring, !scanning, !disconnectingForOptimization else { return false }
+        if active { return connected && canTestCachedNodes }
+        return canOptimize
+    }
+
+    /// Option A node-picker refresh:
+    /// - Connected: hot-tests all cached nodes without disconnecting; switches only if a node has strictly lower latency.
+    /// - Disconnected: runs a full fresh optimization round; switches only if the new best node beats the current node's latency, otherwise keeps the current node.
+    func refreshFromNodePicker() {
+        guard canRefreshFromNodePicker else { return }
+        nodeSwitchError = nil
+        nodeRefreshNotice = nil
+        if connected {
+            testCachedNodes(switchIfLower: true)
+            return
+        }
+        if let currentLat = latency(for: selected), currentLat > 0 {
+            pendingRefreshBenchmark = RefreshBenchmark(
+                endpoint: selected,
+                latencyMS: currentLat,
+                probeResult: probeResult(for: selected),
+                measurement: measurements[selected.id]
+            )
+        } else {
+            pendingRefreshBenchmark = nil
+        }
+        startPreparation(force: true)
+    }
+
+    func testCachedNodes(switchIfLower: Bool = false) {
         if measuring { measurementTask?.cancel(); return }
         guard canTestCachedNodes, let cached = cache, let account = try? accounts.load(selected.kind) else { return }
         let original = CachedNodeChoice(endpoint: selected, automatic: automaticSelection)
@@ -696,13 +750,46 @@ final class VPNModel {
                 Diagnostics.record("cached latency stopped: \(error.localizedDescription)", process: "app")
             }
             if let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
-                // Wait for the cancelled measurement to finish before restoring the selected route.
+                // Wait for the cancelled measurement to finish before restoring or switching to a lower-latency route.
                 let restore = Task { @MainActor in
-                    let endpoint = original.automatic ? self.preferredNode(in: cached) ?? original.endpoint : original.endpoint
-                    if self.selected != endpoint {
+                    let targetEndpoint: WARPEndpoint
+                    let targetAutomatic = original.automatic
+                    if switchIfLower {
+                        let baselineMS: Int? = {
+                            if let m = self.measurements[original.endpoint.id]?.latencyMS, m > 0 { return m }
+                            if let med = cached.results.first(where: { $0.endpoint == original.endpoint })?.median, med > 0 { return Int(med) }
+                            return nil
+                        }()
+                        let bestCandidate: (endpoint: WARPEndpoint, delay: Int)? = cached.results.compactMap { res in
+                            guard let ms = self.measurements[res.endpoint.id]?.latencyMS, ms > 0 else { return nil }
+                            return (res.endpoint, ms)
+                        }.min(by: { $0.delay < $1.delay })
+
+                        if let best = bestCandidate,
+                           best.endpoint != original.endpoint,
+                           baselineMS == nil || best.delay < baselineMS! {
+                            targetEndpoint = best.endpoint
+                            let notice = baselineMS.map { "已切换更低延迟节点 · \(best.delay) ms（原 \($0) ms）" }
+                                ?? "已切换更低延迟节点 · \(best.delay) ms"
+                            self.nodeRefreshNotice = notice
+                            self.message = LocalizedText(notice)
+                        } else {
+                            targetEndpoint = original.endpoint
+                            let notice = baselineMS.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
+                                ?? "当前节点已是最低延迟，保持不变"
+                            self.nodeRefreshNotice = notice
+                            self.message = LocalizedText(notice)
+                        }
+                    } else {
+                        targetEndpoint = original.automatic ? self.preferredNode(in: cached) ?? original.endpoint : original.endpoint
+                    }
+                    if self.selected != targetEndpoint {
                         self.clearConnectionVerification()
-                        let state = try await self.hotSwitch(to: endpoint, automatic: original.automatic, measurementCache: cached)
+                        let state = try await self.hotSwitch(to: targetEndpoint, automatic: targetAutomatic, measurementCache: cached)
                         self.acceptRuntime(state)
+                    }
+                    if switchIfLower, targetEndpoint != original.endpoint, !targetAutomatic {
+                        self.storeChoice(endpoint: targetEndpoint, automatic: false)
                     }
                 }
                 do { try await restore.value }
@@ -824,8 +911,13 @@ final class VPNModel {
         }
         let force = requestedForce || restartOptimizationAfterDisconnect
         restartOptimizationAfterDisconnect = false
-        if scanning, taskKind == kind, taskFamily == family, taskFingerprint == configuration.measurementFingerprint,
-           taskCacheLifetime == configuration.cacheLifetime, preparationTask?.isCancelled == false, !force { return }
+        if settings.protocolPreference == .auto {
+            startDualProtocolPreparation(force: force, allowOptimization: allowOptimization)
+            return
+        }
+        if scanning, taskPreference == settings.protocolPreference, taskKind == kind, taskFamily == family,
+           taskFingerprint == configuration.measurementFingerprint, taskCacheLifetime == configuration.cacheLifetime,
+           preparationTask?.isCancelled == false, !force { return }
         let pending: OptimizationCheckpoint?
         do { pending = force ? nil : try pendingCheckpoint(kind: kind, settings: configuration) }
         catch { fail(error); return }
@@ -852,7 +944,7 @@ final class VPNModel {
         let previous = preparationTask
         previous?.cancel()
         pendingAutoConnect = nil
-        let ticket = UUID(); generation = ticket; taskKind = kind; taskFamily = family; taskFingerprint = configuration.measurementFingerprint
+        let ticket = UUID(); generation = ticket; taskPreference = settings.protocolPreference; taskKind = kind; taskFamily = family; taskFingerprint = configuration.measurementFingerprint
         taskCacheLifetime = configuration.cacheLifetime
         optimizationCompletedAt = nil
         completedOptimizationStage = nil
@@ -885,6 +977,7 @@ final class VPNModel {
                 }
                 message = ready.reusedCache ? "已使用 \(kind.label) 节点缓存，无需重复注册或优选（\(family.label)）" : "\(kind.label) · \(family.label) 优选完成，缓存\(configuration.cacheDurationText)"
                 Diagnostics.record("cache \(ready.reusedCache ? "hit" : "saved") protocol=\(kind.rawValue) family=\(family.rawValue)", process: "app")
+                applyRefreshBenchmarkIfNeeded(family: family, configuration: configuration)
             } catch {
                 guard generation == ticket else { return }
                 if Task.isCancelled || error is CancellationError {
@@ -935,6 +1028,335 @@ final class VPNModel {
         }
     }
 
+    private func startDualProtocolPreparation(force: Bool, allowOptimization: Bool) {
+        let family = addressFamily
+        let configuration = effectiveSettings
+        let dualOrder: [WARPProtocol] = (selected.kind == .wg) ? [.wg, .awg] : [.awg, .wg]
+
+        if scanning, taskPreference == .auto, taskFamily == family,
+           taskFingerprint == configuration.measurementFingerprint, taskCacheLifetime == configuration.cacheLifetime,
+           preparationTask?.isCancelled == false, !force { return }
+
+        let protocolsToPrepare: [WARPProtocol]
+        if force {
+            protocolsToPrepare = dualOrder
+        } else {
+            protocolsToPrepare = dualOrder.filter { kind in
+                let config = configuration.forProtocol(kind).connectionSettings
+                let hasPending = (try? pendingCheckpoint(kind: kind, settings: config)) != nil
+                return hasPending || !hasValidCache(for: kind, family: family, settings: configuration)
+            }
+        }
+
+        // Both AWG and WG already have valid caches — pick the lower-latency protocol immediately.
+        if !force, protocolsToPrepare.isEmpty || !allowOptimization {
+            let winner = bestCachedProtocol(family: family)
+            let winnerConfig = configuration.forProtocol(winner).connectionSettings
+            if let account = try? accounts.load(winner),
+               let saved = try? caches.load(for: winnerConfig),
+               saved.isValid(for: account, now: Date(), family: family, settings: winnerConfig) {
+                preparationTask?.cancel(); generation = UUID()
+                if settings.tunnelProtocol != winner {
+                    settings.tunnelProtocol = winner
+                    try? settings.save(root: offlineSettingsRoot)
+                    if offlineSettingsRoot == nil { UserDefaults.standard.set(winner.rawValue, forKey: "selectedProtocol") }
+                }
+                if selected.kind != winner { selected = WARPEndpoint.placeholder(for: settings) }
+                cache = saved; apply(saved)
+                scanning = false; resumablePreparation = false
+                if allowOptimization {
+                    for kind in WARPProtocol.allCases {
+                        try? checkpoints.remove(for: configuration.forProtocol(kind).connectionSettings)
+                    }
+                }
+                let detail = dualComparisonSummary(winner: winner, family: family, failed: [])
+                progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: detail)
+                message = detail
+                return
+            }
+        }
+
+        guard allowOptimization else { return }
+
+        // If one protocol already has a valid cache (single-sided supplement), load it immediately
+        // so the user keeps ready nodes and can connect without waiting for the second protocol.
+        var preloadedKind: WARPProtocol? = nil
+        if !force, let readyKind = dualOrder.first(where: { !protocolsToPrepare.contains($0) }),
+           hasValidCache(for: readyKind, family: family, settings: configuration) {
+            let readyConfig = configuration.forProtocol(readyKind).connectionSettings
+            if let saved = try? caches.load(for: readyConfig) {
+                if settings.tunnelProtocol != readyKind {
+                    settings.tunnelProtocol = readyKind
+                    try? settings.save(root: offlineSettingsRoot)
+                    if offlineSettingsRoot == nil { UserDefaults.standard.set(readyKind.rawValue, forKey: "selectedProtocol") }
+                }
+                if selected.kind != readyKind { selected = WARPEndpoint.placeholder(for: settings) }
+                cache = saved; apply(saved)
+                preloadedKind = readyKind
+            }
+        } else if force {
+            cache = nil; results = [:]; endpoints = []
+        }
+
+        let previous = preparationTask
+        previous?.cancel()
+        pendingAutoConnect = nil
+        let ticket = UUID()
+        generation = ticket
+        taskPreference = .auto
+        taskKind = protocolsToPrepare.first ?? selected.kind
+        taskFamily = family
+        taskFingerprint = configuration.measurementFingerprint
+        taskCacheLifetime = configuration.cacheLifetime
+        optimizationCompletedAt = nil
+        completedOptimizationStage = nil
+        hideOptimizationStatus = false
+        scanning = true
+        resumablePreparation = protocolsToPrepare.contains {
+            (try? pendingCheckpoint(kind: $0, settings: configuration.forProtocol($0).connectionSettings)) != nil
+        }
+        progress = .initial
+        if protocolsToPrepare.count == 2 {
+            message = "自动模式 · 正在依次优选 AWG 与 WG 线路"
+        } else if let missing = protocolsToPrepare.first {
+            message = "自动模式 · 正在补测 \(missing.label) 线路以对比延迟"
+        }
+
+        preparationTask = Task { [self] in
+            await previous?.value
+            guard generation == ticket else { return }
+            if Task.isCancelled { scanning = false; return }
+
+            var failedProtocols: [WARPProtocol] = []
+            var lastError: Error?
+            var cancelledOrBudget = false
+
+            for (idx, stepKind) in protocolsToPrepare.enumerated() {
+                if Task.isCancelled || generation != ticket { cancelledOrBudget = true; break }
+                let stepConfig = configuration.forProtocol(stepKind).connectionSettings
+                do {
+                    let preparation = NodePreparation(
+                        accounts: accounts,
+                        caches: caches,
+                        registration: WARPRegistration(),
+                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: checkpoints, userInitiated: force),
+                        family: family,
+                        settings: stepConfig,
+                        checkpoints: checkpoints
+                    )
+                    let ready = try await preparation.prepare(kind: stepKind, force: force) { [weak self] update in
+                        await self?.receiveDualUpdate(update, ticket: ticket, kind: stepKind, stepIndex: idx, totalSteps: protocolsToPrepare.count)
+                    }
+                    try Task.checkCancellation()
+                    guard generation == ticket, addressFamily == family else { cancelledOrBudget = true; break }
+                    // Fast-First: if no cache is shown yet (e.g. step 1 of 2 finished), expose it immediately
+                    // so the user can connect even while step 2 probes the second protocol.
+                    if cache == nil || cache?.kind == stepKind {
+                        if settings.tunnelProtocol != stepKind {
+                            settings.tunnelProtocol = stepKind
+                            try? settings.save(root: offlineSettingsRoot)
+                        }
+                        if selected.kind != stepKind { selected = WARPEndpoint.placeholder(for: settings) }
+                        cache = ready.cache
+                        apply(ready.cache)
+                    }
+                    Diagnostics.record("dual-auto step=\(idx + 1)/\(protocolsToPrepare.count) protocol=\(stepKind.rawValue) cache=\(ready.reusedCache ? "hit" : "saved")", process: "app")
+                } catch {
+                    guard generation == ticket else { cancelledOrBudget = true; break }
+                    if Task.isCancelled || error is CancellationError {
+                        message = "已暂停，已完成的探测已保存；回来后会继续优选"
+                        progress = progress.stopped(failed: false, detail: message)
+                        cancelledOrBudget = true
+                        break
+                    }
+                    if error is EndpointProbe.BudgetReached {
+                        message = "本轮优选时间已到，已保存进度，可继续优选。"
+                        progress = progress.stopped(failed: false, detail: message)
+                        cancelledOrBudget = true
+                        break
+                    }
+                    failedProtocols.append(stepKind)
+                    lastError = error
+                    Diagnostics.record("dual-auto protocol=\(stepKind.rawValue) failed: \(error.localizedDescription)", process: "app")
+                }
+            }
+
+            guard generation == ticket else { return }
+            if cancelledOrBudget {
+                resumablePreparation = protocolsToPrepare.contains {
+                    (try? pendingCheckpoint(kind: $0, settings: configuration.forProtocol($0).connectionSettings)) != nil
+                }
+                scanning = false
+                endBackgroundExecution()
+                return
+            }
+
+            let validKinds = [WARPProtocol.awg, .wg].filter {
+                hasValidCache(for: $0, family: family, settings: configuration)
+            }
+            if validKinds.isEmpty {
+                fail(lastError ?? WARPError.message("AWG 与 WG 均未找到可用节点，请检查网络后重试。"))
+                resumablePreparation = protocolsToPrepare.contains {
+                    (try? pendingCheckpoint(kind: $0, settings: configuration.forProtocol($0).connectionSettings)) != nil
+                }
+            } else {
+                let winner: WARPProtocol
+                if validKinds.count == 2 {
+                    winner = bestCachedProtocol(family: family)
+                } else {
+                    winner = validKinds[0]
+                }
+                let winnerConfig = configuration.forProtocol(winner).connectionSettings
+                if settings.tunnelProtocol != winner {
+                    settings.tunnelProtocol = winner
+                    try? settings.save(root: offlineSettingsRoot)
+                    if offlineSettingsRoot == nil { UserDefaults.standard.set(winner.rawValue, forKey: "selectedProtocol") }
+                }
+                if selected.kind != winner { selected = WARPEndpoint.placeholder(for: settings) }
+                if let winnerCache = try? caches.load(for: winnerConfig) {
+                    cache = winnerCache
+                    apply(winnerCache)
+                }
+                resumablePreparation = false
+                optimizationCompletedAt = Date()
+                if settings.autoConnectAfterOptimization && preloadedKind == nil {
+                    pendingAutoConnect = ticket
+                }
+                let summary = dualComparisonSummary(winner: winner, family: family, failed: failedProtocols)
+                message = summary
+                progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: summary)
+                Diagnostics.record("dual-auto adjudicated winner=\(winner.rawValue) failed=\(failedProtocols.map(\.rawValue).joined(separator: ","))", process: "app")
+                applyRefreshBenchmarkIfNeeded(family: family, configuration: configuration)
+            }
+
+            scanning = false
+            endBackgroundExecution()
+            await connectAfterOptimizationIfReady()
+        }
+    }
+
+    private func receiveDualUpdate(_ update: PreparationUpdate, ticket: UUID, kind: WARPProtocol, stepIndex: Int, totalSteps: Int) {
+        guard generation == ticket else { return }
+        switch update {
+        case .status(let text):
+            message = totalSteps > 1 ? "[\(stepIndex + 1)/\(totalSteps)] \(kind.label) · \(text)" : "\(kind.label) · \(text)"
+        case .progress(let value):
+            let scaledFraction = (Double(stepIndex) + value.fraction) / Double(max(1, totalSteps))
+            let stepTitle: LocalizedText = totalSteps > 1
+                ? "[\(stepIndex + 1)/\(totalSteps)] \(kind.label) · \(value.title)"
+                : "\(kind.label) · \(value.title)"
+            let adjusted = PreparationProgress(
+                stage: (stepIndex + 1 < totalSteps && value.stage == .ready) ? .finalizing : value.stage,
+                fraction: min(0.99, scaledFraction),
+                title: stepTitle,
+                detail: value.detail,
+                substep: value.substep,
+                substepTotal: value.substepTotal,
+                substepLabel: value.substepLabel,
+                steps: value.steps
+            )
+            progress = adjusted
+            message = value.detail
+        case .sample(let result):
+            resumablePreparation = true
+            if !foreground { Diagnostics.record("background measurement saved endpoint=\(result.endpoint.id) rounds=\(result.samples.count)", process: "app") }
+            // Keep Fast-First unlock for the first protocol when no cache is loaded yet,
+            // without wiping an already-ready sibling cache during step 2 / single-sided supplement.
+            guard cache == nil || cache?.kind == kind else { return }
+            if settings.tunnelProtocol != kind {
+                settings.tunnelProtocol = kind
+                try? settings.save(root: offlineSettingsRoot)
+            }
+            if selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
+            results[result.endpoint.id] = result
+            endpoints = results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).map(\.endpoint)
+            if let account = try? accounts.load(kind),
+               let interim = try? NodeCache(account: account, results: Array(results.values), now: Date(), family: addressFamily, settings: effectiveSettings.forProtocol(kind)) {
+                cache = interim
+                if automaticSelection, let best = endpoints.first { selected = best }
+            }
+        }
+    }
+
+    private func dualComparisonSummary(winner: WARPProtocol, family: IPAddressFamily, failed: [WARPProtocol]) -> LocalizedText {
+        let awgLat = lowestLatency(for: .awg, family: family)
+        let wgLat = lowestLatency(for: .wg, family: family)
+        if let a = awgLat, let w = wgLat {
+            if winner == .wg {
+                return "双协议择优完成 · WG \(w) ms 优于 AWG \(a) ms"
+            } else if a == w {
+                return "双协议择优完成 · AWG \(a) ms（与 WG 持平）"
+            } else {
+                return "双协议择优完成 · AWG \(a) ms 优于 WG \(w) ms"
+            }
+        }
+        if let failedKind = failed.first, failedKind != winner {
+            return "\(winner.label) 已就绪（\(failedKind.label) 当前网络不可用，已自动跳过）"
+        }
+        return "\(winner.label) 线路已就绪"
+    }
+
+    private func applyRefreshBenchmarkIfNeeded(family: IPAddressFamily, configuration: UserSettings) {
+        guard let benchmark = pendingRefreshBenchmark else { return }
+        pendingRefreshBenchmark = nil
+
+        let candidateEndpoint = (cache.flatMap { preferredNode(in: $0) }) ?? endpoints.first ?? selected
+        let candidateLatency = latency(for: candidateEndpoint)
+
+        if let newLat = candidateLatency, newLat > 0, newLat < benchmark.latencyMS {
+            selected = candidateEndpoint
+            if !automaticSelection {
+                storeChoice(endpoint: candidateEndpoint, automatic: false)
+            }
+            let notice = "已切换更低延迟节点 · \(newLat) ms（原 \(benchmark.latencyMS) ms）"
+            nodeRefreshNotice = notice
+            message = LocalizedText(notice)
+            progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: LocalizedText(notice))
+            return
+        }
+
+        // No newly probed node beat the benchmark latency — preserve the previous node.
+        let keepKind = benchmark.endpoint.kind
+        let keepConfig = configuration.forProtocol(keepKind).connectionSettings
+        if settings.tunnelProtocol != keepKind {
+            settings.tunnelProtocol = keepKind
+            try? settings.save(root: offlineSettingsRoot)
+            if offlineSettingsRoot == nil { UserDefaults.standard.set(keepKind.rawValue, forKey: "selectedProtocol") }
+        }
+        if selected.kind != keepKind { selected = WARPEndpoint.placeholder(for: settings) }
+        if let existingCache = try? caches.load(for: keepConfig) {
+            if !existingCache.results.contains(where: { $0.endpoint == benchmark.endpoint }),
+               let savedProbe = benchmark.probeResult,
+               let account = try? accounts.load(keepKind),
+               let merged = try? NodeCache(
+                   account: account,
+                   results: [savedProbe] + existingCache.results,
+                   now: Date(),
+                   family: family,
+                   settings: keepConfig,
+                   previous: existingCache
+               ) {
+                try? caches.save(merged)
+                cache = merged
+                apply(merged)
+            } else {
+                cache = existingCache
+                apply(existingCache)
+            }
+        }
+        if let savedMeasurement = benchmark.measurement {
+            measurements[benchmark.endpoint.id] = savedMeasurement
+        }
+        selected = benchmark.endpoint
+        if !automaticSelection {
+            storeChoice(endpoint: benchmark.endpoint, automatic: false)
+        }
+        let notice = "当前节点已是最低延迟，保持不变（\(benchmark.latencyMS) ms）"
+        nodeRefreshNotice = notice
+        message = LocalizedText(notice)
+        progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: LocalizedText(notice))
+    }
+
     private func pendingCheckpoint(kind: WARPProtocol, settings: UserSettings) throws -> OptimizationCheckpoint? {
         try Self.pendingCheckpoint(kind: kind, settings: settings, accounts: accounts, caches: caches, checkpoints: checkpoints)
     }
@@ -970,6 +1392,10 @@ final class VPNModel {
         endBackgroundExecution()
         if let manager, manager.connection.status != status { refreshStatus() }
         foreground = true
+        reloadPersistedTraffic()
+        reloadSplitRules()
+        startNetworkPathMonitor()
+        Task { _ = await refreshAllSplitRules(onlyDue: true) }
         if !initialized {
             Task { await prepare() }
             return
@@ -1061,22 +1487,112 @@ final class VPNModel {
         results[endpoint.id] ?? cache?.results.first(where: { $0.endpoint == endpoint })
     }
 
-    static func formatSpeed(_ bytesPerSecond: Double) -> String {
-        guard bytesPerSecond.isFinite, bytesPerSecond > 0 else { return "0 KB/s" }
-        if bytesPerSecond >= 1_048_576 {
-            return String(format: "%.1f MB/s", bytesPerSecond / 1_048_576)
+    static func formatTraffic(_ bytes: UInt64) -> String {
+        if bytes == 0 { return "0 MB" }
+        let value = Double(bytes)
+        let kb = 1_024.0
+        let mb = 1_048_576.0
+        let gb = 1_073_741_824.0
+        let tb = 1_099_511_627_776.0
+        if value >= tb { return String(format: "%.2f TB", value / tb) }
+        if value >= gb { return String(format: "%.2f GB", value / gb) }
+        if value >= mb { return String(format: "%.1f MB", value / mb) }
+        return String(format: "%.0f KB", max(1, value / kb))
+    }
+
+    var cacheExpiryShortText: String {
+        guard let cache else { return scanning ? "优选中…" : "待优选" }
+        let policy = cacheValidationSettings
+        if policy.cacheNeverExpires { return "永不过期" }
+        let expiry = cache.expiry(settings: policy)
+        if Date() >= expiry { return "已过期" }
+        let comps = Calendar.current.dateComponents([.month, .day], from: expiry)
+        return "有效至 \(comps.month ?? 0)月\(comps.day ?? 0)日"
+    }
+
+    func refreshFromHomeCard() {
+        guard !scanning, !measuring, !switching else { return }
+        if connected {
+            testCachedNodes()
+        } else {
+            startPreparation(force: true)
         }
-        return String(format: "%.0f KB/s", max(1, bytesPerSecond / 1024))
+    }
+
+    private func hasValidCache(for kind: WARPProtocol, family: IPAddressFamily, settings: UserSettings) -> Bool {
+        let config = settings.forProtocol(kind).connectionSettings
+        guard let account = try? accounts.load(kind),
+              let saved = try? caches.load(for: config) else { return false }
+        return saved.isValid(for: account, now: Date(), family: family, settings: config)
+    }
+
+    private func lowestLatency(for kind: WARPProtocol, family: IPAddressFamily) -> Int? {
+        guard let cached = try? caches.load(kind, family: family),
+              !cached.results.isEmpty else { return nil }
+        let savedMeasurements = NodeMeasurementStore().load(for: cached)
+        return cached.results.compactMap { result -> Int? in
+            if let live = savedMeasurements[result.endpoint.id]?.latencyMS, live > 0 { return live }
+            if let med = result.median, med > 0 { return Int(med) }
+            return nil
+        }.min()
+    }
+
+    /// Compares the lowest measured/probed latency across both AWG and WG caches and picks the faster protocol.
+    func bestCachedProtocol(family: IPAddressFamily? = nil) -> WARPProtocol {
+        let targetFamily = family ?? settings.addressFamily
+        let awgLatency = lowestLatency(for: .awg, family: targetFamily)
+        let wgLatency = lowestLatency(for: .wg, family: targetFamily)
+        switch (awgLatency, wgLatency) {
+        case let (a?, w?):
+            return w < a ? .wg : .awg
+        case (.some, nil):
+            return .awg
+        case (nil, .some):
+            return .wg
+        case (nil, nil):
+            return .awg
+        }
+    }
+
+    private func reloadPersistedTraffic() {
+        let stats = TrafficStatsStore.shared.load()
+        todayTrafficBytes = stats.todayBytes
+        totalTrafficBytes = stats.totalBytes
+    }
+
+    private func startNetworkPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let label: String
+            if path.status != .satisfied {
+                label = "无网络"
+            } else if path.usesInterfaceType(.wifi) {
+                label = "Wi-Fi"
+            } else if path.usesInterfaceType(.cellular) {
+                label = "蜂窝"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                label = "有线"
+            } else {
+                label = "在线"
+            }
+            Task { @MainActor [weak self] in
+                self?.networkTypeLabel = label
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.DSVPN.ui.pathmonitor", qos: .utility))
+        pathMonitor = monitor
     }
 
     private func updateTrafficPolling() {
+        reloadPersistedTraffic()
         guard foreground, connected, let session = manager?.connection as? NETunnelProviderSession else {
             stopTrafficPolling()
             return
         }
         guard trafficPollTask == nil else { return }
-        lastTrafficSample = nil
         trafficPollTask = Task { [weak self] in
+            defer { self?.trafficPollTask = nil }
             while !Task.isCancelled {
                 guard let self, self.foreground, self.connected else { break }
                 if let data = try? await ProviderMessageClient.send(
@@ -1085,19 +1601,10 @@ final class VPNModel {
                     using: { payload, reply in try session.sendProviderMessage(payload, responseHandler: reply) }
                 ),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let rxNum = obj["rx"] as? NSNumber,
-                   let txNum = obj["tx"] as? NSNumber {
-                    let rx = rxNum.uint64Value
-                    let tx = txNum.uint64Value
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if let prev = self.lastTrafficSample {
-                        let dt = max(0.25, now - prev.uptime)
-                        let rxDelta = rx >= prev.rx ? rx - prev.rx : 0
-                        let txDelta = tx >= prev.tx ? tx - prev.tx : 0
-                        self.downloadBytesPerSecond = Double(rxDelta) / dt
-                        self.uploadBytesPerSecond = Double(txDelta) / dt
-                    }
-                    self.lastTrafficSample = (rx: rx, tx: tx, uptime: now)
+                   let todayNum = obj["today"] as? NSNumber,
+                   let totalNum = obj["total"] as? NSNumber {
+                    self.todayTrafficBytes = todayNum.uint64Value
+                    self.totalTrafficBytes = totalNum.uint64Value
                 }
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { break }
             }
@@ -1107,9 +1614,7 @@ final class VPNModel {
     private func stopTrafficPolling() {
         trafficPollTask?.cancel()
         trafficPollTask = nil
-        lastTrafficSample = nil
-        downloadBytesPerSecond = 0
-        uploadBytesPerSecond = 0
+        reloadPersistedTraffic()
     }
 
     private func connectAfterOptimizationIfReady() async {
@@ -1533,13 +2038,126 @@ extension VPNModel {
     private func applyRouting(snapshot: RoutingSnapshot? = nil) async throws {
         guard connected, !switching, !measuring, let current = runtimeState else { return }
         let desired = settings.routing
-        let rules = desired.mode == .split ? try (snapshot ?? routingStore.current(region: desired.region)) : nil
-        guard desired != current.settings.routing || rules?.revision != current.routingRevision else { return }
+        let desiredRevision: String? = desired.mode == .split
+            ? (SplitRuleStore.shared.loadCompiled()?.revision ?? snapshot?.revision)
+            : nil
+        guard desired != current.settings.routing || desiredRevision != current.routingRevision else { return }
         switching = true
         defer { switching = false; refreshStatus() }
         let state = try await hotSwitch(to: current.endpoint, automatic: current.automatic,
-            routing: .init(preferences: desired, revision: rules?.revision))
+            routing: .init(preferences: desired, revision: desiredRevision))
         acceptRuntime(state, preservingVerification: true)
+    }
+
+    // MARK: - Split Rule Subscriptions & FINAL Policy
+
+    func reloadSplitRules() {
+        let loaded = SplitRuleStore.shared.loadConfig()
+        splitRuleConfig = loaded
+        if SplitRuleStore.shared.loadCompiled() == nil {
+            SplitRuleStore.shared.compileAndSave(config: loaded)
+        }
+    }
+
+    func setFinalSplitAction(_ action: RuleAction) {
+        guard splitRuleConfig.finalAction != action else { return }
+        splitRuleConfig.finalAction = action
+        persistAndApplySplitRules()
+    }
+
+    func toggleSplitRule(id: UUID, enabled: Bool) {
+        guard let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        splitRuleConfig.subscriptions[idx].enabled = enabled
+        persistAndApplySplitRules()
+    }
+
+    func moveSplitRule(id: UUID, offset: Int) {
+        guard let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + offset
+        guard splitRuleConfig.subscriptions.indices.contains(target) else { return }
+        let item = splitRuleConfig.subscriptions.remove(at: idx)
+        splitRuleConfig.subscriptions.insert(item, at: target)
+        persistAndApplySplitRules()
+    }
+
+    func deleteSplitRule(id: UUID) {
+        guard let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == id }),
+              !splitRuleConfig.subscriptions[idx].isBuiltIn else { return }
+        splitRuleConfig.subscriptions.remove(at: idx)
+        SplitRuleStore.shared.removeParsed(id: id)
+        persistAndApplySplitRules()
+    }
+
+    @discardableResult
+    func saveSplitRule(_ subscription: RuleSubscription, fetchNow: Bool) async -> String? {
+        var sub = subscription
+        if fetchNow {
+            do {
+                let parsed = try await SplitRuleFetcher.fetchAndParse(urlString: sub.url)
+                SplitRuleStore.shared.saveParsed(parsed, id: sub.id)
+                sub.ipCount = parsed.ipv4CIDRs.count
+                sub.domainCount = parsed.domainCount
+                sub.lastUpdatedAt = Date()
+                sub.lastError = nil
+            } catch {
+                sub.lastError = error.localizedDescription
+                upsertSplitSubscription(sub)
+                persistAndApplySplitRules()
+                return error.localizedDescription
+            }
+        }
+        upsertSplitSubscription(sub)
+        persistAndApplySplitRules()
+        return nil
+    }
+
+    func refreshAllSplitRules(onlyDue: Bool) async -> String {
+        guard !updatingSplitRules else { return "规则正在更新中" }
+        let targets = splitRuleConfig.subscriptions.filter { sub in
+            onlyDue ? sub.isDueForUpdate : sub.enabled
+        }
+        guard !targets.isEmpty else { return "所有规则均在有效期内" }
+        updatingSplitRules = true
+        defer { updatingSplitRules = false }
+        var succeeded = 0
+        var failed = 0
+        for sub in targets {
+            var updated = sub
+            do {
+                let parsed = try await SplitRuleFetcher.fetchAndParse(urlString: sub.url)
+                SplitRuleStore.shared.saveParsed(parsed, id: sub.id)
+                updated.ipCount = parsed.ipv4CIDRs.count
+                updated.domainCount = parsed.domainCount
+                updated.lastUpdatedAt = Date()
+                updated.lastError = nil
+                succeeded += 1
+            } catch {
+                updated.lastError = error.localizedDescription
+                failed += 1
+            }
+            upsertSplitSubscription(updated)
+        }
+        persistAndApplySplitRules()
+        if failed == 0 {
+            return "已更新 \(succeeded) 组规则"
+        }
+        return "已更新 \(succeeded) 组，\(failed) 组失败"
+    }
+
+    private func upsertSplitSubscription(_ sub: RuleSubscription) {
+        if let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == sub.id }) {
+            splitRuleConfig.subscriptions[idx] = sub
+        } else {
+            splitRuleConfig.subscriptions.append(sub)
+        }
+    }
+
+    private func persistAndApplySplitRules() {
+        SplitRuleStore.shared.saveConfig(splitRuleConfig)
+        SplitRuleStore.shared.compileAndSave(config: splitRuleConfig)
+        if connected && settings.routing.mode == .split {
+            scheduleRoutingSync()
+        }
     }
 }
 

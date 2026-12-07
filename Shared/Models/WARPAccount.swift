@@ -35,6 +35,15 @@ struct WARPAccount: Codable, Equatable, Sendable {
             publicKey: key.publicKey.rawRepresentation.base64EncodedString(),
             peerPublicKey: "", ipv4: "", ipv6: "", reserved: [], endpoints: [], state: .created, createdAt: now)
     }
+
+    /// Clones a registered Cloudflare WARP device identity for the sibling protocol (AWG <-> WG)
+    /// so both protocols share one registration without redundant API calls or 429 rate-limits.
+    func cloned(for newKind: WARPProtocol) -> WARPAccount {
+        var copy = self
+        copy.kind = newKind
+        copy.endpoints = []
+        return copy
+    }
 }
 
 protocol AccountStoring: Sendable {

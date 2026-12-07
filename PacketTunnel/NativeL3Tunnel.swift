@@ -25,6 +25,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var readingFromFlow = false
     private var currentKind: WARPProtocol = .wg
     private var scratchOut = [UInt8](repeating: 0, count: 4096)
+    private var packetFilter: L3PacketFilterRuntime?
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
     private static let awgI1Suffix: [UInt8] = [
@@ -86,6 +87,15 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.attachUDPReadHandler(nextSession)
             self.sendForceHandshakeLocked()
             self.startFlowReadLoopLocked()
+        }
+    }
+
+    func reloadPacketFilter(splitMode: Bool) {
+        let nextFilter: L3PacketFilterRuntime? = splitMode
+            ? SplitRuleStore.shared.loadCompiled().map(L3PacketFilterRuntime.init(compiled:))
+            : nil
+        queue.async {
+            self.packetFilter = nextFilter
         }
     }
 
@@ -189,11 +199,26 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 guard self.running, let handle = self.handle, let session = self.udpSession else { return }
                 var outgoing: [Data] = []
                 outgoing.reserveCapacity(packets.count)
+                var localReplies: [Data] = []
+                var localProtocols: [NSNumber] = []
                 var txBytes: UInt64 = 0
                 let cap = self.scratchOut.count
+                let filter = self.packetFilter
 
                 for packet in packets {
                     guard !packet.isEmpty else { continue }
+                    if let filter {
+                        switch filter.evaluateOutbound(packet) {
+                        case .allow:
+                            break
+                        case .drop:
+                            continue
+                        case .localReply(let reply):
+                            localReplies.append(reply)
+                            localProtocols.append(NSNumber(value: AF_INET))
+                            continue
+                        }
+                    }
                     txBytes &+= UInt64(packet.count)
                     let res = packet.withUnsafeBytes { srcBuf -> DSVPNL3Result in
                         guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else {
@@ -208,6 +233,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     }
                 }
 
+                if !localReplies.isEmpty, let provider = self.provider {
+                    provider.packetFlow.writePackets(localReplies, withProtocols: localProtocols)
+                }
                 if txBytes > 0 {
                     let pktCount = UInt64(packets.count)
                     self.statsLock.withLock {

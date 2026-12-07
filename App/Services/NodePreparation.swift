@@ -99,7 +99,15 @@ struct NodePreparation: Sendable {
         preferences.addressFamily = family
         let config = preferences.connectionSettings
         let family = config.addressFamily
-        let existing = try accounts.load(kind)
+        var existing = try accounts.load(kind)
+        if existing == nil || existing?.isRegistered != true {
+            let siblingKind: WARPProtocol = (kind == .awg) ? .wg : .awg
+            if let sibling = try? accounts.load(siblingKind), sibling.isRegistered {
+                let shared = sibling.cloned(for: kind)
+                try? accounts.save(shared)
+                existing = shared
+            }
+        }
         let previous = try caches.load(for: config)
         if force { try checkpoints?.remove(for: config) }
         let saved = try checkpoints?.load(for: config)

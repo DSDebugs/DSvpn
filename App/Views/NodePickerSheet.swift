@@ -22,6 +22,46 @@ struct NodePickerSheet: View {
                     // 2. Automatic Selection Toggle Card
                     automaticToggleCard
 
+                    // 2.5 Inline Refresh Progress / Result Banner
+                    if model.scanning || model.measuring {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(t(model.message))
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Spacer()
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(DSTheme.sapphire.opacity(isDark ? 0.18 : 0.10))
+                        )
+                    } else if let notice = model.nodeRefreshNotice, !notice.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(DSTheme.emerald)
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Spacer()
+                            Button {
+                                model.nodeRefreshNotice = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(DSTheme.emerald.opacity(isDark ? 0.18 : 0.10))
+                        )
+                    }
+
                     // 3. Inline Switch Error Banner (if a switch attempt failed)
                     if let switchError = model.nodeSwitchError, !switchError.isEmpty {
                         HStack(spacing: 8) {
@@ -93,13 +133,7 @@ struct NodePickerSheet: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        if model.connected {
-                            Task { await model.measureCurrentNodeLatency() }
-                        } else if model.canTestCachedNodes || model.measuring {
-                            model.testCachedNodes()
-                        } else if model.canOptimize {
-                            model.scan()
-                        }
+                        model.refreshFromNodePicker()
                     } label: {
                         if model.measuring || model.scanning {
                             ProgressView().controlSize(.small)
@@ -108,7 +142,7 @@ struct NodePickerSheet: View {
                                 .font(.subheadline)
                         }
                     }
-                    .disabled(!model.canTestCachedNodes && !model.canOptimize && !model.measuring)
+                    .disabled(!model.canRefreshFromNodePicker)
                     .accessibilityIdentifier("latencyTestButton")
                 }
             }
@@ -124,8 +158,9 @@ struct NodePickerSheet: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                 if let loc = model.connectionLocation {
-                    Text(verbatim: loc.flag)
-                        .font(.body)
+                    Image(systemName: "globe")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(DSTheme.sapphire)
                     Text(loc.regionTitle(in: model.settings.language))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
@@ -142,9 +177,6 @@ struct NodePickerSheet: View {
 
             if let ip = model.connectionLocation?.ip {
                 HStack(spacing: 8) {
-                    Text(t("出口 IP"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     Text(verbatim: ip)
                         .font(.subheadline.weight(.medium).monospacedDigit())
                         .foregroundStyle(.primary)
@@ -184,14 +216,14 @@ struct NodePickerSheet: View {
                 )
                 Divider().frame(height: 26)
                 summaryMetric(
-                    title: t("下行"),
-                    value: VPNModel.formatSpeed(model.downloadBytesPerSecond),
+                    title: t("今日流量"),
+                    value: VPNModel.formatTraffic(model.todayTrafficBytes),
                     color: .primary
                 )
                 Divider().frame(height: 26)
                 summaryMetric(
-                    title: t("上行"),
-                    value: VPNModel.formatSpeed(model.uploadBytesPerSecond),
+                    title: t("总流量"),
+                    value: VPNModel.formatTraffic(model.totalTrafficBytes),
                     color: .primary
                 )
             }
@@ -269,15 +301,32 @@ struct NodePickerSheet: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
-                        Text(model.nodeName(endpoint))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-
                         if isActive && !isSwitchingThis {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.footnote)
                                 .foregroundStyle(DSTheme.sapphire)
                         }
+
+                        Text(model.nodeName(endpoint))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                        if let loc = knownLocation {
+                            Text(loc.regionTitle(in: model.settings.language))
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(isActive ? DSTheme.sapphire : .secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule().fill(
+                                        isActive
+                                            ? DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12)
+                                            : Color(.tertiarySystemFill)
+                                    )
+                                )
+                                .lineLimit(1)
+                        }
+
                         if isSwitchingThis {
                             Text(t("切换中…"))
                                 .font(.caption2.weight(.medium))
@@ -286,17 +335,14 @@ struct NodePickerSheet: View {
                     }
 
                     HStack(spacing: 6) {
-                        Text(endpoint.address)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-
-                        if let loc = knownLocation {
-                            Text("·")
+                        if let ip = knownLocation?.ip, !ip.isEmpty {
+                            Text(verbatim: ip)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(t("待检测"))
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
-                            Text("\(loc.flag) \(loc.regionTitle(in: model.settings.language))")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.secondary)
                         }
 
                         if let mbps = probeSpeed {
@@ -309,13 +355,6 @@ struct NodePickerSheet: View {
                         }
                     }
                     .lineLimit(1)
-
-                    if let ip = knownLocation?.ip, !ip.isEmpty {
-                        Text("\(t("出口 IP")) \(ip)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
                 }
 
                 Spacer(minLength: 8)

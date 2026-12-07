@@ -17,68 +17,36 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("themePicker")
 
-                choiceRow("语言", icon: "globe", iconColor: .orange,
-                          choices: AppLanguage.supported, selection: Binding(
-                    get: { model.settings.language.resolved },
-                    set: { setting(\.language).wrappedValue = $0 }
-                )) { $0.resolved.nativeName }
-                .accessibilityIdentifier("languagePicker")
-
-                choiceRow("网络协议栈", icon: "network", iconColor: .pink,
-                          choices: IPAddressFamily.allCases, selection: setting(\.addressFamily)) {
-                    t(LocalizedText($0.label))
-                }
-                .disabled(!model.canChangeProtocol)
-                .accessibilityIdentifier("settingsAddressFamilyPicker")
-
                 choiceRow("优选强度", icon: "waveform.path.ecg", iconColor: DSTheme.emerald,
                           choices: UserSettings.Strength.allCases, selection: setting(\.strength)) {
                     t(LocalizedText($0.label))
                 }
                 .accessibilityIdentifier("settingsStrengthPicker")
-            } header: {
-                Text(t("通用"))
-            }
 
-            // Section 2: 内核与分流
-            Section {
-                HStack(spacing: 12) {
-                    settingsIcon("bolt.shield.fill", color: .orange)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(t("隧道引擎"))
+                NavigationLink {
+                    SplitRulesView(model: model)
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "map.fill", color: .red)
+                        Text(t("分流规则"))
                             .foregroundStyle(Color(.label))
-                        Text(t("Rust BoringTun · 零限速低内存"))
-                            .font(.caption)
+                        Spacer(minLength: 12)
+                        Text("\(model.splitRuleConfig.enabledGroupCount) 组 · \(model.splitRuleConfig.finalAction.label)兜底")
                             .foregroundStyle(Color(.secondaryLabel))
+                            .lineLimit(1)
                     }
-                    Spacer()
-                    Text(t("原生 L3"))
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(DSTheme.emerald)
                 }
-                .accessibilityIdentifier("tunnelEngineRow")
+                .accessibilityIdentifier("splitRulesRow")
 
-                choiceRow("直连区域", icon: "map.fill", iconColor: .red,
-                          choices: RoutingRegion.allCases, selection: setting(\.routing.region)) { t($0.label) }
-                    .disabled(!model.canChangeProtocol)
-                    .accessibilityIdentifier("routingRegionPicker")
-            } header: {
-                Text(t("内核与分流"))
-            } footer: {
-                Text(t("智能分流采用 iOS 内核级直连路由表，零扩展内存占用，无需下载规则文件。"))
-            }
-
-            // Section 3: 更多
-            Section {
                 NavigationLink {
                     AdvancedSettingsView(model: model)
                 } label: {
                     HStack(spacing: 12) {
-                        settingsIcon("slider.horizontal.3", color: DSTheme.sapphire)
+                        SettingsIconBadge(systemName: "slider.horizontal.3", color: DSTheme.sapphire)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(t("高级设置"))
+                            Text(t("高级选项"))
                                 .foregroundStyle(Color(.label))
-                            Text(t("DNS、MTU、节点缓存、导出与诊断"))
+                            Text(t("DNS、MTU、缓存与工具"))
                                 .font(.caption)
                                 .foregroundStyle(Color(.secondaryLabel))
                         }
@@ -86,20 +54,14 @@ struct SettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("advancedSettingsButton")
+            } header: {
+                Text(t("通用"))
+            }
 
-                NavigationLink {
-                    TermsOfUseView(language: model.settings.language, agree: {})
-                } label: {
-                    HStack(spacing: 12) {
-                        settingsIcon("doc.text.fill", color: .purple)
-                        Text(t("使用条款"))
-                            .foregroundStyle(Color(.label))
-                    }
-                }
-                .accessibilityIdentifier("termsOfUseRow")
-
+            // Section 2: 关于
+            Section {
                 HStack(spacing: 12) {
-                    settingsIcon("info.circle.fill", color: Color(.systemGray))
+                    SettingsIconBadge(systemName: "info.circle.fill", color: Color(.systemGray))
                     Text(t("版本"))
                         .foregroundStyle(Color(.label))
                     Spacer()
@@ -111,7 +73,7 @@ struct SettingsView: View {
                 .accessibilityIdentifier("versionRow")
 
                 HStack(spacing: 12) {
-                    settingsIcon("person.fill", color: .indigo)
+                    SettingsIconBadge(systemName: "person.fill", color: .indigo)
                     Text(t("作者"))
                         .foregroundStyle(Color(.label))
                     Spacer()
@@ -121,7 +83,7 @@ struct SettingsView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("authorRow")
             } header: {
-                Text(t("更多"))
+                Text(t("关于"))
             }
         }
         .id(model.settings.language)
@@ -146,17 +108,6 @@ struct SettingsView: View {
         .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
-    private func settingsIcon(_ systemName: String, color: Color) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(color)
-                .frame(width: 28, height: 28)
-            Image(systemName: systemName)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-        }
-    }
-
     private func choiceRow<Value: Hashable>(
         _ title: LocalizedText,
         icon: String,
@@ -174,7 +125,7 @@ struct SettingsView: View {
             )
         } label: {
             HStack(spacing: 12) {
-                settingsIcon(icon, color: iconColor)
+                SettingsIconBadge(systemName: icon, color: iconColor)
                 Text(t(title))
                     .foregroundStyle(Color(.label))
                 Spacer(minLength: 12)
@@ -195,6 +146,23 @@ struct SettingsView: View {
                 do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
             }
         )
+    }
+}
+
+/// Shared native iOS rounded-square icon badge used across Settings and Advanced Settings.
+struct SettingsIconBadge: View {
+    let systemName: String
+    let color: Color
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(color)
+                .frame(width: 28, height: 28)
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+        }
     }
 }
 

@@ -8,8 +8,8 @@ options:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 2.0.3
-    CURRENT_PROJECT_VERSION: 10049
+    MARKETING_VERSION: 2.0.10
+    CURRENT_PROJECT_VERSION: 10056
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -25,11 +25,9 @@ targets:
     platform: iOS
     sources:
       - path: App
-        excludes: ['*.entitlements', Licenses, TermsOfUse.md]
+        excludes: ['*.entitlements', Licenses]
       - path: App/Licenses
         type: folder
-        buildPhase: resources
-      - path: App/TermsOfUse.md
         buildPhase: resources
       - path: BundledRoutingRules
         type: folder
