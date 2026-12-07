@@ -102,7 +102,7 @@ pub unsafe extern "C" fn dsvpn_l3_new(
         None,
     ) {
         Ok(tunn) => Box::into_raw(Box::new(DSVPNL3Tunnel {
-            tunn,
+            tunn: Box::new(tunn),
             reserved: [reserved0, reserved1, reserved2],
             inbound_scratch: Vec::with_capacity(2048),
         })),
