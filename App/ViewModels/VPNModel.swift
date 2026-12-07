@@ -338,8 +338,8 @@ final class VPNModel {
 
     private func beginNodeSwitch(to endpoint: WARPEndpoint, automatic: Bool) {
         guard let cache else {
-            let msg = LocalizedText("暂无可用节点缓存，请先刷新节点。").localized(in: settings.language)
-            nodeSwitchError = msg
+            let msg: LocalizedText = "暂无可用节点缓存，请先刷新节点。"
+            nodeSwitchError = msg.localized(in: settings.language)
             fail(WARPError.message(msg))
             return
         }

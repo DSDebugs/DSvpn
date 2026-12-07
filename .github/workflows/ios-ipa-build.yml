@@ -22,10 +22,17 @@ jobs:
           key: clash-xcframework-v1.19.33-clash.4-914516ee009606cf
 
       - name: Bootstrap SDK & Generate Xcode Project
-        run: bash Scripts/bootstrap.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          bash Scripts/bootstrap.sh 2>&1 | tee build/logs/bootstrap.log
 
       - name: Build Unsigned Release App
+        shell: bash
         run: |
+          set -o pipefail
+          mkdir -p build/logs
           xcodebuild \
             -project DSVPN.xcodeproj \
             -scheme DSVPN \
@@ -36,10 +43,12 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            build
+            build 2>&1 | tee build/logs/xcodebuild.log
 
       - name: Package Unsigned IPA
+        shell: bash
         run: |
+          set -o pipefail
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DSVPN.app"
           test -d "$APP_PATH"
           mkdir -p build/Payload
@@ -53,3 +62,34 @@ jobs:
           name: DSVPN-unsigned-ipa
           path: build/DSVPN-unsigned.ipa
           if-no-files-found: error
+
+      - name: Collect Build Error Summary
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p build/logs
+          {
+            echo "=== DSVPN Build Error Summary ==="
+            echo "Commit: ${{ github.sha }}"
+            echo "Ref: ${{ github.ref }}"
+            echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo ""
+            if [ -f build/logs/xcodebuild.log ]; then
+              echo "--- Compiler / Xcodebuild Errors ---"
+              grep -n -C 3 -E "error:|fatal error:|\*\* BUILD FAILED \*\*|ld: |Undefined symbol" build/logs/xcodebuild.log || tail -n 120 build/logs/xcodebuild.log
+            elif [ -f build/logs/bootstrap.log ]; then
+              echo "--- Bootstrap Log Tail ---"
+              tail -n 120 build/logs/bootstrap.log
+            else
+              echo "No build logs were produced before failure."
+            fi
+          } > build/logs/error-summary.txt
+
+      - name: Upload Build Error Logs Artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSVPN-build-error-logs
+          path: build/logs/
+          retention-days: 14
+          if-no-files-found: ignore
