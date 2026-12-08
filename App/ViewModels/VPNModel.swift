@@ -300,7 +300,6 @@ final class VPNModel {
                 routingJob?.task.cancel()
                 if offlineSettingsRoot == nil { UserDefaults.standard.removeObject(forKey: routingCheckKey(old.routing.region)) }
                 loadRoutingDate()
-                beginRoutingUpdate(force: routingLastUpdated == nil)
             }
             scheduleRoutingSync()
             discardRetiredRoutingRules()
@@ -1946,17 +1945,14 @@ extension VPNModel {
     private func discardRetiredRoutingRules(downloadID: UUID? = nil) {
         guard hasLoadedVPNStatus, !switching,
               routingJob == nil || routingJob?.id == downloadID else { return }
+        let connStatus = manager?.connection.status ?? .invalid
+        guard connStatus != .connecting && connStatus != .reasserting && connStatus != .disconnecting && !authorizingVPN else { return }
         var protected = Set([settings.routing.region])
-        switch routingDownloadPath() {
-        case .changing: return
-        case .vpn:
+        if connStatus == .connected {
             guard let state = runtimeState else { return }
             if state.routingRevision != nil { protected.insert(state.settings.routing.region) }
-        case .direct:
-            // A failed VPN preferences lookup can leave us without a manager for a running tunnel.
-            if offlineSettingsRoot == nil, manager == nil, let state = try? ActiveTunnelStore().load(), state.routingRevision != nil {
-                protected.insert(state.settings.routing.region)
-            }
+        } else if offlineSettingsRoot == nil, manager == nil, let state = try? ActiveTunnelStore().load(), state.routingRevision != nil {
+            protected.insert(state.settings.routing.region)
         }
         do { try routingStore.discardRetired(keeping: protected) }
         catch { Diagnostics.record("old routing rule cleanup failed: \(error.localizedDescription)", process: "app") }
