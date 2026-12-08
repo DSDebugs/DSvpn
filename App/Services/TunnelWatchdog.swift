@@ -25,11 +25,12 @@ final class TunnelWatchdog {
         let pathMonitor = NWPathMonitor()
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
-            let key = path.availableInterfaces
-                .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }
-                .map(\.name)
-                .sorted()
-                .joined(separator: ",")
+            let uniqueNames = Set(
+                path.availableInterfaces
+                    .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }
+                    .map(\.name)
+            )
+            let key = uniqueNames.sorted().joined(separator: ",")
             Task { @MainActor [weak self] in
                 guard let self, self.running else { return }
                 let warmedUp = (ProcessInfo.processInfo.systemUptime - self.startedAt) >= 5

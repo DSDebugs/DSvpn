@@ -9,6 +9,7 @@ enum FastHandshakeScreener {
     struct Match: Sendable {
         let endpoint: WARPEndpoint
         let rttMS: Int
+        let retried: Bool
     }
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
@@ -26,16 +27,18 @@ enum FastHandshakeScreener {
         let fd: Int32
         let handle: OpaquePointer
         let initPacket: [UInt8]
-        var sentAt: TimeInterval
-        var retried = false
+        let firstSentAt: TimeInterval
+        var retrySentAt: TimeInterval?
         var verifiedRTT: Int?
+
+        var retried: Bool { retrySentAt != nil }
 
         init(endpoint: WARPEndpoint, fd: Int32, handle: OpaquePointer, initPacket: [UInt8], sentAt: TimeInterval) {
             self.endpoint = endpoint
             self.fd = fd
             self.handle = handle
             self.initPacket = initPacket
-            self.sentAt = sentAt
+            self.firstSentAt = sentAt
         }
 
         deinit {
@@ -109,7 +112,7 @@ enum FastHandshakeScreener {
             guard !slots.isEmpty else { return [] }
 
             let deadline = startUptime + max(0.8, timeout)
-            let retryAt = startUptime + min(0.65, timeout * 0.4)
+            let retryAt = startUptime + min(0.85, timeout * 0.45)
             var graceDeadline: TimeInterval?
             var winnersCount = 0
             var recvBuf = [UInt8](repeating: 0, count: 2048)
@@ -129,9 +132,8 @@ enum FastHandshakeScreener {
                 activeIndices.removeAll(keepingCapacity: true)
 
                 for (i, slot) in slots.enumerated() where slot.verifiedRTT == nil {
-                    if !slot.retried && now >= retryAt {
-                        slot.retried = true
-                        slot.sentAt = now
+                    if slot.retrySentAt == nil && now >= retryAt {
+                        slot.retrySentAt = now
                         sendInitiation(fd: slot.fd, kind: slot.endpoint.kind, initPacket: slot.initPacket)
                     }
                     pfds.append(pollfd(fd: slot.fd, events: Int16(POLLIN), revents: 0))
@@ -163,7 +165,15 @@ enum FastHandshakeScreener {
                         }
                     }
                     if dec.action != DSVPN_L3_ERR {
-                        let rtt = max(1, Int((recvNow - slot.sentAt) * 1000))
+                        // Never misclassify a late 1st-packet reply right after retry as a fake low RTT.
+                        let elapsedSec: TimeInterval
+                        if let retryAt = slot.retrySentAt {
+                            let sinceRetry = recvNow - retryAt
+                            elapsedSec = sinceRetry < 0.045 ? (recvNow - slot.firstSentAt) : sinceRetry
+                        } else {
+                            elapsedSec = recvNow - slot.firstSentAt
+                        }
+                        let rtt = max(1, Int(elapsedSec * 1000))
                         slot.verifiedRTT = rtt
                         winnersCount += 1
                         if winnersCount >= maxWinners && graceDeadline == nil {
@@ -173,10 +183,14 @@ enum FastHandshakeScreener {
                 }
             }
 
+            // Always rank first-try (non-retried) low-RTT nodes strictly ahead of retried nodes.
             return slots.compactMap { slot -> Match? in
                 guard let rtt = slot.verifiedRTT else { return nil }
-                return Match(endpoint: slot.endpoint, rttMS: rtt)
-            }.sorted { $0.rttMS < $1.rttMS }
+                return Match(endpoint: slot.endpoint, rttMS: rtt, retried: slot.retried)
+            }.sorted {
+                if $0.retried != $1.retried { return !$0.retried }
+                return $0.rttMS < $1.rttMS
+            }
         }.value
     }
 
@@ -186,7 +200,7 @@ enum FastHandshakeScreener {
         guard fd >= 0 else { return nil }
 
         // Non-blocking + prevent SIGPIPE
-        var flags = fcntl(fd, F_GETFL, 0)
+        let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))

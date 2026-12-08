@@ -77,7 +77,7 @@ enum EndpointProbe {
                     waves += 1
                 } else {
                     let needed = max(1, targetCount - state.completed.count)
-                    let batchSize = min(6, needed, state.pending.count)
+                    let batchSize = min(6, max(needed * 2, 4), state.pending.count)
                     let batch = Array(state.pending.prefix(batchSize))
                     let baseCount = state.completed.count
                     try await withListeners(batch, account: account, settings: settings, platform: platform, coarse: false) { ports in

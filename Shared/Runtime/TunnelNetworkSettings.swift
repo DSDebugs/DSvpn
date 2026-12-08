@@ -25,7 +25,10 @@ enum TunnelNetworkSettings {
             ? (preferences.addressFamily == .ipv6 ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"])
             : customIPsForRoutes
 
-        var v4Excluded: [NEIPv4Route] = CNExcludedRoutes.lanRoutes()
+        var v4Excluded: [NEIPv4Route] = CNExcludedRoutes.lanRoutes() + [
+            NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
+            NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
+        ]
         if preferences.routing.mode == .split, let compiledSplit, effectiveFinal == .direct {
             // Blacklist mode (FINAL == DIRECT): only route proxy/reject IP rules + tunnel DNS into the tunnel.
             var included: [NEIPv4Route] = []

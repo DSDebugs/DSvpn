@@ -10,12 +10,30 @@ enum LiveNodeProbe {
     static func verify(settings: UserSettings, minimumTimeout: Int = 6) async throws -> Trace {
         let timeout = max(minimumTimeout, min(12, settings.probeTimeout))
         let primary = settings.doNotSetDNS ? "1.1.1.1" : "www.cloudflare.com"
-        do { return try await trace(host: primary, timeout: timeout) }
+        do { return try await traceWarm(host: primary, timeout: timeout) }
         catch {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 400_000_000)
-            return try await trace(host: "1.1.1.1", timeout: timeout)
+            return try await traceWarm(host: "1.1.1.1", timeout: timeout)
         }
+    }
+
+    /// Performs a cold-start verification request followed by a warm keep-alive request on the same URLSession
+    /// so reported latency reflects authentic steady-state RTT instead of WireGuard + DNS + TLS cold-start overhead.
+    private static func traceWarm(host: String, timeout: Int) async throws -> Trace {
+        let options = URLSessionConfiguration.ephemeral
+        options.connectionProxyDictionary = [:]
+        options.urlCredentialStorage = nil
+        options.timeoutIntervalForResource = TimeInterval(timeout)
+        let session = URLSession(configuration: options)
+        defer { session.invalidateAndCancel() }
+
+        let first = try await performTrace(host: host, timeout: timeout, session: session)
+        // Best-effort 2nd warm request on the already-established TLS connection to measure true RTT.
+        if let warm = try? await performTrace(host: host, timeout: min(3, timeout), session: session) {
+            return Trace(milliseconds: warm.milliseconds, location: warm.location ?? first.location)
+        }
+        return first
     }
 
     static func trace(host: String, timeout: Int) async throws -> Trace {
@@ -25,6 +43,10 @@ enum LiveNodeProbe {
         options.timeoutIntervalForResource = TimeInterval(timeout)
         let session = URLSession(configuration: options)
         defer { session.invalidateAndCancel() }
+        return try await performTrace(host: host, timeout: timeout, session: session)
+    }
+
+    private static func performTrace(host: String, timeout: Int, session: URLSession) async throws -> Trace {
         var request = URLRequest(url: URL(string: "https://\(host)/cdn-cgi/trace?dsvpn=\(UUID().uuidString)")!)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = TimeInterval(timeout)

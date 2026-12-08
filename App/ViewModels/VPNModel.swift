@@ -37,8 +37,16 @@ final class VPNModel {
     private(set) var connectionLocation: ConnectionLocation?
     private(set) var connectionLatency: Int?
     private(set) var connectedAt: Date?
+    private(set) var trafficStats: TrafficStats = TrafficStatsStore.shared.load()
     private(set) var todayTrafficBytes: UInt64 = 0
     private(set) var totalTrafficBytes: UInt64 = 0
+
+    var todayRxBytes: UInt64 { trafficStats.todayRxBytes }
+    var todayTxBytes: UInt64 { trafficStats.todayTxBytes }
+
+    var configuredTrafficSummary: TrafficSummary {
+        trafficStats.summary(for: settings.trafficDisplayPeriod, billingDay: settings.trafficBillingDay)
+    }
     private(set) var networkTypeLabel: String = "Wi-Fi"
     private(set) var nodeLocations: [String: ConnectionLocation] = [:]
     private(set) var switchingTargetID: String?
@@ -53,6 +61,7 @@ final class VPNModel {
     @ObservationIgnored private var pendingRefreshBenchmark: RefreshBenchmark?
     @ObservationIgnored private var trafficPollTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    @ObservationIgnored private var currentPhysicalInterface: String?
     private(set) var preparingApp = false
     private(set) var hasLoadedVPNStatus = false
     private(set) var authorizingVPN = false
@@ -764,11 +773,27 @@ final class VPNModel {
                 endBackgroundExecution()
             }
             do {
-                // Always run concurrent bypass measurement over the physical interface so an active VPN tunnel
-                // is never interrupted or torn down while refreshing node latencies.
-                try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
-                    started: { wave in await self.showLatencyWave(wave) },
-                    measured: { endpoint, delay, location in try await self.recordLatency(endpoint: endpoint, delay: delay, location: location, cache: cached) })
+                if liveSession != nil {
+                    // Connected: probe all cached nodes concurrently via Rust BoringTun UDP bound to the physical interface,
+                    // avoiding iOS VPN default-route tunneling (-1 timeouts) while keeping the active VPN untouched.
+                    let allNodes = cached.results.map(\.endpoint)
+                    await self.showLatencyWave(allNodes)
+                    let matches = try await FastHandshakeScreener.screen(
+                        endpoints: allNodes,
+                        account: account,
+                        timeout: 2.5,
+                        maxWinners: allNodes.count,
+                        bindInterface: currentPhysicalInterface
+                    )
+                    let rttByID = Dictionary(uniqueKeysWithValues: matches.map { ($0.endpoint.id, $0.rttMS) })
+                    for ep in allNodes {
+                        try await self.recordLatency(endpoint: ep, delay: rttByID[ep.id] ?? -1, location: nil, cache: cached)
+                    }
+                } else {
+                    try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
+                        started: { wave in await self.showLatencyWave(wave) },
+                        measured: { endpoint, delay, location in try await self.recordLatency(endpoint: endpoint, delay: delay, location: location, cache: cached) })
+                }
                 message = "延迟测试完成"
             } catch {
                 message = Task.isCancelled ? "测试已停止" : LocalizedText(error.localizedDescription)
@@ -1516,6 +1541,19 @@ final class VPNModel {
         return String(format: "%.0f KB", max(1, value / kb))
     }
 
+    static func formatCompactTraffic(_ bytes: UInt64) -> String {
+        if bytes == 0 { return "0M" }
+        let value = Double(bytes)
+        let kb = 1_024.0
+        let mb = 1_048_576.0
+        let gb = 1_073_741_824.0
+        let tb = 1_099_511_627_776.0
+        if value >= tb { return String(format: "%.1fT", value / tb) }
+        if value >= gb { return String(format: "%.1fG", value / gb) }
+        if value >= mb { return String(format: "%.1fM", value / mb) }
+        return String(format: "%.0fK", max(1, value / kb))
+    }
+
     var cacheExpiryShortText: String {
         guard let cache else { return scanning ? "优选中…" : "待优选" }
         let policy = cacheValidationSettings
@@ -1570,8 +1608,34 @@ final class VPNModel {
         }
     }
 
+    func refreshTrafficStats() {
+        reloadPersistedTraffic()
+    }
+
+    func clearTodayTraffic() {
+        let updated = TrafficStatsStore.shared.clearToday()
+        trafficStats = updated
+        todayTrafficBytes = updated.todayBytes
+        totalTrafficBytes = updated.totalBytes
+    }
+
+    func clearCurrentMonthTraffic() {
+        let updated = TrafficStatsStore.shared.clearCurrentMonth(billingDay: settings.trafficBillingDay)
+        trafficStats = updated
+        todayTrafficBytes = updated.todayBytes
+        totalTrafficBytes = updated.totalBytes
+    }
+
+    func clearAllTraffic() {
+        let updated = TrafficStatsStore.shared.clearAll()
+        trafficStats = updated
+        todayTrafficBytes = updated.todayBytes
+        totalTrafficBytes = updated.totalBytes
+    }
+
     private func reloadPersistedTraffic() {
         let stats = TrafficStatsStore.shared.load()
+        trafficStats = stats
         todayTrafficBytes = stats.todayBytes
         totalTrafficBytes = stats.totalBytes
     }
@@ -1592,8 +1656,12 @@ final class VPNModel {
             } else {
                 label = "在线"
             }
+            let physIface = path.availableInterfaces.first(where: { $0.type == .wifi })?.name
+                ?? path.availableInterfaces.first(where: { $0.type == .cellular })?.name
+                ?? path.availableInterfaces.first(where: { $0.type == .wiredEthernet })?.name
             Task { @MainActor [weak self] in
                 self?.networkTypeLabel = label
+                if let physIface { self?.currentPhysicalInterface = physIface }
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.DSVPN.ui.pathmonitor", qos: .utility))
@@ -1611,9 +1679,11 @@ final class VPNModel {
             defer { self?.trafficPollTask = nil }
             while !Task.isCancelled {
                 guard let self, self.foreground, self.connected else { break }
+                TrafficStatsStore.shared.touchViewerHeartbeat()
+                self.reloadPersistedTraffic()
                 if let data = try? await ProviderMessageClient.send(
                     Data("traffic".utf8),
-                    timeout: 2,
+                    timeout: 1.2,
                     using: { payload, reply in try session.sendProviderMessage(payload, responseHandler: reply) }
                 ),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1622,7 +1692,7 @@ final class VPNModel {
                     self.todayTrafficBytes = todayNum.uint64Value
                     self.totalTrafficBytes = totalNum.uint64Value
                 }
-                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { break }
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { break }
             }
         }
     }
@@ -2017,7 +2087,8 @@ extension VPNModel {
         let loaded = SplitRuleStore.shared.loadConfig()
         splitRuleConfig = loaded
         let compiled = SplitRuleStore.shared.loadCompiled()
-        if compiled == nil || (compiled?.directIPv4.count ?? 0) > 350 {
+        let needsUpgradeTo800 = (compiled?.directIPv4.count ?? 0) <= 350 && loaded.enabledRuleCount > 1000
+        if compiled == nil || (compiled?.directIPv4.count ?? 0) > 800 || needsUpgradeTo800 {
             SplitRuleStore.shared.compileAndSave(config: loaded)
         }
     }

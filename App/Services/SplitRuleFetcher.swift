@@ -48,11 +48,21 @@ enum SplitRuleFetcher {
         var exact = Set<String>()
         var suffix = Set<String>()
         var keyword = Set<String>()
+        var whitelist = Set<String>()
 
         for rawLine in text.split(whereSeparator: \.isNewline) {
             var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") { continue }
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") || line.hasPrefix("!") || line.hasPrefix("[") {
+                continue
+            }
             if line == "payload:" || line.hasPrefix("payload:") { continue }
+
+            // AdGuard / EasyList whitelist exception: @@||example.com^
+            if line.hasPrefix("@@") {
+                let rest = String(line.dropFirst(2))
+                if let dom = parseAdGuardDomain(rest) { whitelist.insert(dom) }
+                continue
+            }
 
             // Strip inline comments
             if let commentIdx = line.range(of: " #")?.lowerBound { line = String(line[..<commentIdx]) }
@@ -65,6 +75,12 @@ enum SplitRuleFetcher {
             }
             line = line.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
             if line.isEmpty { continue }
+
+            // AdGuard domain rule: ||ads.example.com^ (or ||ads.example.com^$important)
+            if line.hasPrefix("||") {
+                if let dom = parseAdGuardDomain(line) { suffix.insert(dom) }
+                continue
+            }
 
             let parts = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             if parts.count >= 2 {
@@ -86,14 +102,31 @@ enum SplitRuleFetcher {
                     continue
                 }
             } else {
-                // Bare CIDR (e.g., CN-ip-cidr.txt) or bare domain / +.domain.com
+                // Hosts format: "0.0.0.0 ads.example.com" / "127.0.0.1 ads.example.com" / ":: ads.example.com"
+                let tokens = line.split(whereSeparator: \.isWhitespace)
+                if tokens.count >= 2, (tokens[0] == "0.0.0.0" || tokens[0] == "127.0.0.1" || tokens[0] == "::") {
+                    let clean = normalizeDomain(String(tokens[1]))
+                    if !clean.isEmpty && clean != "localhost" && clean != "localhost.localdomain" && clean != "broadcasthost" {
+                        suffix.insert(clean)
+                    }
+                    continue
+                }
+                // Bare CIDR (e.g., CN-ip-cidr.txt) or +.domain.com or bare domain (DOMAIN-SET)
                 if let cidr = IPv4CIDR(cidrString: line) {
                     cidrs.append(cidr)
-                } else if line.hasPrefix("+.") || line.hasPrefix(".") {
-                    let clean = normalizeDomain(line.trimmingCharacters(in: CharacterSet(charactersIn: "+.")))
+                } else if line.hasPrefix("+.") || line.hasPrefix(".") || line.hasPrefix("*.") {
+                    let clean = normalizeDomain(line.trimmingCharacters(in: CharacterSet(charactersIn: "+.*")))
+                    if !clean.isEmpty { suffix.insert(clean) }
+                } else {
+                    let clean = normalizeDomain(line)
                     if !clean.isEmpty { suffix.insert(clean) }
                 }
             }
+        }
+
+        if !whitelist.isEmpty {
+            exact.subtract(whitelist)
+            suffix.subtract(whitelist)
         }
 
         return ParsedRuleSet(
@@ -104,9 +137,21 @@ enum SplitRuleFetcher {
         )
     }
 
+    private static func parseAdGuardDomain(_ raw: String) -> String? {
+        var s = raw
+        if s.hasPrefix("||") { s = String(s.dropFirst(2)) }
+        if let dollar = s.firstIndex(of: "$") { s = String(s[..<dollar]) }
+        if let caret = s.firstIndex(of: "^") { s = String(s[..<caret]) }
+        guard !s.contains("/"), !s.contains("*"), !s.contains(":") else { return nil }
+        let clean = normalizeDomain(s)
+        return clean.isEmpty ? nil : clean
+    }
+
     private static func normalizeDomain(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        guard s.contains("."), !s.contains(" "), !s.contains("/") else { return "" }
+        guard s.count >= 3, s.count <= 253, s.contains("."), !s.contains(" "), !s.contains("/"), !s.contains(":") else { return "" }
+        // Exclude bare IPv4 strings from being treated as domains
+        if s.allSatisfy({ $0.isNumber || $0 == "." }) { return "" }
         return s
     }
 

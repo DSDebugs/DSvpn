@@ -15,9 +15,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var runtimeState: ActiveTunnelState?
     private var runningCache: NodeCache?
     private let runtimeStore = ActiveTunnelStore()
-    private var lastFlushedSessionBytes: UInt64 = 0
+    private var lastFlushedSessionRx: UInt64 = 0
+    private var lastFlushedSessionTx: UInt64 = 0
     private var cachedTrafficStats = TrafficStats.empty()
     private var hasUnpersistedTrafficBytes = false
+    private var lastTrafficResetToken: String?
+    private var lastTrafficFlushUptime: TimeInterval = 0
     private var defaultPathObs: NSKeyValueObservation?
     private var lastPathStatus: NWPathStatus = .invalid
     private var lastPathExpensive: Bool?
@@ -57,7 +60,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if let data = config["settings"] as? Data { preferences = try JSONDecoder().decode(UserSettings.self, from: data).validated() }
                 guard preferences.addressFamily == family, endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
                 let latest = try? UserSettings.load()
-                if let latest { preferences.routing = latest.routing }
+                if let latest {
+                    preferences.routing = latest.routing
+                    preferences.trafficStatsEnabled = latest.trafficStatsEnabled
+                    preferences.trafficDisplayPeriod = latest.trafficDisplayPeriod
+                    preferences.trafficBillingDay = latest.trafficBillingDay
+                    preferences.trafficSplitNetworkType = latest.trafficSplitNetworkType
+                }
                 self.preferences = preferences
                 guard let account = try KeychainAccountStore().load(kind), account.isRegistered,
                       let cache = try NodeCacheStore().load(for: preferences), cache.canExport(for: account, family: family),
@@ -81,9 +90,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 appliedMTU = mtu
                 tunOpenCount += 1
 
-                lastFlushedSessionBytes = 0
+                lastFlushedSessionRx = 0
+                lastFlushedSessionTx = 0
                 cachedTrafficStats = TrafficStatsStore.shared.load()
                 hasUnpersistedTrafficBytes = false
+                lastTrafficResetToken = TrafficStatsStore.shared.readResetToken()
+                lastTrafficFlushUptime = 0
                 lastFlushedLogVersion = 0
                 lastLogFlushUptime = 0
                 TunnelSwitchCommandStore.shared.clearAll()
@@ -206,6 +218,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
+        // 2.5 Dual-rate traffic flush & reset-token sync (2s when app/stats viewer active; 30s timer handles background)
+        let currentResetToken = TrafficStatsStore.shared.readResetToken()
+        if currentResetToken != lastTrafficResetToken {
+            syncTrafficResetToken(currentResetToken)
+        } else if TrafficStatsStore.shared.isViewerActive() {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastTrafficFlushUptime >= 1.8 {
+                _ = currentTrafficStats(persist: true)
+                lastTrafficFlushUptime = now
+            }
+        }
+
         // 3. Every 3s (every 2nd tick), lightweight stat()-only check for split rules or mode updates
         if maintenanceTickCount % 6 == 0 {
             checkAndApplyExternalRoutingChanges()
@@ -221,6 +245,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastSettingsModDate = settingsMod
 
         let latestSettings = try? UserSettings.load()
+        if let latestSettings {
+            preferences.trafficStatsEnabled = latestSettings.trafficStatsEnabled
+            preferences.trafficDisplayPeriod = latestSettings.trafficDisplayPeriod
+            preferences.trafficBillingDay = latestSettings.trafficBillingDay
+            preferences.trafficSplitNetworkType = latestSettings.trafficSplitNetworkType
+        }
         let desiredRouting = latestSettings?.routing ?? preferences.routing
         let compiled = desiredRouting.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
         let desiredRevision: String? = desiredRouting.mode == .split
@@ -263,15 +293,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private func syncTrafficResetToken(_ token: String?) {
+        lastTrafficResetToken = token
+        let s = nativeL3?.snapshot()
+        lastFlushedSessionRx = s?.rxBytes ?? 0
+        lastFlushedSessionTx = s?.txBytes ?? 0
+        cachedTrafficStats = TrafficStatsStore.shared.load()
+        hasUnpersistedTrafficBytes = false
+    }
+
     @discardableResult
     private func currentTrafficStats(persist: Bool) -> TrafficStats {
+        let currentResetToken = TrafficStatsStore.shared.readResetToken()
+        if currentResetToken != lastTrafficResetToken {
+            syncTrafficResetToken(currentResetToken)
+        }
         let s = nativeL3?.snapshot()
-        let sessionTotal = (s?.rxBytes ?? 0) &+ (s?.txBytes ?? 0)
-        let delta = sessionTotal >= lastFlushedSessionBytes ? sessionTotal - lastFlushedSessionBytes : 0
-        lastFlushedSessionBytes = sessionTotal
+        let sessionRx = s?.rxBytes ?? 0
+        let sessionTx = s?.txBytes ?? 0
+        let rxDelta = sessionRx >= lastFlushedSessionRx ? sessionRx - lastFlushedSessionRx : 0
+        let txDelta = sessionTx >= lastFlushedSessionTx ? sessionTx - lastFlushedSessionTx : 0
+        lastFlushedSessionRx = sessionRx
+        lastFlushedSessionTx = sessionTx
         cachedTrafficStats = cachedTrafficStats.normalized()
-        if delta > 0 {
-            cachedTrafficStats.add(delta)
+        if preferences.trafficStatsEnabled && (rxDelta > 0 || txDelta > 0) {
+            let isCellular = lastPathExpensive ?? (defaultPath?.isExpensive ?? false)
+            cachedTrafficStats.add(rxDelta: rxDelta, txDelta: txDelta, isCellular: isCellular)
             hasUnpersistedTrafficBytes = true
         }
         if persist && hasUnpersistedTrafficBytes {
@@ -321,7 +368,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         nativeL3?.stop()
         nativeL3 = nil
-        lastFlushedSessionBytes = 0
+        lastFlushedSessionRx = 0
+        lastFlushedSessionTx = 0
         hasUnpersistedTrafficBytes = false
         TunnelSwitchCommandStore.shared.clearAll()
         if let runtimeState {
@@ -335,7 +383,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if messageData == Data("traffic".utf8) {
                 // Zero disk I/O on 1-second foreground polling; disk persistence runs every 30s and on sleep/stop.
                 let stats = currentTrafficStats(persist: false)
-                let reply: [String: Any] = ["today": stats.todayBytes, "total": stats.totalBytes]
+                let reply: [String: Any] = [
+                    "today": stats.todayBytes,
+                    "todayRx": stats.todayRxBytes,
+                    "todayTx": stats.todayTxBytes,
+                    "total": stats.totalBytes
+                ]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: reply))
                 return
             }
@@ -450,7 +503,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 },
                 closeConnections: {},
                 reloadTarget: {
-                    nativeL3.reloadPacketFilter(splitMode: nextPreferences.routing.mode == .split)
+                    if routingChanged {
+                        nativeL3.reloadPacketFilter(splitMode: nextPreferences.routing.mode == .split)
+                    }
                     if endpointChanged {
                         try nativeL3.switchEndpoint(to: target, account: account)
                     }
@@ -462,7 +517,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     try self.runtimeStore.save(next)
                 },
                 reloadPrevious: {
-                    nativeL3.reloadPacketFilter(splitMode: previousPreferences.routing.mode == .split)
+                    if routingChanged {
+                        nativeL3.reloadPacketFilter(splitMode: previousPreferences.routing.mode == .split)
+                    }
                     if endpointChanged {
                         try nativeL3.switchEndpoint(to: previous.endpoint, account: previousAccount)
                     }
@@ -481,6 +538,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         selected = target; preferences = nextPreferences; runtimeState = next; runningCache = cache
+        if routingChanged {
+            lastCompiledModDate = SplitRuleLogStore.shared.compiledModDate()
+            lastSettingsModDate = SplitRuleLogStore.shared.settingsModDate()
+        }
         Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
         return next
     }

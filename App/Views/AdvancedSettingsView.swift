@@ -5,32 +5,9 @@ import UniformTypeIdentifiers
 struct AdvancedSettingsView: View {
     var model: VPNModel
     private enum InputField: Hashable, CaseIterable { case mtu, dns }
-    private enum CacheDurationOption: Hashable, CaseIterable {
-        case days3, days7, days14, days30, never
-
-        var label: String {
-            switch self {
-            case .days3: return "3 天"
-            case .days7: return "7 天"
-            case .days14: return "14 天"
-            case .days30: return "30 天"
-            case .never: return "永不过期"
-            }
-        }
-
-        static func from(settings: UserSettings) -> Self {
-            if settings.cacheNeverExpires { return .never }
-            switch settings.cacheDays {
-            case ...3: return .days3
-            case 4...10: return .days7
-            case 11...21: return .days14
-            default: return .days30
-            }
-        }
-    }
 
     private enum HelpTopic: Hashable {
-        case dnsLeak, addressFamily, customDNS, mtu, cacheDuration, autoConnect, exportNodes, diagnostics
+        case dnsLeak, addressFamily, customDNS, mtu
 
         var title: LocalizedText {
             switch self {
@@ -38,10 +15,6 @@ struct AdvancedSettingsView: View {
             case .addressFamily: return "网络协议栈说明"
             case .customDNS: return "自定义 DNS 说明"
             case .mtu: return "MTU 说明"
-            case .cacheDuration: return "缓存有效期说明"
-            case .autoConnect: return "优选后自动连接说明"
-            case .exportNodes: return "导出节点配置说明"
-            case .diagnostics: return "连接诊断说明"
             }
         }
 
@@ -55,14 +28,6 @@ struct AdvancedSettingsView: View {
                 return "作用：指定隧道内使用的 DNS 服务器（每行一个，最多 8 个）。\n\n建议：留空自动使用 1.1.1.1 即可；有去广告或指定解析需求时再填写。"
             case .mtu:
                 return "作用：控制隧道单个数据包的最大字节数，影响传输效率与网络兼容性。\n\n建议：留空或填 0（自动 1280）最稳妥；若蜂窝网络下网页图片加载不全，可尝试 1280–1400。"
-            case .cacheDuration:
-                return "作用：控制优选节点的本地保留时长，过期后未连接时会自动重新扫描优选。\n\n建议：默认 7 天最省心；网络环境极稳定时可选 30 天或永不过期。"
-            case .autoConnect:
-                return "作用：节点优选完成后自动发起 VPN 连接。\n\n建议：习惯打开 App 自动连就开启；想先看延迟再手动连则保持关闭。"
-            case .exportNodes:
-                return "作用：将当前协议的已优选节点导出为 Clash 或 WireGuard 配置。\n\n建议：点击副标题切换格式，再点右侧「复制」即可导入其他客户端使用。"
-            case .diagnostics:
-                return "作用：查看实时隧道状态、内存占用、出口与完整运行日志。\n\n建议：日常无需打开；遇到连不上或异常时可进入导出日志用于排查。"
             }
         }
     }
@@ -100,17 +65,6 @@ struct AdvancedSettingsView: View {
     @State private var inputErrors: [InputField: String] = [:]
     @State private var activeAlert: ActiveAlert?
     @State private var showingAddressFamilyPicker = false
-    @State private var showingCacheDurationPicker = false
-    @State private var showingDiagnostics = false
-    @State private var exportFormat: NodeExportFormat = .clash
-    @State private var exportCount = 0
-    @State private var exportCopied = false
-    @State private var exportAvailabilityError: String?
-
-    private var exportFormats: [NodeExportFormat] { NodeExportFormat.available(for: model.settings.tunnelProtocol) }
-    private var activeExportFormat: NodeExportFormat { exportFormats.contains(exportFormat) ? exportFormat : .clash }
-    private var exportFamily: IPAddressFamily { model.settings.connectionSettings.addressFamily }
-    private var exportKey: String { model.settings.protocolKey + ":" + exportFamily.rawValue }
 
     init(model: VPNModel) {
         self.model = model
@@ -201,112 +155,6 @@ struct AdvancedSettingsView: View {
             } header: {
                 Text(t("网络与 DNS"))
             }
-
-            // Section 2: 缓存与连接
-            Section {
-                navRow(
-                    title: "缓存有效期",
-                    icon: "clock.fill",
-                    iconColor: .orange,
-                    topic: .cacheDuration,
-                    valueText: t(LocalizedText(CacheDurationOption.from(settings: model.settings).label))
-                ) {
-                    showingCacheDurationPicker = true
-                }
-                .accessibilityIdentifier("cacheDurationPicker")
-
-                Toggle(isOn: setting(\.autoConnectAfterOptimization)) {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(systemName: "link", color: DSTheme.emerald)
-                        HStack(spacing: 5) {
-                            Text(t("优选后自动连接"))
-                                .foregroundStyle(Color(.label))
-                            helpButton(.autoConnect)
-                        }
-                    }
-                }
-                .tint(DSTheme.sapphire)
-                .accessibilityIdentifier("autoConnectAfterOptimizationSwitch")
-            } header: {
-                Text(t("缓存与连接"))
-            }
-
-            // Section 3: 工具
-            Section {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(systemName: "square.and.arrow.up", color: .indigo)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(t("导出节点配置"))
-                                .foregroundStyle(Color(.label))
-                            helpButton(.exportNodes)
-                        }
-                        if exportFormats.count > 1 {
-                            Menu {
-                                ForEach(exportFormats, id: \.self) { fmt in
-                                    Button {
-                                        exportFormat = fmt
-                                        exportCopied = false
-                                    } label: {
-                                        if fmt == activeExportFormat {
-                                            Label(fmt.label, systemImage: "checkmark")
-                                        } else {
-                                            Text(fmt.label)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Text(activeExportFormat.label)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 9, weight: .semibold))
-                                }
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                            }
-                        } else {
-                            Text(activeExportFormat.label)
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        copyNodes()
-                    } label: {
-                        Text(t(exportCopied ? "已复制" : "复制"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(exportCount == 0 ? Color(.secondaryLabel) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule().fill(
-                                    (exportCount == 0 ? Color(.systemGray5) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire).opacity(0.14))
-                                )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(exportCount == 0)
-                    .accessibilityIdentifier("copyNodesButton")
-                }
-
-                navRow(
-                    title: "连接诊断",
-                    icon: "waveform.path.ecg",
-                    iconColor: Color(.systemGray),
-                    topic: .diagnostics,
-                    valueText: nil
-                ) {
-                    showingDiagnostics = true
-                }
-                .accessibilityIdentifier("diagnosticsButton")
-            } header: {
-                Text(t("工具"))
-            } footer: {
-                if let err = exportAvailabilityError {
-                    Text(err).accessibilityIdentifier("exportStatus")
-                }
-            }
         }
         .navigationTitle(t("高级选项"))
         .navigationBarTitleDisplayMode(.inline)
@@ -316,29 +164,6 @@ struct AdvancedSettingsView: View {
                 choices: IPAddressFamily.allCases,
                 selection: setting(\.addressFamily)
             ) { t(LocalizedText($0.label)) }
-        }
-        .navigationDestination(isPresented: $showingCacheDurationPicker) {
-            SettingsSelectionList(
-                title: t("缓存有效期"),
-                choices: CacheDurationOption.allCases,
-                selection: Binding(
-                    get: { CacheDurationOption.from(settings: model.settings) },
-                    set: { option in
-                        var value = model.settings
-                        switch option {
-                        case .days3: value.cacheNeverExpires = false; value.cacheDays = 3
-                        case .days7: value.cacheNeverExpires = false; value.cacheDays = 7
-                        case .days14: value.cacheNeverExpires = false; value.cacheDays = 14
-                        case .days30: value.cacheNeverExpires = false; value.cacheDays = 30
-                        case .never: value.cacheNeverExpires = true
-                        }
-                        apply(value)
-                    }
-                )
-            ) { t(LocalizedText($0.label)) }
-        }
-        .navigationDestination(isPresented: $showingDiagnostics) {
-            DiagnosticsView(model: model)
         }
         .task(id: [mtu, customDNS]) {
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
@@ -350,8 +175,6 @@ struct AdvancedSettingsView: View {
             if let previous { saveTextInput(previous) }
         }
         .onDisappear { saveTextInputs() }
-        .task(id: exportKey) { exportCopied = false; refreshExportCount() }
-        .onChange(of: model.cache) { _, _ in refreshExportCount() }
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -435,27 +258,6 @@ struct AdvancedSettingsView: View {
             }
             .buttonStyle(.borderless)
             .disabled(disabled)
-        }
-    }
-
-    private func refreshExportCount() {
-        do {
-            exportCount = try model.cachedExportCount(kind: model.settings.tunnelProtocol, family: exportFamily)
-            exportAvailabilityError = nil
-        } catch {
-            exportCount = 0
-            exportAvailabilityError = error.localizedDescription
-        }
-    }
-
-    private func copyNodes() {
-        do {
-            let payload = try model.exportCachedNodes(kind: model.settings.tunnelProtocol, family: exportFamily, format: activeExportFormat)
-            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
-            exportCopied = true
-        } catch {
-            activeAlert = .validation(error.localizedDescription)
-            refreshExportCount()
         }
     }
 

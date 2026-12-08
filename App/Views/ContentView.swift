@@ -65,7 +65,7 @@ struct ContentView: View {
 
                     // Card 5: 2-Column Equal-Height Bento Cards (Network Status + Node Cache)
                     HStack(spacing: 12) {
-                        networkStatusBentoCard
+                        trafficStatsBentoCard
                         nodeCacheBentoCard
                     }
                 }
@@ -399,19 +399,13 @@ struct ContentView: View {
                     icon: "calendar.badge.clock",
                     iconColor: DSTheme.sapphire,
                     title: t("今日流量"),
-                    value: VPNModel.formatTraffic(model.todayTrafficBytes),
-                    valueColor: .primary
+                    value: model.settings.trafficStatsEnabled ? VPNModel.formatTraffic(model.todayTrafficBytes) : "--",
+                    valueColor: model.settings.trafficStatsEnabled ? .primary : Color(.secondaryLabel)
                 )
 
                 Divider().frame(height: 28)
 
-                telemetryCell(
-                    icon: "externaldrive.fill",
-                    iconColor: DSTheme.emerald,
-                    title: t("总流量"),
-                    value: VPNModel.formatTraffic(model.totalTrafficBytes),
-                    valueColor: .primary
-                )
+                todayUpDownTelemetryCell
             }
         }
         .padding(.horizontal, 18)
@@ -712,42 +706,121 @@ struct ContentView: View {
         .background(cardSurface(cornerRadius: 20))
     }
 
-    private var networkStatusBentoCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.indigo)
-                        .frame(width: 28, height: 28)
-                    Image(systemName: model.networkTypeLabel == "蜂窝" ? "antenna.radiowaves.left.and.right" : "wifi")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                Text(t("网络状态"))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-            }
-
-            Spacer(minLength: 0)
-
-            Text("\(t(LocalizedText(model.networkTypeLabel))) · \(model.settings.addressFamily.label)")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(model.settings.dnsLeakProtection ? DSTheme.emerald : Color(.systemGray3))
-                    .frame(width: 6, height: 6)
-                Text(t(model.settings.dnsLeakProtection ? "DNS 防泄漏已开启" : "DNS 防泄漏已关闭"))
-                    .font(.caption2)
+    private var todayUpDownTelemetryCell: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(DSTheme.emerald)
+                Text(t("上传 / 下载"))
+                    .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            if model.settings.trafficStatsEnabled {
+                HStack(spacing: 5) {
+                    HStack(spacing: 1) {
+                        Text("↓")
+                            .foregroundStyle(DSTheme.sapphire)
+                        Text(VPNModel.formatCompactTraffic(model.todayRxBytes))
+                            .foregroundStyle(.primary)
+                    }
+                    HStack(spacing: 1) {
+                        Text("↑")
+                            .foregroundStyle(DSTheme.emerald)
+                        Text(VPNModel.formatCompactTraffic(model.todayTxBytes))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            } else {
+                Text("--")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color(.secondaryLabel))
+            }
         }
-        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
-        .padding(14)
-        .background(cardSurface(cornerRadius: 20))
+        .frame(maxWidth: .infinity)
+    }
+
+    private var trafficStatsBentoCard: some View {
+        let summary = model.configuredTrafficSummary
+        let periodLabel = t(LocalizedText(model.settings.trafficDisplayPeriod.label))
+        let enabled = model.settings.trafficStatsEnabled
+
+        return NavigationLink {
+            TrafficStatsView(model: model)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(DSTheme.sapphire)
+                            .frame(width: 28, height: 28)
+                        Image(systemName: "chart.bar.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    Text(t("流量统计"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color(.tertiaryLabel))
+                }
+
+                Spacer(minLength: 0)
+
+                if enabled {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(VPNModel.formatTraffic(summary.totalBytes))
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text(periodLabel)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule().fill(isDark ? Color.white.opacity(0.08) : Color(.systemGray5))
+                            )
+                            .lineLimit(1)
+                    }
+
+                    TrafficRatioBar(
+                        downloadRatio: summary.downloadRatio,
+                        hasData: summary.totalBytes > 0,
+                        height: 4,
+                        isDark: isDark
+                    )
+
+                    Text("↓ \(VPNModel.formatTraffic(summary.rxBytes)) · ↑ \(VPNModel.formatTraffic(summary.txBytes))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } else {
+                    Text(t("已暂停统计"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(t("点击查看或开启"))
+                        .font(.caption2)
+                        .foregroundStyle(Color(.tertiaryLabel))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+            .padding(14)
+            .background(cardSurface(cornerRadius: 20))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("trafficStatsCard")
     }
 
     private var nodeCacheBentoCard: some View {
@@ -764,6 +837,8 @@ struct ContentView: View {
                 Text(t("节点缓存"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
                 Button {
                     model.refreshFromHomeCard()

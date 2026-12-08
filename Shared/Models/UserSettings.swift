@@ -30,6 +30,30 @@ struct UserSettings: Codable, Equatable, Sendable {
             self = Self(rawValue: raw) ?? .auto
         }
     }
+    enum TrafficDisplayPeriod: String, Codable, CaseIterable, Identifiable, Sendable {
+        case today, week7, month, total
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .today: return "今日"
+            case .week7: return "近 7 天"
+            case .month: return "本月"
+            case .total: return "累计"
+            }
+        }
+        var heroTitle: String {
+            switch self {
+            case .today: return "今日总流量"
+            case .week7: return "近 7 天总流量"
+            case .month: return "本月总流量"
+            case .total: return "累计总流量"
+            }
+        }
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .month
+        }
+    }
     enum Strength: String, Codable, CaseIterable, Identifiable, Sendable {
         case low, medium, high
         var id: String { rawValue }
@@ -69,10 +93,15 @@ struct UserSettings: Codable, Equatable, Sendable {
     var cacheDays = Self.defaultCacheDays
     var cacheNeverExpires = false
     var probeTimeout = 5
+    var trafficStatsEnabled = true
+    var trafficDisplayPeriod: TrafficDisplayPeriod = .month
+    var trafficBillingDay = 1
+    var trafficSplitNetworkType = true
     init() {}
     enum CodingKeys: String, CodingKey {
         case protocolPreference, tunnelProtocol, autoFailover, theme, language, addressFamily, mtu, customDNS, dnsLeakProtection, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization, routing
+        case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours }
     init(from decoder: Decoder) throws {
@@ -95,6 +124,10 @@ struct UserSettings: Codable, Equatable, Sendable {
         cacheDays = try c.decodeIfPresent(Int.self, forKey: .cacheDays) ?? Self.daysForLegacyCache(hours: legacyHours)
         cacheNeverExpires = try c.decodeIfPresent(Bool.self, forKey: .cacheNeverExpires) ?? (legacyHours == 0)
         probeTimeout = try c.decodeIfPresent(Int.self, forKey: .probeTimeout) ?? probeTimeout
+        trafficStatsEnabled = try c.decodeIfPresent(Bool.self, forKey: .trafficStatsEnabled) ?? trafficStatsEnabled
+        trafficDisplayPeriod = try c.decodeIfPresent(TrafficDisplayPeriod.self, forKey: .trafficDisplayPeriod) ?? trafficDisplayPeriod
+        trafficBillingDay = try c.decodeIfPresent(Int.self, forKey: .trafficBillingDay) ?? trafficBillingDay
+        trafficSplitNetworkType = try c.decodeIfPresent(Bool.self, forKey: .trafficSplitNetworkType) ?? trafficSplitNetworkType
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {
         switch hours {
@@ -128,6 +161,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         guard !(doNotSetDNS && dnsLeakProtection) else { throw WARPError.message("保留系统 DNS 时无法同时启用 DNS 防泄漏。") }
         if !doNotSetDNS { _ = try dnsServers() }
         var value = self
+        value.trafficBillingDay = max(1, min(28, trafficBillingDay))
         value.language = language.resolved
         return value
     }

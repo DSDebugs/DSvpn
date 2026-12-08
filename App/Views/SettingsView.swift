@@ -1,9 +1,44 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     var model: VPNModel
+
+    private enum CacheDurationOption: Hashable, CaseIterable {
+        case days3, days7, days14, days30, never
+
+        var label: String {
+            switch self {
+            case .days3: return "3 天"
+            case .days7: return "7 天"
+            case .days14: return "14 天"
+            case .days30: return "30 天"
+            case .never: return "永不过期"
+            }
+        }
+
+        static func from(settings: UserSettings) -> Self {
+            if settings.cacheNeverExpires { return .never }
+            switch settings.cacheDays {
+            case ...3: return .days3
+            case 4...10: return .days7
+            case 11...21: return .days14
+            default: return .days30
+            }
+        }
+    }
+
     @State private var validationError: String?
+    @State private var exportFormat: NodeExportFormat = .clash
+    @State private var exportCount = 0
+    @State private var exportCopied = false
+    @State private var exportAvailabilityError: String?
+
+    private var exportFormats: [NodeExportFormat] { NodeExportFormat.available(for: model.settings.tunnelProtocol) }
+    private var activeExportFormat: NodeExportFormat { exportFormats.contains(exportFormat) ? exportFormat : .clash }
+    private var exportFamily: IPAddressFamily { model.settings.connectionSettings.addressFamily }
+    private var exportKey: String { model.settings.protocolKey + ":" + exportFamily.rawValue }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
@@ -16,12 +51,6 @@ struct SettingsView: View {
                     t(LocalizedText($0.label))
                 }
                 .accessibilityIdentifier("themePicker")
-
-                choiceRow("优选强度", icon: "waveform.path.ecg", iconColor: DSTheme.emerald,
-                          choices: UserSettings.Strength.allCases, selection: setting(\.strength)) {
-                    t(LocalizedText($0.label))
-                }
-                .accessibilityIdentifier("settingsStrengthPicker")
 
                 NavigationLink {
                     SplitRulesView(model: model)
@@ -43,14 +72,12 @@ struct SettingsView: View {
                 } label: {
                     HStack(spacing: 12) {
                         SettingsIconBadge(systemName: "slider.horizontal.3", color: DSTheme.sapphire)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("高级选项"))
-                                .foregroundStyle(Color(.label))
-                            Text(t("DNS、MTU、缓存与工具"))
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                        .padding(.vertical, 1)
+                        Text(t("高级选项"))
+                            .foregroundStyle(Color(.label))
+                        Spacer(minLength: 12)
+                        Text(t("DNS、协议栈与 MTU"))
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .lineLimit(1)
                     }
                 }
                 .accessibilityIdentifier("advancedSettingsButton")
@@ -58,7 +85,128 @@ struct SettingsView: View {
                 Text(t("通用"))
             }
 
-            // Section 2: 关于
+            // Section 2: 优选与连接
+            Section {
+                choiceRow("优选强度", icon: "gauge.with.dots.needle.67percent", iconColor: DSTheme.emerald,
+                          choices: UserSettings.Strength.allCases, selection: setting(\.strength)) {
+                    t(LocalizedText($0.label))
+                }
+                .accessibilityIdentifier("settingsStrengthPicker")
+
+                choiceRow("缓存有效期", icon: "clock.fill", iconColor: .orange,
+                          choices: CacheDurationOption.allCases, selection: cacheDurationBinding) {
+                    t(LocalizedText($0.label))
+                }
+                .accessibilityIdentifier("cacheDurationPicker")
+
+                Toggle(isOn: setting(\.autoConnectAfterOptimization)) {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "link", color: DSTheme.emerald)
+                        Text(t("优选后自动连接"))
+                            .foregroundStyle(Color(.label))
+                    }
+                }
+                .tint(DSTheme.sapphire)
+                .accessibilityIdentifier("autoConnectAfterOptimizationSwitch")
+            } header: {
+                Text(t("优选与连接"))
+            }
+
+            // Section 3: 工具
+            Section {
+                NavigationLink {
+                    TrafficStatsSettingsView(model: model)
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "chart.bar.fill", color: DSTheme.sapphire)
+                        Text(t("流量统计"))
+                            .foregroundStyle(Color(.label))
+                        Spacer(minLength: 12)
+                        Text(
+                            model.settings.trafficStatsEnabled
+                                ? "\(t(LocalizedText(model.settings.trafficDisplayPeriod.label))) · \(VPNModel.formatTraffic(model.configuredTrafficSummary.totalBytes))"
+                                : t("已关闭")
+                        )
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .lineLimit(1)
+                            .monospacedDigit()
+                    }
+                }
+                .accessibilityIdentifier("trafficStatsSettingsButton")
+
+                HStack(spacing: 12) {
+                    SettingsIconBadge(systemName: "square.and.arrow.up", color: .indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(t("导出节点配置"))
+                            .foregroundStyle(Color(.label))
+                        if exportFormats.count > 1 {
+                            Menu {
+                                ForEach(exportFormats, id: \.self) { fmt in
+                                    Button {
+                                        exportFormat = fmt
+                                        exportCopied = false
+                                    } label: {
+                                        if fmt == activeExportFormat {
+                                            Label(fmt.label, systemImage: "checkmark")
+                                        } else {
+                                            Text(fmt.label)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(activeExportFormat.label)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                            }
+                        } else {
+                            Text(activeExportFormat.label)
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                    }
+                    Spacer()
+                    Button {
+                        copyNodes()
+                    } label: {
+                        Text(t(exportCopied ? "已复制" : "复制"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(exportCount == 0 ? Color(.secondaryLabel) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule().fill(
+                                    (exportCount == 0 ? Color(.systemGray5) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire).opacity(0.14))
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(exportCount == 0)
+                    .accessibilityIdentifier("copyNodesButton")
+                }
+
+                NavigationLink {
+                    DiagnosticsView(model: model)
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(systemName: "waveform.path.ecg", color: Color(.systemGray))
+                        Text(t("连接诊断"))
+                            .foregroundStyle(Color(.label))
+                    }
+                }
+                .accessibilityIdentifier("diagnosticsButton")
+            } header: {
+                Text(t("工具"))
+            } footer: {
+                if let err = exportAvailabilityError {
+                    Text(err).accessibilityIdentifier("exportStatus")
+                }
+            }
+
+            // Section 4: 关于
             Section {
                 HStack(spacing: 12) {
                     SettingsIconBadge(systemName: "info.circle.fill", color: Color(.systemGray))
@@ -90,6 +238,8 @@ struct SettingsView: View {
         .disabled(model.switching || model.measuring || model.disconnectingForOptimization)
         .navigationTitle(t("设置"))
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: exportKey) { exportCopied = false; refreshExportCount() }
+        .onChange(of: model.cache) { _, _ in refreshExportCount() }
         .background {
             SettingsBackGesture(edgeOnly: !model.settings.language.isRightToLeft)
                 .allowsHitTesting(false).accessibilityHidden(true)
@@ -106,6 +256,45 @@ struct SettingsView: View {
             Text(validationError ?? model.errorMessage ?? "")
         }
         .preferredColorScheme(model.settings.theme.colorScheme)
+    }
+
+    private var cacheDurationBinding: Binding<CacheDurationOption> {
+        Binding(
+            get: { CacheDurationOption.from(settings: model.settings) },
+            set: { option in
+                var value = model.settings
+                switch option {
+                case .days3: value.cacheNeverExpires = false; value.cacheDays = 3
+                case .days7: value.cacheNeverExpires = false; value.cacheDays = 7
+                case .days14: value.cacheNeverExpires = false; value.cacheDays = 14
+                case .days30: value.cacheNeverExpires = false; value.cacheDays = 30
+                case .never: value.cacheNeverExpires = true
+                }
+                guard value != model.settings else { return }
+                do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
+            }
+        )
+    }
+
+    private func refreshExportCount() {
+        do {
+            exportCount = try model.cachedExportCount(kind: model.settings.tunnelProtocol, family: exportFamily)
+            exportAvailabilityError = nil
+        } catch {
+            exportCount = 0
+            exportAvailabilityError = error.localizedDescription
+        }
+    }
+
+    private func copyNodes() {
+        do {
+            let payload = try model.exportCachedNodes(kind: model.settings.tunnelProtocol, family: exportFamily, format: activeExportFormat)
+            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+            exportCopied = true
+        } catch {
+            validationError = error.localizedDescription
+            refreshExportCount()
+        }
     }
 
     private func choiceRow<Value: Hashable>(

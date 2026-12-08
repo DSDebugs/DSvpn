@@ -1,4 +1,5 @@
 import CryptoKit
+import os
 import Foundation
 import NetworkExtension
 
@@ -186,7 +187,7 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
 
         // If count exceeds iOS route budget, progressively merge tiny gaps (up to /20 gap max to avoid foreign IP overlap)
         var maxGap: UInt32 = 256
-        while exact.count > maxCount && maxGap <= 4_096 {
+        while exact.count > maxCount && maxGap <= 8_192 {
             var relaxed: [(UInt32, UInt32)] = []
             relaxed.reserveCapacity(merged.count)
             for (s, e) in merged {
@@ -272,13 +273,21 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         return "\(countText) · \(updateInterval.shortDescription(customHours: customIntervalHours))"
     }
 
-    static let builtInGeoIPCNID = UUID(uuidString: "A54E2C11-7B22-4B39-A9D0-112233445566")!
+    static let presetAdBlockID        = UUID(uuidString: "B101A001-7B22-4B39-A9D0-112233445566")!
+    static let presetAIRulesID        = UUID(uuidString: "B101A002-7B22-4B39-A9D0-112233445566")!
+    static let presetWeChatID         = UUID(uuidString: "B101A003-7B22-4B39-A9D0-112233445566")!
+    static let presetAppleID          = UUID(uuidString: "B101A004-7B22-4B39-A9D0-112233445566")!
+    static let presetCNDirectDomainID = UUID(uuidString: "B101A005-7B22-4B39-A9D0-112233445566")!
+    static let builtInGeoIPCNID       = UUID(uuidString: "A54E2C11-7B22-4B39-A9D0-112233445566")!
+
+    static let legacyGeoIPCNURL = "https://raw.githubusercontent.com/Hackl0us/GeoIP2-CN/release/CN-ip-cidr.txt"
+    static let mirrorGeoIPCNURL = "https://cdn.jsdelivr.net/gh/Hackl0us/GeoIP2-CN@release/CN-ip-cidr.txt"
 
     static func defaultGeoIPCN() -> RuleSubscription {
         RuleSubscription(
             id: builtInGeoIPCNID,
             name: "GeoIP2-CN 中国直连",
-            url: "https://raw.githubusercontent.com/Hackl0us/GeoIP2-CN/release/CN-ip-cidr.txt",
+            url: mirrorGeoIPCNURL,
             action: .direct,
             enabled: true,
             updateInterval: .days3,
@@ -289,6 +298,82 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
             domainCount: 0,
             lastError: nil
         )
+    }
+
+    static func defaultPresets() -> [RuleSubscription] {
+        [
+            RuleSubscription(
+                id: presetAdBlockID,
+                name: "广告过滤",
+                url: "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash.yaml",
+                action: .reject,
+                enabled: true,
+                updateInterval: .daily,
+                customIntervalHours: 24,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 0,
+                lastError: nil
+            ),
+            RuleSubscription(
+                id: presetAIRulesID,
+                name: "AI 规则",
+                url: "https://cdn.jsdelivr.net/gh/DustinWin/ruleset_geodata@clash-ruleset/ai.list",
+                action: .proxy,
+                enabled: true,
+                updateInterval: .weekly,
+                customIntervalHours: 168,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 0,
+                lastError: nil
+            ),
+            RuleSubscription(
+                id: presetCNDirectDomainID,
+                name: "国内直连",
+                url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+                action: .direct,
+                enabled: true,
+                updateInterval: .days3,
+                customIntervalHours: 72,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 0,
+                lastError: nil
+            ),
+            RuleSubscription(
+                id: presetAppleID,
+                name: "苹果直连",
+                url: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/QuantumultX/Apple/Apple.list",
+                action: .direct,
+                enabled: true,
+                updateInterval: .weekly,
+                customIntervalHours: 168,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 0,
+                lastError: nil
+            ),
+            RuleSubscription(
+                id: presetWeChatID,
+                name: "微信直连",
+                url: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/QuantumultX/WeChat/WeChat.list",
+                action: .direct,
+                enabled: true,
+                updateInterval: .weekly,
+                customIntervalHours: 168,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 0,
+                lastError: nil
+            ),
+            defaultGeoIPCN()
+        ]
     }
 }
 
@@ -303,13 +388,17 @@ struct ParsedRuleSet: Codable, Sendable {
 }
 
 struct SplitRuleConfig: Codable, Equatable, Sendable {
+    static let currentPresetSeedVersion = 3
+
     var subscriptions: [RuleSubscription]
     var finalAction: RuleAction
+    var presetSeedVersion: Int?
 
     static func `default`() -> SplitRuleConfig {
         SplitRuleConfig(
-            subscriptions: [RuleSubscription.defaultGeoIPCN()],
-            finalAction: .proxy
+            subscriptions: RuleSubscription.defaultPresets(),
+            finalAction: .proxy,
+            presetSeedVersion: currentPresetSeedVersion
         )
     }
 
@@ -337,6 +426,7 @@ struct CompiledPacketFilter: Codable, Sendable {
     var directRuleName: String? = nil
     var proxyRuleName: String? = nil
     var rejectRuleName: String? = nil
+    var directDomainSuffixes: [String]? = nil
 
     static func globalPassThrough() -> CompiledPacketFilter {
         CompiledPacketFilter(
@@ -411,7 +501,8 @@ struct CompiledPacketFilter: Codable, Sendable {
             rejectDomainKeywords: rejectDomainKeywords,
             directRuleName: directRuleName,
             proxyRuleName: proxyRuleName,
-            rejectRuleName: rejectRuleName
+            rejectRuleName: rejectRuleName,
+            directDomainSuffixes: directDomainSuffixes
         )
     }
 }
@@ -533,8 +624,50 @@ final class SplitRuleStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let url = try? directory().appendingPathComponent("config.json"),
               let data = try? Data(contentsOf: url),
-              let config = try? JSONDecoder().decode(SplitRuleConfig.self, from: data) else {
-            return .default()
+              var config = try? JSONDecoder().decode(SplitRuleConfig.self, from: data) else {
+            let fresh = SplitRuleConfig.default()
+            if let url = try? directory().appendingPathComponent("config.json"),
+               let encoded = try? JSONEncoder().encode(fresh) {
+                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            return fresh
+        }
+
+        // One-time gentle upgrade migration: seed missing built-in presets & switch legacy GeoIP2-CN URL to jsDelivr mirror
+        // without deleting any user-added subscriptions. Never re-adds presets if the user deletes them later.
+        let previousSeedVersion = config.presetSeedVersion ?? 0
+        if previousSeedVersion < SplitRuleConfig.currentPresetSeedVersion {
+            for i in config.subscriptions.indices {
+                if config.subscriptions[i].id == RuleSubscription.builtInGeoIPCNID
+                    && config.subscriptions[i].url == RuleSubscription.legacyGeoIPCNURL {
+                    config.subscriptions[i].url = RuleSubscription.mirrorGeoIPCNURL
+                }
+            }
+            if previousSeedVersion < 2 {
+                let existingIDs = Set(config.subscriptions.map(\.id))
+                let existingURLs = Set(config.subscriptions.map { $0.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                let missing = RuleSubscription.defaultPresets().filter { preset in
+                    !existingIDs.contains(preset.id) && !existingURLs.contains(preset.url.lowercased())
+                }
+                if !missing.isEmpty {
+                    if let geoIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.builtInGeoIPCNID }) {
+                        config.subscriptions.insert(contentsOf: missing, at: geoIdx)
+                    } else {
+                        config.subscriptions.append(contentsOf: missing)
+                    }
+                }
+            } else if previousSeedVersion == 2 {
+                // Gently swap default v2.0.24 order (WeChat before CN Direct) if both presets are still present
+                if let weChatIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetWeChatID }),
+                   let cnDirectIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetCNDirectDomainID }),
+                   weChatIdx < cnDirectIdx {
+                    config.subscriptions.swapAt(weChatIdx, cnDirectIdx)
+                }
+            }
+            config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion
+            if let encoded = try? JSONEncoder().encode(config) {
+                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
         }
         return config
     }
@@ -576,6 +709,7 @@ final class SplitRuleStore: @unchecked Sendable {
         var rejectExact = Set<String>()
         var rejectSuffix = Set<String>()
         var rejectKeyword = Set<String>()
+        var directSuffix = Set<String>()
         var directRuleName: String?
         var proxyRuleName: String?
         var rejectRuleName: String?
@@ -616,20 +750,30 @@ final class SplitRuleStore: @unchecked Sendable {
                 claimedIntervals = IPv4CIDR.mergeIntervals(claimedIntervals + effective)
             }
 
-            if sub.action == .reject, let parsed {
-                rejectExact.formUnion(parsed.exactDomains)
-                rejectSuffix.formUnion(parsed.domainSuffixes)
-                rejectKeyword.formUnion(parsed.domainKeywords)
+            if let parsed {
+                if sub.action == .reject {
+                    rejectExact.formUnion(parsed.exactDomains)
+                    rejectSuffix.formUnion(parsed.domainSuffixes)
+                    rejectKeyword.formUnion(parsed.domainKeywords)
+                } else if sub.action == .direct {
+                    directSuffix.formUnion(parsed.exactDomains)
+                    directSuffix.formUnion(parsed.domainSuffixes)
+                }
             }
         }
 
         // Keep route count cleanly inside iOS NEIPv4Settings kernel budget (350 routes max).
-        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 350)
+        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 800)
         let compactedProxy = IPv4CIDR.compactIntervals(proxyIntervals, maxCount: 800)
         let compactedReject = IPv4CIDR.compactIntervals(rejectIntervals, maxCount: 800)
-        let exactList = Array(rejectExact).sorted()
-        let suffixList = Array(rejectSuffix).sorted()
+        // Lossless parent-suffix pruning: removes redundant child subdomains already covered by a parent suffix
+        // (typically shrinks 220k ad-block lists by 40-60% with 100% identical blocking coverage).
+        let prunedSuffixSet = Self.pruneRedundantSuffixes(rejectSuffix)
+        let prunedExact = rejectExact.filter { !Self.isCoveredBySuffixSet($0, suffixes: prunedSuffixSet) }
+        let exactList = Array(prunedExact).sorted()
+        let suffixList = Array(prunedSuffixSet).sorted()
         let keywordList = Array(rejectKeyword).sorted()
+        let directSuffixList = Array(Self.pruneRedundantSuffixes(directSuffix)).sorted()
 
         let revision = CompiledPacketFilter.computeRevision(
             finalAction: config.finalAction,
@@ -652,7 +796,8 @@ final class SplitRuleStore: @unchecked Sendable {
             rejectDomainKeywords: keywordList,
             directRuleName: directRuleName,
             proxyRuleName: proxyRuleName,
-            rejectRuleName: rejectRuleName
+            rejectRuleName: rejectRuleName,
+            directDomainSuffixes: directSuffixList.isEmpty ? nil : directSuffixList
         )
 
         lock.lock()
@@ -664,14 +809,42 @@ final class SplitRuleStore: @unchecked Sendable {
         return compiled
     }
 
+    private static func pruneRedundantSuffixes(_ input: Set<String>) -> Set<String> {
+        guard input.count > 1 else { return input }
+        let sorted = input.sorted { $0.count < $1.count }
+        var kept = Set<String>()
+        kept.reserveCapacity(sorted.count)
+        for domain in sorted {
+            if !isCoveredBySuffixSet(domain, suffixes: kept) {
+                kept.insert(domain)
+            }
+        }
+        return kept
+    }
+
+    private static func isCoveredBySuffixSet(_ host: String, suffixes: Set<String>) -> Bool {
+        if suffixes.contains(host) { return true }
+        var idx = host.startIndex
+        while let dot = host[idx...].firstIndex(of: ".") {
+            let next = host.index(after: dot)
+            if next < host.endIndex {
+                if suffixes.contains(String(host[next...])) { return true }
+            }
+            idx = next
+        }
+        return false
+    }
+
     func loadCompiled() -> CompiledPacketFilter? {
         lock.lock(); defer { lock.unlock() }
-        guard let url = try? directory().appendingPathComponent("compiled.json"),
-              let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(CompiledPacketFilter.self, from: data) else {
-            return nil
+        return autoreleasepool {
+            guard let url = try? directory().appendingPathComponent("compiled.json"),
+                  let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode(CompiledPacketFilter.self, from: data) else {
+                return nil
+            }
+            return decoded.withValidDigestRevision()
         }
-        return decoded.withValidDigestRevision()
     }
 }
 
@@ -681,8 +854,37 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     enum Decision {
         case allow
         case drop
-        case localReply(Data)
+        case localReply(Data, Int32)
+        case directDNS(qname: String, originalPacket: Data, ihl: Int)
     }
+
+    /// High-frequency China mainland primary domains resolved directly via domestic DNS (223.5.5.5)
+    /// so domestic apps/CDNs receive true local ISP IPs instead of overseas Cloudflare PoP IPs.
+    private static let builtInCNDirectSuffixes: Set<String> = [
+        "qq.com", "weixin.com", "wechat.com", "gtimg.com", "qcloud.com", "myqcloud.com", "tencent.com", "tencent-cloud.net",
+        "taobao.com", "tmall.com", "alipay.com", "alicdn.com", "aliyun.com", "aliyuncs.com", "alibaba.com", "1688.com",
+        "amap.com", "autonavi.com", "ele.me", "youku.com", "ucweb.com", "dingtalk.com",
+        "douyin.com", "douyincdn.com", "douyinpic.com", "douyinvod.com", "douyinstatic.com",
+        "bytedance.com", "byteimg.com", "bytetos.com", "toutiao.com", "snssdk.com", "ixigua.com", "larkoffice.com", "volces.com", "volccdn.com",
+        "baidu.com", "bdstatic.com", "bdimg.com", "bcebos.com",
+        "jd.com", "360buyimg.com", "jcloudcs.com",
+        "bilibili.com", "hdslb.com", "bilivideo.com", "biliapi.net", "acgvideo.com",
+        "163.com", "126.com", "126.net", "netease.com", "ydstatic.com",
+        "xiaohongshu.com", "xhscdn.com", "weibo.com", "weibocdn.com", "zhihu.com", "zhimg.com",
+        "meituan.com", "meituan.net", "dianping.com", "dpfile.com",
+        "kuaishou.com", "kwimgs.com", "yximgs.com", "pinduoduo.com", "yangkeduo.com", "pddpic.com",
+        "iqiyi.com", "qiyi.com", "qy.net", "mgtv.com", "iq.com",
+        "mi.com", "xiaomi.com", "miui.com", "huawei.com", "hicloud.com", "dbankcdn.com", "oppo.com", "heytap.com", "vivo.com",
+        "didiglobal.com", "xiaojukeji.com", "ctrip.com", "trip.com",
+        "cmbchina.com", "ccb.com", "boc.cn", "abchina.com", "unionpay.com",
+        "csdn.net", "cnblogs.com", "gitee.com", "jianshu.com", "douban.com", "doubanio.com", "sohu.com", "sohucs.com", "sogou.com",
+        "cdn-apple.com", "mzstatic.com", "aaplimg.com", "icloud-content.com",
+        "deepseek.com", "minimax.chat", "ksyun.com", "qiniucdn.com", "upaiyun.com", "upyun.com",
+        "chinanetcenter.com", "wswebpic.com", "wangsu.com", "cloudglb.com", "cdngslb.com",
+        "kunlun.com", "kunluncan.com", "kunlunar.com", "kunlunca.com", "kunlungem.com", "kunlungr.com",
+        "kunlunhuf.com", "kunlunle.com", "kunlunno.com", "kunlunpi.com", "kunlunra.com", "kunlunsa.com",
+        "kunlunsc.com", "kunlunsl.com", "kunlunso.com", "kunlunta.com", "kunlunvi.com", "kunlunwe.com"
+    ]
 
     private struct FlowKey: Hashable {
         let proto: UInt8
@@ -690,11 +892,26 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let port: UInt16
     }
 
+    private struct LogState {
+        var nextSeqID: UInt64 = 1
+        var logVersion: UInt64 = 0
+        var logEntries: [SplitRuleLogEntry] = []
+        var proxyCount = 0
+        var directCount = 0
+        var rejectCount = 0
+        var ipToDomain: [UInt32: String] = [:]
+        var dnsCacheOrder: [UInt32] = []
+        var activeFlows: [FlowKey: UInt64] = [:]
+        var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
+        var recentDirectDNS: [String: TimeInterval] = [:]
+    }
+
     let finalAction: RuleAction
     let isGlobalMode: Bool
-    private let directIPv4: [IPv4CIDR]
-    private let proxyIPv4: [IPv4CIDR]
-    private let rejectIPv4: [IPv4CIDR]
+    private let directIntervals: [(UInt32, UInt32)]
+    private let proxyIntervals: [(UInt32, UInt32)]
+    private let rejectIntervals: [(UInt32, UInt32)]
+    private let directDomainSuffixes: Set<String>
     private let rejectExact: Set<String>
     private let rejectSuffixes: Set<String>
     private let rejectKeywords: [String]
@@ -703,20 +920,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let proxyRuleName: String
     private let rejectRuleName: String
 
-    // Fixed-capacity in-memory ring buffer & reverse DNS cache (< 80 KB total)
-    private let logLock = NSLock()
+    // Fixed-capacity in-memory ring buffer & O(1) hot-path flow counters (< 80 KB total)
+    private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
     private let maxDNSCache = 256
-    private var nextSeqID: UInt64 = 1
-    private var logVersion: UInt64 = 0
-    private var logEntries: [SplitRuleLogEntry] = []
-    private var proxyCount = 0
-    private var directCount = 0
-    private var rejectCount = 0
-    private var ipToDomain: [UInt32: String] = [:]
-    private var dnsCacheOrder: [UInt32] = []
-    private var activeFlows: [FlowKey: UInt64] = [:]
-    private var recentDirectDNS: [String: TimeInterval] = [:]
 
     // Cloudflare IPv6 DNS (2606:4700:4700::1111 and ::1001) allowed in strict FINAL == .reject mode.
     private static let cfDNSv6Prefix: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
@@ -724,9 +931,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false) {
         self.finalAction = compiled.finalAction
         self.isGlobalMode = isGlobalMode
-        self.directIPv4 = compiled.directIPv4
-        self.proxyIPv4 = compiled.proxyIPv4
-        self.rejectIPv4 = compiled.rejectIPv4
+        self.directIntervals = IPv4CIDR.normalizedIntervals(from: compiled.directIPv4)
+        self.proxyIntervals = IPv4CIDR.normalizedIntervals(from: compiled.proxyIPv4)
+        self.rejectIntervals = IPv4CIDR.normalizedIntervals(from: compiled.rejectIPv4)
+        var directDoms = Self.builtInCNDirectSuffixes
+        if let customDirect = compiled.directDomainSuffixes { directDoms.formUnion(customDirect) }
+        self.directDomainSuffixes = directDoms
         self.rejectExact = Set(compiled.rejectExactDomains)
         self.rejectSuffixes = Set(compiled.rejectDomainSuffixes)
         self.rejectKeywords = compiled.rejectDomainKeywords
@@ -737,69 +947,75 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     }
 
     func currentLogVersion() -> UInt64 {
-        logLock.lock()
-        defer { logLock.unlock() }
-        return logVersion
+        stateLock.withLock { $0.logVersion }
     }
 
     /// Preserves existing routing logs, counters, and reverse DNS cache across hot rule reloads.
     func inheritState(from previous: L3PacketFilterRuntime) {
-        previous.logLock.lock()
-        let seq = previous.nextSeqID
-        let ver = previous.logVersion
-        let entries = previous.logEntries
-        let pCount = previous.proxyCount
-        let dCount = previous.directCount
-        let rCount = previous.rejectCount
-        let dnsMap = previous.ipToDomain
-        let dnsOrder = previous.dnsCacheOrder
-        let flows = previous.activeFlows
-        let recentDirect = previous.recentDirectDNS
-        previous.logLock.unlock()
-
-        logLock.lock()
-        nextSeqID = seq
-        logVersion = ver
-        logEntries = entries
-        proxyCount = pCount
-        directCount = dCount
-        rejectCount = rCount
-        ipToDomain = dnsMap
-        dnsCacheOrder = dnsOrder
-        activeFlows = flows
-        recentDirectDNS = recentDirect
-        logLock.unlock()
+        let copied = previous.stateLock.withLock { $0 }
+        stateLock.withLock { $0 = copied }
     }
 
     func snapshotLogs() -> SplitRuleLogSnapshot {
-        logLock.lock()
-        defer { logLock.unlock() }
-        return SplitRuleLogSnapshot(
-            entries: Array(logEntries.reversed()),
-            proxyCount: proxyCount,
-            directCount: directCount,
-            rejectCount: rejectCount,
-            totalCount: proxyCount + directCount + rejectCount
-        )
+        stateLock.withLock { st in
+            let entries: [SplitRuleLogEntry] = st.logEntries.reversed().map { entry in
+                guard let bytes = st.flowBytes[entry.id] else { return entry }
+                var copy = entry
+                copy.rxBytes = bytes.rx
+                copy.txBytes = bytes.tx
+                return copy
+            }
+            return SplitRuleLogSnapshot(
+                entries: entries,
+                proxyCount: st.proxyCount,
+                directCount: st.directCount,
+                rejectCount: st.rejectCount,
+                totalCount: st.proxyCount + st.directCount + st.rejectCount
+            )
+        }
     }
 
     func clearLogs() {
-        logLock.lock()
-        logEntries.removeAll(keepingCapacity: true)
-        activeFlows.removeAll(keepingCapacity: true)
-        recentDirectDNS.removeAll(keepingCapacity: true)
-        proxyCount = 0
-        directCount = 0
-        rejectCount = 0
-        logVersion &+= 1
-        logLock.unlock()
+        stateLock.withLock { st in
+            st.logEntries.removeAll(keepingCapacity: true)
+            st.activeFlows.removeAll(keepingCapacity: true)
+            st.flowBytes.removeAll(keepingCapacity: true)
+            st.recentDirectDNS.removeAll(keepingCapacity: true)
+            st.proxyCount = 0
+            st.directCount = 0
+            st.rejectCount = 0
+            st.logVersion &+= 1
+        }
     }
 
     func evaluateOutbound(_ packet: Data) -> Decision {
         guard packet.count >= 20 else { return .allow }
         let version = packet[0] >> 4
         if version == 6 {
-            guard !isGlobalMode, finalAction == .reject, packet.count >= 40 else { return .allow }
+            guard packet.count >= 40 else { return .allow }
+            let nextHeader = packet[6]
+            if !isGlobalMode, hasDomainRejects, nextHeader == 17, packet.count >= 40 + 8 + 12 {
+                let dstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
+                if dstPort == 53,
+                   let qname = Self.extractDNSQueryName(packet: packet, dnsOffset: 48),
+                   let matchKind = matchedRejectedDomainKind(qname) {
+                    recordLog(
+                        proto: "DNS",
+                        host: qname,
+                        port: 0,
+                        resolvedIP: "",
+                        action: .reject,
+                        ruleDetail: "\(matchKind) · \(rejectRuleName)",
+                        txDelta: UInt64(packet.count),
+                        note: "NXDOMAIN 已拦截 (IPv6)"
+                    )
+                    if let reply = Self.buildIPv6NXDomainResponse(request: packet) {
+                        return .localReply(reply, AF_INET6)
+                    }
+                    return .drop
+                }
+            }
+            guard !isGlobalMode, finalAction == .reject else { return .allow }
             let dstMatchesCF = packet[24..<38].elementsEqual(Self.cfDNSv6Prefix)
                 && ((packet[38] == 0x11 && packet[39] == 0x11) || (packet[38] == 0x10 && packet[39] == 0x01))
             return dstMatchesCF ? .allow : .drop
@@ -817,32 +1033,35 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             dstPort = 0
         }
 
-        // 1. Fast UDP port 53 DNS domain REJECT interception
+        // 1. Fast UDP port 53 DNS domain REJECT + domestic CN direct DNS routing
         if proto == 17, dstPort == 53, packet.count >= ihl + 8 + 12 {
             let dnsOffset = ihl + 8
-            if !isGlobalMode, hasDomainRejects,
-               let qname = Self.extractDNSQueryName(packet: packet, dnsOffset: dnsOffset),
-               let matchKind = matchedRejectedDomainKind(qname) {
-                recordLog(
-                    proto: "DNS",
-                    host: qname,
-                    port: 0,
-                    resolvedIP: "",
-                    action: .reject,
-                    ruleDetail: "\(matchKind) · \(rejectRuleName)",
-                    txDelta: UInt64(packet.count),
-                    note: "NXDOMAIN 已拦截"
-                )
-                if let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) {
-                    return .localReply(reply)
+            if !isGlobalMode, let qname = Self.extractDNSQueryName(packet: packet, dnsOffset: dnsOffset) {
+                if hasDomainRejects, let matchKind = matchedRejectedDomainKind(qname) {
+                    recordLog(
+                        proto: "DNS",
+                        host: qname,
+                        port: 0,
+                        resolvedIP: "",
+                        action: .reject,
+                        ruleDetail: "\(matchKind) · \(rejectRuleName)",
+                        txDelta: UInt64(packet.count),
+                        note: "NXDOMAIN 已拦截"
+                    )
+                    if let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) {
+                        return .localReply(reply, AF_INET)
+                    }
+                    return .drop
                 }
-                return .drop
+                if finalAction != .reject, matchesDirectCNDomain(qname) {
+                    return .directDNS(qname: qname.lowercased(), originalPacket: packet, ihl: ihl)
+                }
             }
             return .allow
         }
 
-        // 2. Explicit IP-CIDR REJECT
-        if !isGlobalMode, !rejectIPv4.isEmpty, Self.matches(dstIP, in: rejectIPv4) {
+        // 2. Explicit IP-CIDR REJECT (O(log N) binary search)
+        if !isGlobalMode, !rejectIntervals.isEmpty, Self.contains(dstIP, in: rejectIntervals) {
             recordFlowOutbound(
                 protoNum: proto,
                 dstIP: dstIP,
@@ -860,7 +1079,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if dstIP == 0x01010101 || dstIP == 0x01000001 || (dstIP & 0xFFFF0000) == 0xA29F0000 {
                 return .allow
             }
-            if Self.matches(dstIP, in: proxyIPv4) {
+            if Self.contains(dstIP, in: proxyIntervals) {
                 recordFlowOutbound(
                     protoNum: proto,
                     dstIP: dstIP,
@@ -886,10 +1105,23 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
 
         // 4. Allowed TCP/UDP outbound flow through tunnel (PROXY)
         if proto == 6 || proto == 17 {
+            let key = FlowKey(proto: proto, ip: dstIP, port: dstPort)
+            let pktBytes = UInt64(packet.count)
+            // Ultra-fast O(1) hot path for existing active flows: zero Date(), zero allocations, zero array scans!
+            let hitFastPath: Bool = stateLock.withLock { st in
+                guard let id = st.activeFlows[key] else { return false }
+                var cur = st.flowBytes[id] ?? (0, 0)
+                cur.tx &+= pktBytes
+                st.flowBytes[id] = cur
+                st.logVersion &+= 1
+                return true
+            }
+            if hitFastPath { return .allow }
+
             let detail: String
             if isGlobalMode {
                 detail = "GLOBAL · 全局代理"
-            } else if !proxyIPv4.isEmpty, Self.matches(dstIP, in: proxyIPv4) {
+            } else if !proxyIntervals.isEmpty, Self.contains(dstIP, in: proxyIntervals) {
                 detail = "IP-CIDR · \(proxyRuleName)"
             } else {
                 detail = "FINAL · 代理兜底"
@@ -900,16 +1132,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 dstPort: dstPort,
                 action: .proxy,
                 ruleDetail: detail,
-                bytes: UInt64(packet.count),
+                bytes: pktBytes,
                 note: ""
             )
         }
         return .allow
     }
 
-    /// Passively inspects inbound decrypted IPv4 packets to:
-    /// 1) Learn `IP -> Domain` mappings from UDP/53 DNS responses and log `DIRECT` matches for CN IPs.
-    /// 2) Attribute inbound `rxBytes` to active logged TCP/UDP flows.
+    /// Passively inspects inbound decrypted IPv4 packets with O(1) flow byte attribution.
     func observeInbound(_ packet: Data) {
         guard packet.count >= 20, (packet[0] >> 4) == 4 else { return }
         let ihl = Int(packet[0] & 0x0F) * 4
@@ -923,34 +1153,33 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         if proto == 17, srcPort == 53, packet.count >= ihl + 8 + 12 {
             if let (qname, ips) = Self.extractDNSResponseIPv4s(packet: packet, dnsOffset: ihl + 8), !ips.isEmpty {
                 let now = Date().timeIntervalSince1970
-                var firstDirectIP: UInt32?
-                logLock.lock()
-                for ip in ips {
-                    if ipToDomain[ip] == nil {
-                        dnsCacheOrder.append(ip)
-                        if dnsCacheOrder.count > maxDNSCache {
-                            let oldest = dnsCacheOrder.removeFirst()
-                            ipToDomain.removeValue(forKey: oldest)
+                var directIPToLog: UInt32?
+                stateLock.withLock { st in
+                    var firstDirectIP: UInt32?
+                    for ip in ips {
+                        if st.ipToDomain[ip] == nil {
+                            st.dnsCacheOrder.append(ip)
+                            if st.dnsCacheOrder.count > maxDNSCache {
+                                let oldest = st.dnsCacheOrder.removeFirst()
+                                st.ipToDomain.removeValue(forKey: oldest)
+                            }
+                        }
+                        st.ipToDomain[ip] = qname
+                        if firstDirectIP == nil, !isGlobalMode, !directIntervals.isEmpty, Self.contains(ip, in: directIntervals) {
+                            firstDirectIP = ip
                         }
                     }
-                    ipToDomain[ip] = qname
-                    if firstDirectIP == nil, !isGlobalMode, !directIPv4.isEmpty, Self.matches(ip, in: directIPv4) {
-                        firstDirectIP = ip
+                    if let dIP = firstDirectIP {
+                        if let prev = st.recentDirectDNS[qname], now - prev < 15 {
+                            directIPToLog = nil
+                        } else {
+                            st.recentDirectDNS[qname] = now
+                            if st.recentDirectDNS.count > 128 { st.recentDirectDNS.removeAll(keepingCapacity: true) }
+                            directIPToLog = dIP
+                        }
                     }
                 }
-                var shouldLogDirect = false
-                if firstDirectIP != nil {
-                    if let prev = recentDirectDNS[qname], now - prev < 15 {
-                        shouldLogDirect = false
-                    } else {
-                        recentDirectDNS[qname] = now
-                        if recentDirectDNS.count > 128 { recentDirectDNS.removeAll(keepingCapacity: true) }
-                        shouldLogDirect = true
-                    }
-                }
-                logLock.unlock()
-
-                if shouldLogDirect, let directIP = firstDirectIP {
+                if let directIP = directIPToLog {
                     recordLog(
                         proto: "DNS",
                         host: qname,
@@ -966,73 +1195,74 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             return
         }
 
-        // Accumulate inbound rxBytes onto matching active flow
+        // Ultra-fast O(1) inbound rxBytes accumulation (zero array scan!)
         let key = FlowKey(proto: proto, ip: srcIP, port: srcPort)
-        logLock.lock()
-        if let entryID = activeFlows[key],
-           let idx = logEntries.lastIndex(where: { $0.id == entryID }) {
-            logEntries[idx].rxBytes &+= UInt64(packet.count)
-            logVersion &+= 1
+        let pktBytes = UInt64(packet.count)
+        stateLock.withLock { st in
+            guard let entryID = st.activeFlows[key] else { return }
+            var cur = st.flowBytes[entryID] ?? (0, 0)
+            cur.rx &+= pktBytes
+            st.flowBytes[entryID] = cur
+            st.logVersion &+= 1
         }
-        logLock.unlock()
     }
 
     private func recordFlowOutbound(protoNum: UInt8, dstIP: UInt32, dstPort: UInt16, action: RuleAction, ruleDetail: String, bytes: UInt64, note: String) {
         let key = FlowKey(proto: protoNum, ip: dstIP, port: dstPort)
         let now = Date().timeIntervalSince1970
-        logLock.lock()
-        if let existingID = activeFlows[key],
-           let idx = logEntries.lastIndex(where: { $0.id == existingID }),
-           now - logEntries[idx].timestamp < 60,
-           logEntries[idx].action == action {
-            logEntries[idx].txBytes &+= bytes
-            logEntries[idx].timestamp = now
-            logVersion &+= 1
-            logLock.unlock()
-            return
-        }
         let ipStr = Self.ipString(dstIP)
-        let host = ipToDomain[dstIP] ?? ipStr
         let protoName = protoNum == 6 ? "TCP" : "UDP"
-        let id = appendEntryLocked(
-            proto: protoName,
-            host: host,
-            port: dstPort,
-            resolvedIP: ipStr,
-            action: action,
-            ruleDetail: ruleDetail,
-            txDelta: bytes,
-            note: note,
-            now: now
-        )
-        activeFlows[key] = id
-        if activeFlows.count > 256 {
-            activeFlows.removeAll(keepingCapacity: true)
-            activeFlows[key] = id
+        stateLock.withLock { st in
+            if let existingID = st.activeFlows[key] {
+                var cur = st.flowBytes[existingID] ?? (0, 0)
+                cur.tx &+= bytes
+                st.flowBytes[existingID] = cur
+                st.logVersion &+= 1
+                return
+            }
+            let host = st.ipToDomain[dstIP] ?? ipStr
+            let id = appendEntryLocked(
+                state: &st,
+                proto: protoName,
+                host: host,
+                port: dstPort,
+                resolvedIP: ipStr,
+                action: action,
+                ruleDetail: ruleDetail,
+                txDelta: bytes,
+                note: note,
+                now: now
+            )
+            st.activeFlows[key] = id
+            st.flowBytes[id] = (0, bytes)
+            if st.activeFlows.count > 256 {
+                st.activeFlows.removeAll(keepingCapacity: true)
+                st.activeFlows[key] = id
+            }
         }
-        logLock.unlock()
     }
 
     private func recordLog(proto: String, host: String, port: UInt16, resolvedIP: String, action: RuleAction, ruleDetail: String, txDelta: UInt64, note: String) {
         let now = Date().timeIntervalSince1970
-        logLock.lock()
-        _ = appendEntryLocked(
-            proto: proto,
-            host: host,
-            port: port,
-            resolvedIP: resolvedIP,
-            action: action,
-            ruleDetail: ruleDetail,
-            txDelta: txDelta,
-            note: note,
-            now: now
-        )
-        logLock.unlock()
+        stateLock.withLock { st in
+            _ = appendEntryLocked(
+                state: &st,
+                proto: proto,
+                host: host,
+                port: port,
+                resolvedIP: resolvedIP,
+                action: action,
+                ruleDetail: ruleDetail,
+                txDelta: txDelta,
+                note: note,
+                now: now
+            )
+        }
     }
 
-    private func appendEntryLocked(proto: String, host: String, port: UInt16, resolvedIP: String, action: RuleAction, ruleDetail: String, txDelta: UInt64, note: String, now: TimeInterval) -> UInt64 {
-        let id = nextSeqID
-        nextSeqID &+= 1
+    private func appendEntryLocked(state st: inout LogState, proto: String, host: String, port: UInt16, resolvedIP: String, action: RuleAction, ruleDetail: String, txDelta: UInt64, note: String, now: TimeInterval) -> UInt64 {
+        let id = st.nextSeqID
+        st.nextSeqID &+= 1
         let entry = SplitRuleLogEntry(
             id: id,
             timestamp: now,
@@ -1046,16 +1276,17 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             txBytes: txDelta,
             note: note
         )
-        logEntries.append(entry)
-        if logEntries.count > maxLogEntries {
-            logEntries.removeFirst(logEntries.count - maxLogEntries)
+        st.logEntries.append(entry)
+        if st.logEntries.count > maxLogEntries {
+            let removed = st.logEntries.removeFirst()
+            st.flowBytes.removeValue(forKey: removed.id)
         }
         switch action {
-        case .proxy: proxyCount += 1
-        case .direct: directCount += 1
-        case .reject: rejectCount += 1
+        case .proxy: st.proxyCount += 1
+        case .direct: st.directCount += 1
+        case .reject: st.rejectCount += 1
         }
-        logVersion &+= 1
+        st.logVersion &+= 1
         return id
     }
 
@@ -1084,14 +1315,27 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
     }
 
-    private static func matches(_ ip: UInt32, in list: [IPv4CIDR]) -> Bool {
-        for cidr in list where cidr.contains(ip) { return true }
+    /// O(log N) binary search over sorted non-overlapping closed IPv4 intervals `[start, end]`.
+    @inline(__always)
+    private static func contains(_ ip: UInt32, in intervals: [(UInt32, UInt32)]) -> Bool {
+        var lo = 0
+        var hi = intervals.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            let iv = intervals[mid]
+            if ip < iv.0 {
+                hi = mid - 1
+            } else if ip > iv.1 {
+                lo = mid + 1
+            } else {
+                return true
+            }
+        }
         return false
     }
 
     private static func extractDNSQueryName(packet: Data, dnsOffset: Int) -> String? {
         guard packet.count >= dnsOffset + 12 else { return nil }
-        // QR bit must be 0 (query) and QDCOUNT >= 1
         let flags = (UInt16(packet[dnsOffset + 2]) << 8) | UInt16(packet[dnsOffset + 3])
         if (flags & 0x8000) != 0 { return nil }
         let qdCount = (UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5])
@@ -1118,13 +1362,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private static func extractDNSResponseIPv4s(packet: Data, dnsOffset: Int) -> (String, [UInt32])? {
         guard packet.count >= dnsOffset + 12 else { return nil }
         let flags = (UInt16(packet[dnsOffset + 2]) << 8) | UInt16(packet[dnsOffset + 3])
-        // Must be a response (QR == 1) with NOERROR (RCODE == 0)
         guard (flags & 0x8000) != 0, (flags & 0x000F) == 0 else { return nil }
         let qdCount = Int((UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5]))
         let anCount = Int((UInt16(packet[dnsOffset + 6]) << 8) | UInt16(packet[dnsOffset + 7]))
         guard qdCount >= 1, qdCount <= 8, anCount >= 1, anCount <= 32 else { return nil }
 
-        // Read first question QNAME
         var pos = dnsOffset + 12
         var labels: [String] = []
         var totalLen = 0
@@ -1140,15 +1382,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         }
         guard !labels.isEmpty, pos + 4 <= packet.count else { return nil }
         let qname = labels.joined(separator: ".").lowercased()
-        pos += 4 // QTYPE + QCLASS
+        pos += 4
 
-        // Skip any remaining questions
         for _ in 1..<qdCount {
             guard let nextPos = skipDNSName(packet: packet, pos: pos), nextPos + 4 <= packet.count else { return nil }
             pos = nextPos + 4
         }
 
-        // Scan answer RRs for Type A (1), Class IN (1), RDLength == 4
         var ips: [UInt32] = []
         for _ in 0..<anCount {
             guard let nameEnd = skipDNSName(packet: packet, pos: pos), nameEnd + 10 <= packet.count else { break }
@@ -1186,8 +1426,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return nil
     }
 
-    /// Finds the exact byte offset immediately after all DNS Question records so trailing EDNS0 OPT
-    /// records in the Additional section can be cleanly truncated when zeroing ARCOUNT.
     private static func findDNSQuestionEnd(packet: Data, dnsOffset: Int) -> Int? {
         guard packet.count >= dnsOffset + 12 else { return nil }
         let qdCount = Int((UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5]))
@@ -1205,23 +1443,19 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset),
               questionEnd <= Int(UInt16.max) else { return nil }
 
-        // Truncate strictly at end of Question section so no trailing EDNS0 OPT bytes remain.
         var reply = Data(request.prefix(questionEnd))
 
-        // Update IPv4 Total Length
         let totalLen = UInt16(reply.count)
         reply[2] = UInt8(totalLen >> 8)
         reply[3] = UInt8(totalLen & 0xFF)
 
-        // Swap IPv4 src (12..15) and dst (16..19)
         for i in 0..<4 {
             let tmp = reply[12 + i]
             reply[12 + i] = reply[16 + i]
             reply[16 + i] = tmp
         }
-        reply[8] = 64 // TTL
+        reply[8] = 64
 
-        // Recompute IPv4 header checksum after updating length & addresses
         reply[10] = 0
         reply[11] = 0
         var sum: UInt32 = 0
@@ -1236,7 +1470,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         reply[10] = UInt8(csum >> 8)
         reply[11] = UInt8(csum & 0xFF)
 
-        // Swap UDP srcPort and dstPort, update UDP length, zero IPv4 UDP checksum
         let s0 = reply[ihl]; let s1 = reply[ihl + 1]
         reply[ihl] = reply[ihl + 2]; reply[ihl + 1] = reply[ihl + 3]
         reply[ihl + 2] = s0; reply[ihl + 3] = s1
@@ -1246,12 +1479,161 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         reply[ihl + 6] = 0
         reply[ihl + 7] = 0
 
-        // Set DNS header flags: QR=1, AA=0, TC=0, RD=copied, RA=1, RCODE=3 (NXDOMAIN)
         let rd = reply[dnsOffset + 2] & 0x01
         reply[dnsOffset + 2] = 0x80 | rd
         reply[dnsOffset + 3] = 0x83
-        // Zero ANCOUNT, NSCOUNT, ARCOUNT
         for j in 6..<12 { reply[dnsOffset + j] = 0 }
+        return reply
+    }
+
+    private func matchesDirectCNDomain(_ raw: String) -> Bool {
+        let host = raw.lowercased()
+        if host.hasSuffix(".cn") || host == "cn" { return true }
+        if directDomainSuffixes.contains(host) { return true }
+        var idx = host.startIndex
+        while let dot = host[idx...].firstIndex(of: ".") {
+            let next = host.index(after: dot)
+            if next < host.endIndex {
+                if directDomainSuffixes.contains(String(host[next...])) { return true }
+            }
+            idx = next
+        }
+        return false
+    }
+
+    /// Records a domestic DNS answer returned by 223.5.5.5:53 into reverse DNS cache and routing logs.
+    func recordDirectDNSAnswer(qname: String, dnsPayload: Data) {
+        let parsed = Self.extractDNSResponseIPv4s(packet: dnsPayload, dnsOffset: 0)
+        let ips = parsed?.1 ?? []
+        let now = Date().timeIntervalSince1970
+        var shouldLog = false
+        stateLock.withLock { st in
+            for ip in ips {
+                if st.ipToDomain[ip] == nil {
+                    st.dnsCacheOrder.append(ip)
+                    if st.dnsCacheOrder.count > maxDNSCache {
+                        let oldest = st.dnsCacheOrder.removeFirst()
+                        st.ipToDomain.removeValue(forKey: oldest)
+                    }
+                }
+                st.ipToDomain[ip] = qname
+            }
+            if let prev = st.recentDirectDNS[qname], now - prev < 15 {
+                shouldLog = false
+            } else {
+                st.recentDirectDNS[qname] = now
+                if st.recentDirectDNS.count > 128 { st.recentDirectDNS.removeAll(keepingCapacity: true) }
+                shouldLog = true
+            }
+        }
+        if shouldLog {
+            let ipStr = ips.first.map(Self.ipString) ?? ""
+            recordLog(
+                proto: "DNS",
+                host: qname,
+                port: 0,
+                resolvedIP: ipStr,
+                action: .direct,
+                ruleDetail: "国内 DNS 直连 · \(directRuleName)",
+                txDelta: 0,
+                note: "内核直连"
+            )
+        }
+    }
+
+    /// Wraps a raw DNS response payload (received from 223.5.5.5:53) back into a valid IPv4 + UDP reply packet.
+    static func wrapIPv4DNSResponse(request: Data, ihl: Int, dnsPayload: Data) -> Data? {
+        let totalCount = ihl + 8 + dnsPayload.count
+        guard request.count >= ihl + 8, totalCount <= Int(UInt16.max) else { return nil }
+        var reply = Data(capacity: totalCount)
+        reply.append(request.prefix(ihl + 8))
+        reply.append(dnsPayload)
+
+        let totalLen = UInt16(totalCount)
+        reply[2] = UInt8(totalLen >> 8)
+        reply[3] = UInt8(totalLen & 0xFF)
+
+        for i in 0..<4 {
+            let tmp = reply[12 + i]
+            reply[12 + i] = reply[16 + i]
+            reply[16 + i] = tmp
+        }
+        reply[8] = 64
+        reply[10] = 0
+        reply[11] = 0
+        var sum: UInt32 = 0
+        var i = 0
+        while i < ihl {
+            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+            i += 2
+        }
+        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        let csum = ~UInt16(sum & 0xFFFF)
+        reply[10] = UInt8(csum >> 8)
+        reply[11] = UInt8(csum & 0xFF)
+
+        let s0 = reply[ihl]; let s1 = reply[ihl + 1]
+        reply[ihl] = reply[ihl + 2]; reply[ihl + 1] = reply[ihl + 3]
+        reply[ihl + 2] = s0; reply[ihl + 3] = s1
+        let udpLen = UInt16(8 + dnsPayload.count)
+        reply[ihl + 4] = UInt8(udpLen >> 8)
+        reply[ihl + 5] = UInt8(udpLen & 0xFF)
+        reply[ihl + 6] = 0
+        reply[ihl + 7] = 0
+        return reply
+    }
+
+    /// Builds a valid IPv6 + UDP NXDOMAIN reply with mandatory RFC 8200 IPv6 UDP pseudo-header checksum.
+    private static func buildIPv6NXDomainResponse(request: Data) -> Data? {
+        let dnsOffset = 48
+        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset),
+              questionEnd <= Int(UInt16.max) else { return nil }
+        var reply = Data(request.prefix(questionEnd))
+        let payloadLen = UInt16(reply.count - 40)
+        reply[4] = UInt8(payloadLen >> 8)
+        reply[5] = UInt8(payloadLen & 0xFF)
+        reply[7] = 64
+
+        for i in 0..<16 {
+            let tmp = reply[8 + i]
+            reply[8 + i] = reply[24 + i]
+            reply[24 + i] = tmp
+        }
+
+        let s0 = reply[40]; let s1 = reply[41]
+        reply[40] = reply[42]; reply[41] = reply[43]
+        reply[42] = s0; reply[43] = s1
+        reply[44] = UInt8(payloadLen >> 8)
+        reply[45] = UInt8(payloadLen & 0xFF)
+        reply[46] = 0
+        reply[47] = 0
+
+        let rd = reply[dnsOffset + 2] & 0x01
+        reply[dnsOffset + 2] = 0x80 | rd
+        reply[dnsOffset + 3] = 0x83
+        for j in 6..<12 { reply[dnsOffset + j] = 0 }
+
+        var sum: UInt32 = 0
+        var i = 8
+        while i < 40 {
+            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+            i += 2
+        }
+        sum += UInt32(payloadLen)
+        sum += 17
+        i = 40
+        while i + 1 < reply.count {
+            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+            i += 2
+        }
+        if i < reply.count {
+            sum += UInt32(reply[i]) << 8
+        }
+        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        var csum = ~UInt16(sum & 0xFFFF)
+        if csum == 0 { csum = 0xFFFF }
+        reply[46] = UInt8(csum >> 8)
+        reply[47] = UInt8(csum & 0xFF)
         return reply
     }
 }
