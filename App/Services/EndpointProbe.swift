@@ -175,7 +175,8 @@ enum EndpointProbe {
         let reserved = try nodes.map { _ in try ProbePort() }
         let ports = reserved.map(\.number)
         let content = try WARPConfiguration.render(endpoints: nodes, selected: nodes[0], account: account, tunnel: false,
-            family: settings.addressFamily, settings: settings, probePorts: ports, coarse: coarse)
+            family: settings.addressFamily, settings: settings, probePorts: ports, coarse: coarse,
+            interfaceName: platform.activeInterfaceName)
         var error: NSError?
         guard let service = ClashNewService(platform, &error) else { throw error ?? WARPError.message("测速内核创建失败") }
         defer { try? service.close() }

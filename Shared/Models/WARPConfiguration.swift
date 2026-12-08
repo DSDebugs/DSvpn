@@ -133,7 +133,7 @@ enum WARPConfiguration {
 
     static func render(endpoints: [WARPEndpoint], selected: WARPEndpoint, account: WARPAccount, tunnel: Bool,
         family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, probePorts: [UInt16] = [], coarse: Bool = false,
-        routing: RoutingSnapshot? = nil, routingDownloadPort: UInt16? = nil) throws -> String {
+        routing: RoutingSnapshot? = nil, routingDownloadPort: UInt16? = nil, interfaceName: String? = nil) throws -> String {
         var configuration = try (settings ?? UserSettings()).validated()
         configuration.addressFamily = family
         configuration.tunnelProtocol = selected.kind
@@ -162,7 +162,7 @@ enum WARPConfiguration {
             "authentication": [], "skip-auth-prefixes": [],
             "external-controller": tunnel ? "" : "127.0.0.1:0",
             "secret": UUID().uuidString,
-            "find-process-mode": "off", "geo-auto-update": false, "tcp-concurrent": false, "keep-alive-idle": 15, "keep-alive-interval": 15,
+            "find-process-mode": "off", "geo-auto-update": false, "tcp-concurrent": false, "unified-delay": true, "keep-alive-idle": 15, "keep-alive-interval": 15,
             "profile": ["store-selected": false, "store-fake-ip": tunnel],
             "dns": ["enable": true, "ipv6": ipv6, "cache-max-size": tunnel ? 256 : 1024, "enhanced-mode": configuration.doNotSetDNS ? "redir-host" : "fake-ip",
                     "fake-ip-range": "198.18.0.1/16",
@@ -196,6 +196,9 @@ enum WARPConfiguration {
             for i in proxies.indices where (proxies[i]["name"] as? String).map(targets.contains) == true {
                 proxies[i]["remote-dns-resolve"] = true
                 proxies[i]["dns"] = [servers.first ?? "1.1.1.1"]
+                if let iface = interfaceName, !iface.isEmpty {
+                    proxies[i]["interface-name"] = iface
+                }
             }
             config["proxies"] = proxies
             config["listeners"] = zip(probePorts, endpoints).enumerated().map { i, pair -> [String: Any] in

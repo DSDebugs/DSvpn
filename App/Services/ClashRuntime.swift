@@ -36,6 +36,12 @@ final class CorePlatform: NSObject, ClashPlatformInterfaceProtocol {
         }
     }
 
+    var activeInterfaceName: String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let name = path?.interfaceName, !name.isEmpty else { return nil }
+        return name
+    }
+
     func shutdown() { monitor.cancel(); lock.lock(); listener = nil; lock.unlock() }
 
     private func publish(_ path: PhysicalPathSnapshot, to listener: (any ClashInterfaceUpdateListenerProtocol)?) {
@@ -80,8 +86,26 @@ final class CorePlatform: NSObject, ClashPlatformInterfaceProtocol {
         })
     }
     func tunFailed(_ reason: String?) { failure?(reason ?? "内核 TUN 故障") }
+    private static let suppressedProbeNoise: [String] = [
+        "use of closed network connection",
+        "Mihomo shutting down",
+        "[Apple] deviation ",
+        "[Apple] deviations published",
+        "Start initial configuration in progress",
+        "Geodata Loader mode:",
+        "Geosite Matcher implementation:",
+        "Initial configuration complete",
+        "[Memory] threshold monitor armed",
+        "[mem] before ",
+        "[mem] after ",
+        "outbound released its idle session"
+    ]
+
     func writeLog(_ message: String?) {
         guard let message else { return }
+        if !isExtension && Self.suppressedProbeNoise.contains(where: { message.contains($0) }) {
+            return
+        }
         Diagnostics.record(message, process: process)
     }
 }

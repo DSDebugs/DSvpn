@@ -5,13 +5,18 @@ import NetworkExtension
 import os
 
 /// Pure L3 WireGuard / AmneziaWG tunnel powered by Rust BoringTun + Apple NWUDPSession.
-/// Bypasses Go and gVisor completely so PacketTunnel RSS stays ~3-9 MiB at full line rate.
+/// Bypasses Go and gVisor completely so PacketTunnel RSS stays ~3-15 MiB even under sustained 500MB+ downloads.
 final class NativeL3Tunnel: @unchecked Sendable {
     struct TrafficSnapshot: Equatable {
         let rxBytes: UInt64
         let txBytes: UInt64
         let packetsFromSystem: UInt64
         let packetsToSystem: UInt64
+    }
+
+    private struct RXQueueState {
+        var batches: [[Data]] = []
+        var scheduled = false
     }
 
     private weak var provider: NEPacketTunnelProvider?
@@ -36,8 +41,15 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var pendingDirectDNS: [UInt16: (request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
     private let filterLock = OSAllocatedUnfairLock<L3PacketFilterRuntime?>(initialState: nil)
     private let hadWriteErrors = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private let rxQueueLock = OSAllocatedUnfairLock<RXQueueState>(initialState: RXQueueState())
+    private let inFlightWrites = OSAllocatedUnfairLock<Int>(initialState: 0)
 
     private static let writeErrorReconnectThreshold = 5
+    private static let maxPendingRXBatches = 16
+    private static let maxRXBatchesPerSlice = 2
+    private static let maxInFlightWrites = 32
+    private static let protoV4 = NSNumber(value: AF_INET)
+    private static let protoV6 = NSNumber(value: AF_INET6)
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
     private static let awgI1Suffix: [UInt8] = [
@@ -93,6 +105,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         queue.sync {
             self.sessionStateObs?.invalidate(); self.sessionStateObs = nil
             self.betterPathObs?.invalidate(); self.betterPathObs = nil
+            self.resetFlowBuffersLocked()
             if let old = self.handle {
                 dsvpn_l3_free(old)
                 self.handle = nil
@@ -152,6 +165,14 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
     }
 
+    private func resetFlowBuffersLocked() {
+        rxQueueLock.withLock {
+            $0.batches.removeAll(keepingCapacity: true)
+            $0.scheduled = false
+        }
+        inFlightWrites.withLock { $0 = 0 }
+    }
+
     private func attachSessionObserversLocked(_ session: NWUDPSession) {
         sessionStateObs?.invalidate()
         betterPathObs?.invalidate()
@@ -190,6 +211,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
         sessionStateObs?.invalidate(); sessionStateObs = nil
         betterPathObs?.invalidate(); betterPathObs = nil
+        resetFlowBuffersLocked()
         if let old = handle {
             dsvpn_l3_free(old)
             handle = nil
@@ -260,6 +282,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private func teardownLocked() {
         sessionStateObs?.invalidate(); sessionStateObs = nil
         betterPathObs?.invalidate(); betterPathObs = nil
+        resetFlowBuffersLocked()
         consecutiveWriteErrors = 0
         sentReadyHandshake = false
         timer?.cancel()
@@ -281,17 +304,26 @@ final class NativeL3Tunnel: @unchecked Sendable {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
         t.setEventHandler { [weak self] in
-            guard let self, self.running, let handle = self.handle, let session = self.udpSession else { return }
-            let cap = self.scratchOut.count
-            let res = self.scratchOut.withUnsafeMutableBufferPointer { buf in
-                dsvpn_l3_tick(handle, buf.baseAddress, cap)
-            }
-            if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
-                let datagram = Data(self.scratchOut.prefix(res.len))
-                self.sendNetworkDatagrams([datagram], via: session)
-            }
-            if !self.pendingDirectDNS.isEmpty {
-                self.flushExpiredDirectDNSLocked(handle: handle, session: session)
+            autoreleasepool {
+                guard let self, self.running, let handle = self.handle, let session = self.udpSession else { return }
+                let cap = self.scratchOut.count
+                var controlPackets: [Data] = []
+                for _ in 0..<8 {
+                    let res = self.scratchOut.withUnsafeMutableBufferPointer { buf in
+                        dsvpn_l3_tick(handle, buf.baseAddress, cap)
+                    }
+                    if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
+                        controlPackets.append(Data(self.scratchOut.prefix(res.len)))
+                    } else {
+                        break
+                    }
+                }
+                if !controlPackets.isEmpty {
+                    self.sendNetworkDatagrams(controlPackets, via: session)
+                }
+                if !self.pendingDirectDNS.isEmpty {
+                    self.flushExpiredDirectDNSLocked(handle: handle, session: session)
+                }
             }
         }
         t.resume()
@@ -318,66 +350,68 @@ final class NativeL3Tunnel: @unchecked Sendable {
         provider.packetFlow.readPackets { [weak self] packets, _ in
             guard let self else { return }
             self.queue.async {
-                self.readingFromFlow = false
-                guard self.running, let handle = self.handle, let session = self.udpSession else { return }
-                var outgoing: [Data] = []
-                outgoing.reserveCapacity(packets.count)
-                var localReplies: [Data] = []
-                var localProtocols: [NSNumber] = []
-                var txBytes: UInt64 = 0
-                let cap = self.scratchOut.count
-                let filter = self.filterLock.withLock { $0 }
+                autoreleasepool {
+                    self.readingFromFlow = false
+                    guard self.running, let handle = self.handle, let session = self.udpSession else { return }
+                    var outgoing: [Data] = []
+                    outgoing.reserveCapacity(packets.count)
+                    var localReplies: [Data] = []
+                    var localProtocols: [NSNumber] = []
+                    var txBytes: UInt64 = 0
+                    let cap = self.scratchOut.count
+                    let filter = self.filterLock.withLock { $0 }
 
-                for packet in packets {
-                    guard !packet.isEmpty else { continue }
-                    if let filter {
-                        switch filter.evaluateOutbound(packet) {
-                        case .allow:
-                            break
-                        case .drop:
-                            continue
-                        case .localReply(let reply, let af):
-                            localReplies.append(reply)
-                            localProtocols.append(NSNumber(value: af))
-                            continue
-                        case .directDNS(let qname, let origPacket, let ihl):
-                            self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
-                            continue
+                    for packet in packets {
+                        guard !packet.isEmpty else { continue }
+                        if let filter {
+                            switch filter.evaluateOutbound(packet) {
+                            case .allow:
+                                break
+                            case .drop:
+                                continue
+                            case .localReply(let reply, let af):
+                                localReplies.append(reply)
+                                localProtocols.append(af == AF_INET6 ? Self.protoV6 : Self.protoV4)
+                                continue
+                            case .directDNS(let qname, let origPacket, let ihl):
+                                self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
+                                continue
+                            }
+                        }
+                        txBytes &+= UInt64(packet.count)
+                        let res = packet.withUnsafeBytes { srcBuf -> DSVPNL3Result in
+                            guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else {
+                                return DSVPNL3Result(action: DSVPN_L3_ERR, len: 0)
+                            }
+                            return self.scratchOut.withUnsafeMutableBufferPointer { dstBuf in
+                                dsvpn_l3_encapsulate(handle, srcBase, packet.count, dstBuf.baseAddress, cap)
+                            }
+                        }
+                        if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
+                            outgoing.append(Data(self.scratchOut.prefix(res.len)))
                         }
                     }
-                    txBytes &+= UInt64(packet.count)
-                    let res = packet.withUnsafeBytes { srcBuf -> DSVPNL3Result in
-                        guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else {
-                            return DSVPNL3Result(action: DSVPN_L3_ERR, len: 0)
-                        }
-                        return self.scratchOut.withUnsafeMutableBufferPointer { dstBuf in
-                            dsvpn_l3_encapsulate(handle, srcBase, packet.count, dstBuf.baseAddress, cap)
-                        }
-                    }
-                    if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
-                        outgoing.append(Data(self.scratchOut.prefix(res.len)))
-                    }
-                }
 
-                if !localReplies.isEmpty, let provider = self.provider {
-                    provider.packetFlow.writePackets(localReplies, withProtocols: localProtocols)
-                }
-                if txBytes > 0 {
-                    let pktCount = UInt64(packets.count)
-                    self.statsLock.withLock {
-                        $0.tx &+= txBytes
-                        $0.pIn &+= pktCount
+                    if !localReplies.isEmpty, let provider = self.provider {
+                        provider.packetFlow.writePackets(localReplies, withProtocols: localProtocols)
                     }
+                    if txBytes > 0 {
+                        let pktCount = UInt64(packets.count)
+                        self.statsLock.withLock {
+                            $0.tx &+= txBytes
+                            $0.pIn &+= pktCount
+                        }
+                    }
+                    if !outgoing.isEmpty {
+                        self.sendNetworkDatagrams(outgoing, via: session)
+                    }
+                    self.startFlowReadLoopLocked()
                 }
-                if !outgoing.isEmpty {
-                    self.sendNetworkDatagrams(outgoing, via: session)
-                }
-                self.startFlowReadLoopLocked()
             }
         }
     }
 
-    // MARK: - Inbound: NWUDPSession -> BoringTun -> NEPacketTunnelFlow
+    // MARK: - Inbound: NWUDPSession -> Non-blocking Bounded Buffer -> BoringTun -> NEPacketTunnelFlow
 
     private func attachUDPReadHandler(_ session: NWUDPSession) {
         session.setReadHandler({ [weak self] datagrams, error in
@@ -387,17 +421,70 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 return
             }
             guard let datagrams, !datagrams.isEmpty else { return }
-            self.queue.async {
-                guard self.running, self.udpSession === session, let handle = self.handle, let provider = self.provider else { return }
-                var toTunnelPackets: [Data] = []
-                var toTunnelProtocols: [NSNumber] = []
-                var toNetwork: [Data] = []
-                var rxBytes: UInt64 = 0
-                toTunnelPackets.reserveCapacity(datagrams.count)
-                toTunnelProtocols.reserveCapacity(datagrams.count)
-                let cap = self.scratchOut.count
 
-                for datagram in datagrams {
+            // Non-blocking bounded enqueue: never blocks Network.framework's callback thread (zero AB-BA deadlock),
+            // caps RX memory under ~1.3 MB, and lets TCP congestion control pace naturally via tail-drop.
+            let shouldSchedule: Bool = self.rxQueueLock.withLock { st in
+                if st.batches.count >= Self.maxPendingRXBatches {
+                    return false
+                }
+                st.batches.append(datagrams)
+                if st.scheduled { return false }
+                st.scheduled = true
+                return true
+            }
+            if shouldSchedule {
+                self.queue.async { [weak self] in
+                    self?.drainRXSliceLocked(for: session)
+                }
+            }
+        }, maxDatagrams: 64)
+    }
+
+    /// Processes at most `maxRXBatchesPerSlice` RX batches per turn then yields `self.queue` so
+    /// outbound TCP ACKs and WireGuard 120s rekey timer ticks can never be starved by heavy downloads.
+    private func drainRXSliceLocked(for session: NWUDPSession) {
+        var hasMore = false
+        autoreleasepool {
+            guard self.running, self.udpSession === session, let handle = self.handle, let provider = self.provider else {
+                self.rxQueueLock.withLock {
+                    $0.batches.removeAll(keepingCapacity: true)
+                    $0.scheduled = false
+                }
+                return
+            }
+
+            let slice: [[Data]] = self.rxQueueLock.withLock { st in
+                let take = min(Self.maxRXBatchesPerSlice, st.batches.count)
+                guard take > 0 else {
+                    st.scheduled = false
+                    return []
+                }
+                let extracted = Array(st.batches.prefix(take))
+                st.batches.removeFirst(take)
+                if st.batches.isEmpty {
+                    st.scheduled = false
+                    hasMore = false
+                } else {
+                    hasMore = true
+                }
+                return extracted
+            }
+            guard !slice.isEmpty else { return }
+
+            let totalDatagrams = slice.reduce(0) { $0 + $1.count }
+            var toTunnelPackets: [Data] = []
+            var toTunnelProtocols: [NSNumber] = []
+            var toNetwork: [Data] = []
+            var rxBytes: UInt64 = 0
+            toTunnelPackets.reserveCapacity(totalDatagrams)
+            toTunnelProtocols.reserveCapacity(totalDatagrams)
+            let cap = self.scratchOut.count
+            // Hoist filterLock once per slice (64x fewer lock acquisitions under sustained download).
+            let filter = self.filterLock.withLock { $0 }
+
+            for batch in slice {
+                for datagram in batch {
                     guard !datagram.isEmpty else { continue }
                     var res = datagram.withUnsafeBytes { srcBuf -> DSVPNL3Result in
                         guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else {
@@ -415,16 +502,16 @@ final class NativeL3Tunnel: @unchecked Sendable {
                         case DSVPN_L3_WRITE_TO_TUNNEL_V4:
                             if res.len > 0 {
                                 let pkt = Data(self.scratchOut.prefix(res.len))
-                                self.filterLock.withLock { $0 }?.observeInbound(pkt)
+                                filter?.observeInbound(pkt)
                                 toTunnelPackets.append(pkt)
-                                toTunnelProtocols.append(NSNumber(value: AF_INET))
+                                toTunnelProtocols.append(Self.protoV4)
                                 rxBytes &+= UInt64(res.len)
                             }
                             drainGuard = 64
                         case DSVPN_L3_WRITE_TO_TUNNEL_V6:
                             if res.len > 0 {
                                 toTunnelPackets.append(Data(self.scratchOut.prefix(res.len)))
-                                toTunnelProtocols.append(NSNumber(value: AF_INET6))
+                                toTunnelProtocols.append(Self.protoV6)
                                 rxBytes &+= UInt64(res.len)
                             }
                             drainGuard = 64
@@ -441,25 +528,46 @@ final class NativeL3Tunnel: @unchecked Sendable {
                         }
                     }
                 }
-
-                if !toNetwork.isEmpty {
-                    self.sendNetworkDatagrams(toNetwork, via: session)
-                }
-                if !toTunnelPackets.isEmpty {
-                    let pktCount = UInt64(toTunnelPackets.count)
-                    self.statsLock.withLock {
-                        $0.rx &+= rxBytes
-                        $0.pOut &+= pktCount
-                    }
-                    provider.packetFlow.writePackets(toTunnelPackets, withProtocols: toTunnelProtocols)
-                }
             }
-        }, maxDatagrams: 64)
+
+            if !toNetwork.isEmpty {
+                self.sendNetworkDatagrams(toNetwork, via: session)
+            }
+            if !toTunnelPackets.isEmpty {
+                let pktCount = UInt64(toTunnelPackets.count)
+                self.statsLock.withLock {
+                    $0.rx &+= rxBytes
+                    $0.pOut &+= pktCount
+                }
+                provider.packetFlow.writePackets(toTunnelPackets, withProtocols: toTunnelProtocols)
+            }
+        }
+
+        if hasMore {
+            self.queue.async { [weak self] in
+                self?.drainRXSliceLocked(for: session)
+            }
+        }
     }
 
     // MARK: - AmneziaWG Handshake Obfuscation & UDP Send
 
     private func sendNetworkDatagrams(_ datagrams: [Data], via session: NWUDPSession) {
+        // Always allow WireGuard control packets (Handshake Initiation=1, Response=2, Cookie=3) through,
+        // and apply an in-flight write cap only to pure bulk data batches to prevent unbounded completion closures.
+        let containsControl = datagrams.contains { pkt in
+            guard let first = pkt.first else { return false }
+            return first == 1 || first == 2 || first == 3
+        }
+        let allowed: Bool = inFlightWrites.withLock { count in
+            if !containsControl && count >= Self.maxInFlightWrites {
+                return false
+            }
+            count += 1
+            return true
+        }
+        guard allowed else { return }
+
         let payload: [Data]
         if currentKind != .awg {
             payload = datagrams
@@ -481,6 +589,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
         session.writeMultipleDatagrams(payload) { [weak self] error in
             guard let self else { return }
+            self.inFlightWrites.withLock { count in
+                if count > 0 { count -= 1 }
+            }
             if let error {
                 self.hadWriteErrors.withLock { $0 = true }
                 self.queue.async {
@@ -543,22 +654,24 @@ final class NativeL3Tunnel: @unchecked Sendable {
         dns.setReadHandler({ [weak self] datagrams, error in
             guard let self, error == nil, let datagrams, !datagrams.isEmpty else { return }
             self.queue.async {
-                guard self.running, self.directDNSSession === dns, let provider = self.provider else { return }
-                var replies: [Data] = []
-                var protos: [NSNumber] = []
-                let filter = self.filterLock.withLock { $0 }
-                for dgram in datagrams {
-                    guard dgram.count >= 12 else { continue }
-                    let txID = (UInt16(dgram[0]) << 8) | UInt16(dgram[1])
-                    guard let pending = self.pendingDirectDNS.removeValue(forKey: txID) else { continue }
-                    if let reply = L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: dgram) {
-                        filter?.recordDirectDNSAnswer(qname: pending.qname, dnsPayload: dgram)
-                        replies.append(reply)
-                        protos.append(NSNumber(value: AF_INET))
+                autoreleasepool {
+                    guard self.running, self.directDNSSession === dns, let provider = self.provider else { return }
+                    var replies: [Data] = []
+                    var protos: [NSNumber] = []
+                    let filter = self.filterLock.withLock { $0 }
+                    for dgram in datagrams {
+                        guard dgram.count >= 12 else { continue }
+                        let txID = (UInt16(dgram[0]) << 8) | UInt16(dgram[1])
+                        guard let pending = self.pendingDirectDNS.removeValue(forKey: txID) else { continue }
+                        if let reply = L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: dgram) {
+                            filter?.recordDirectDNSAnswer(qname: pending.qname, dnsPayload: dgram)
+                            replies.append(reply)
+                            protos.append(Self.protoV4)
+                        }
                     }
-                }
-                if !replies.isEmpty {
-                    provider.packetFlow.writePackets(replies, withProtocols: protos)
+                    if !replies.isEmpty {
+                        provider.packetFlow.writePackets(replies, withProtocols: protos)
+                    }
                 }
             }
         }, maxDatagrams: 32)

@@ -364,7 +364,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             lastFlushedLogVersion = nativeL3.routingLogVersion()
         }
         if let snap = nativeL3?.snapshot() {
-            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B", process: "tunnel")
+            let rssMB = Self.processMemoryFootprint() / 1_048_576
+            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB", process: "tunnel")
         }
         nativeL3?.stop()
         nativeL3 = nil
