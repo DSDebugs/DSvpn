@@ -2016,9 +2016,9 @@ extension VPNModel {
 
     func fetchSplitRuleLogs() async -> SplitRuleLogSnapshot? {
         guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected else { return nil }
-        guard let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 3) {
+        guard let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 3, using: {
             try session.sendProviderMessage($0, responseHandler: $1)
-        } else { return nil }
+        }) else { return nil }
         return try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data)
     }
 
