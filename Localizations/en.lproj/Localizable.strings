@@ -433,3 +433,4 @@
 "连接 VPN 后将自动记录代理、直连与广告拦截命中明细。" = "Connect VPN to record proxy, direct, and ad-block rule matches in real time.";
 "尝试清空搜索词或切换筛选条件。" = "Try clearing your search text or switching filters.";
 "浏览网页或打开应用后，分流命中记录会实时显示在这里。" = "Browse or open apps to see live routing matches here.";
+"分流已就绪" = "Split Routing Ready";

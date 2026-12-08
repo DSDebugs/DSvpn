@@ -22,6 +22,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastPathStatus: NWPathStatus = .invalid
     private var lastPathExpensive: Bool?
     private var trafficFlushTimer: DispatchSourceTimer?
+    private var maintenanceTimer: DispatchSourceTimer?
+    private var maintenanceTickCount: UInt64 = 0
+    private var lastFlushedLogVersion: UInt64 = 0
+    private var lastLogFlushUptime: TimeInterval = 0
+    private var lastClearToken: String?
+    private var lastCompiledModDate: Date?
+    private var lastSettingsModDate: Date?
+    private var isSleeping = false
 
     private static func processMemoryFootprint() -> UInt64 {
         var info = task_vm_info_data_t()
@@ -61,7 +69,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 Diagnostics.record("start build=\(buildNum) endpoint=\(endpoint.id) engine=native-l3", process: "tunnel")
 
                 let mtu = preferences.effectiveMTU
-                let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu, preferences: preferences)
+                let compiled = preferences.routing.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
+                let settings = try TunnelNetworkSettings.makeNativeL3(
+                    endpoint: endpoint,
+                    account: account,
+                    mtu: mtu,
+                    preferences: preferences,
+                    preloadedCompiled: compiled
+                )
                 try applyNetworkSettings(settings)
                 appliedMTU = mtu
                 tunOpenCount += 1
@@ -69,11 +84,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 lastFlushedSessionBytes = 0
                 cachedTrafficStats = TrafficStatsStore.shared.load()
                 hasUnpersistedTrafficBytes = false
+                lastFlushedLogVersion = 0
+                lastLogFlushUptime = 0
+                TunnelSwitchCommandStore.shared.clearAll()
+                lastClearToken = SplitRuleLogStore.shared.readClearToken()
+                lastCompiledModDate = SplitRuleLogStore.shared.compiledModDate()
+                lastSettingsModDate = SplitRuleLogStore.shared.settingsModDate()
+                isSleeping = false
                 let engine = NativeL3Tunnel(provider: self)
-                engine.reloadPacketFilter(splitMode: preferences.routing.mode == .split)
+                engine.reloadPacketFilter(splitMode: preferences.routing.mode == .split, preloadedCompiled: compiled)
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
                 startTrafficFlushTimer()
+                startMaintenanceTimer()
                 lastPathStatus = self.defaultPath?.status ?? .satisfied
                 lastPathExpensive = self.defaultPath?.isExpensive
                 defaultPathObs?.invalidate()
@@ -99,7 +122,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
                 state.routingRevision = preferences.routing.mode == .split
-                    ? (SplitRuleStore.shared.loadCompiled()?.revision ?? CompiledPacketFilter.defaultRevision)
+                    ? (compiled?.revision ?? CompiledPacketFilter.defaultRevision)
                     : nil
                 try runtimeStore.save(state)
                 runtimeState = state
@@ -124,6 +147,120 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         timer.resume()
         trafficFlushTimer = timer
+    }
+
+    private func startMaintenanceTimer() {
+        maintenanceTimer?.cancel()
+        maintenanceTickCount = 0
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.runMaintenanceTick()
+        }
+        timer.resume()
+        maintenanceTimer = timer
+    }
+
+    private func runMaintenanceTick() {
+        guard !isSleeping, let nativeL3 else { return }
+        maintenanceTickCount &+= 1
+
+        // 0. Process pending App Group hot-switch requests (every 500ms for snappy self-signed hot-switching)
+        if let req = TunnelSwitchCommandStore.shared.loadRequest() {
+            TunnelSwitchCommandStore.shared.removeRequest(id: req.id)
+            let reply: TunnelSwitchReply
+            do {
+                let state = try switchNode(req)
+                reply = TunnelSwitchReply(requestID: req.id, success: true, state: state, error: nil)
+            } catch {
+                let fatal = (error as? TunnelSwitchFailure)?.restored == false
+                reply = TunnelSwitchReply(requestID: req.id, success: false, state: fatal ? nil : runtimeState, error: error.localizedDescription)
+                Diagnostics.record("file hot switch failed restored=\(!fatal): \(error.localizedDescription)", process: "tunnel")
+                if fatal { cancelTunnelWithError(error) }
+            }
+            TunnelSwitchCommandStore.shared.writeReply(reply)
+        }
+
+        // Run log flush & routing watcher at 1.5s / 3s cadence
+        guard maintenanceTickCount % 3 == 0 else { return }
+
+        // 1. Honor cross-process clear token before flushing logs
+        let currentToken = SplitRuleLogStore.shared.readClearToken()
+        if currentToken != lastClearToken {
+            lastClearToken = currentToken
+            nativeL3.clearRoutingLogs()
+            lastFlushedLogVersion = nativeL3.routingLogVersion()
+            SplitRuleLogStore.shared.saveSnapshot(.empty)
+        } else {
+            // 2. Dual-rate dirty log flush (1.5s when SplitRuleLogView is active, 15s in background)
+            let ver = nativeL3.routingLogVersion()
+            if ver != lastFlushedLogVersion {
+                let now = ProcessInfo.processInfo.systemUptime
+                let minInterval: TimeInterval = SplitRuleLogStore.shared.isViewerActive() ? 1.2 : 15.0
+                if now - lastLogFlushUptime >= minInterval {
+                    let snapshot = nativeL3.routingLogSnapshot()
+                    SplitRuleLogStore.shared.saveSnapshot(snapshot)
+                    lastFlushedLogVersion = ver
+                    lastLogFlushUptime = now
+                }
+            }
+        }
+
+        // 3. Every 3s (every 2nd tick), lightweight stat()-only check for split rules or mode updates
+        if maintenanceTickCount % 6 == 0 {
+            checkAndApplyExternalRoutingChanges()
+        }
+    }
+
+    private func checkAndApplyExternalRoutingChanges() {
+        guard let current = runtimeState, let endpoint = selected, let nativeL3 else { return }
+        let compiledMod = SplitRuleLogStore.shared.compiledModDate()
+        let settingsMod = SplitRuleLogStore.shared.settingsModDate()
+        guard compiledMod != lastCompiledModDate || settingsMod != lastSettingsModDate else { return }
+        lastCompiledModDate = compiledMod
+        lastSettingsModDate = settingsMod
+
+        let latestSettings = try? UserSettings.load()
+        let desiredRouting = latestSettings?.routing ?? preferences.routing
+        let compiled = desiredRouting.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
+        let desiredRevision: String? = desiredRouting.mode == .split
+            ? (compiled?.revision ?? CompiledPacketFilter.defaultRevision)
+            : nil
+
+        guard desiredRouting != preferences.routing || desiredRevision != current.routingRevision else { return }
+        guard let account = try? KeychainAccountStore().load(endpoint.kind) else { return }
+
+        var updatedPreferences = preferences
+        updatedPreferences.routing = desiredRouting
+        let mtu = appliedMTU ?? updatedPreferences.effectiveMTU
+        do {
+            let newSettings = try TunnelNetworkSettings.makeNativeL3(
+                endpoint: endpoint,
+                account: account,
+                mtu: mtu,
+                preferences: updatedPreferences,
+                preloadedCompiled: compiled
+            )
+            nativeL3.reloadPacketFilter(splitMode: desiredRouting.mode == .split, preloadedCompiled: compiled)
+            try applyNetworkSettings(newSettings)
+            let nextState = ActiveTunnelState(
+                sessionID: current.sessionID,
+                startedAt: current.startedAt,
+                endpoint: current.endpoint,
+                settings: updatedPreferences,
+                automatic: current.automatic,
+                revision: current.revision + 1,
+                lastRequestID: current.lastRequestID,
+                tunOpenCount: current.tunOpenCount,
+                routingRevision: desiredRevision
+            )
+            try? runtimeStore.save(nextState)
+            preferences = updatedPreferences
+            runtimeState = nextState
+            Diagnostics.record("auto-reloaded routing mode=\(desiredRouting.mode.rawValue) rev=\(desiredRevision?.prefix(8) ?? "global")", process: "tunnel")
+        } catch {
+            Diagnostics.record("auto-reload routing failed: \(error.localizedDescription)", process: "tunnel")
+        }
     }
 
     @discardableResult
@@ -172,7 +309,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastPathExpensive = nil
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
+        maintenanceTimer?.cancel()
+        maintenanceTimer = nil
         _ = currentTrafficStats(persist: true)
+        if let nativeL3, nativeL3.routingLogVersion() != lastFlushedLogVersion {
+            SplitRuleLogStore.shared.saveSnapshot(nativeL3.routingLogSnapshot())
+            lastFlushedLogVersion = nativeL3.routingLogVersion()
+        }
         if let snap = nativeL3?.snapshot() {
             Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B", process: "tunnel")
         }
@@ -180,6 +323,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         nativeL3 = nil
         lastFlushedSessionBytes = 0
         hasUnpersistedTrafficBytes = false
+        TunnelSwitchCommandStore.shared.clearAll()
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
         }
@@ -343,13 +487,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func sleep(completionHandler: @escaping () -> Void) {
         queue.async { [self] in
+            isSleeping = true
             _ = currentTrafficStats(persist: true)
+            if let nativeL3, nativeL3.routingLogVersion() != lastFlushedLogVersion {
+                SplitRuleLogStore.shared.saveSnapshot(nativeL3.routingLogSnapshot())
+                lastFlushedLogVersion = nativeL3.routingLogVersion()
+            }
             completionHandler()
         }
     }
     override func wake() {
         Diagnostics.record("device wake", process: "tunnel")
         queue.async { [self] in
+            isSleeping = false
             nativeL3?.reconnectForWake(reason: "wake")
         }
     }

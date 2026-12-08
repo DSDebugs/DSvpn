@@ -169,6 +169,7 @@ struct SplitRuleLogView: View {
             .presentationDragIndicator(.visible)
         }
         .task {
+            snapshot = SplitRuleLogStore.shared.loadSnapshot()
             while !Task.isCancelled {
                 if !paused, model.connected {
                     if let latest = await model.fetchSplitRuleLogs() {

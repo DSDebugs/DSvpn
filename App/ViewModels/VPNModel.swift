@@ -448,15 +448,33 @@ final class VPNModel {
             endpoint: endpoint, automatic: automatic, measurementCacheCreatedAt: measurementCache?.createdAt, routing: routing)
         do {
             let payload = try JSONEncoder().encode(request)
-            let data: Data
-            do {
-                data = try await ProviderMessageClient.send(payload) { try session.sendProviderMessage($0, responseHandler: $1) }
-            } catch {
-                guard session.status == .connected, error.localizedDescription.contains("未返回响应") else { throw error }
-                try await Task.sleep(for: .milliseconds(300))
-                data = try await ProviderMessageClient.send(payload) { try session.sendProviderMessage($0, responseHandler: $1) }
+            let reply: TunnelSwitchReply
+            if let data = try? await ProviderMessageClient.send(payload, timeout: 2.5, using: {
+                try session.sendProviderMessage($0, responseHandler: $1)
+            }), let decoded = try? JSONDecoder().decode(TunnelSwitchReply.self, from: data) {
+                reply = decoded
+            } else {
+                // Fallback to App Group command channel when self-signed IPC returns nil.
+                try TunnelSwitchCommandStore.shared.writeRequest(request)
+                let deadline = ProcessInfo.processInfo.systemUptime + 15
+                var fileReply: TunnelSwitchReply?
+                while ProcessInfo.processInfo.systemUptime < deadline {
+                    try Task.checkCancellation()
+                    if let r = TunnelSwitchCommandStore.shared.loadReply(for: request.id) {
+                        fileReply = r
+                        break
+                    }
+                    guard [.connected, .reasserting].contains(session.status) else {
+                        throw WARPError.message("VPN 已断开。")
+                    }
+                    try await Task.sleep(for: .milliseconds(150))
+                }
+                guard let resolved = fileReply else {
+                    TunnelSwitchCommandStore.shared.removeRequest(id: request.id)
+                    throw WARPError.message("隧道响应超时。")
+                }
+                reply = resolved
             }
-            let reply = try JSONDecoder().decode(TunnelSwitchReply.self, from: data)
             guard reply.requestID == request.id, reply.success, let state = reply.state, request.isConfirmed(by: state) else {
                 throw WARPError.message(LocalizedText(reply.error ?? "无法确认热切换结果。"))
             }
@@ -744,91 +762,56 @@ final class VPNModel {
             defer {
                 testingNodeIDs.removeAll(); measuring = false; measurementOrigin = nil; measurementTask = nil
                 endBackgroundExecution()
-                verifyRestoredTunnel()
             }
             do {
-                if let liveSession {
-                    for (index, result) in cached.results.enumerated() {
-                        try Task.checkCancellation()
-                        guard systemConnected, runtimeState?.sessionID == liveSession, !stoppingConnection else {
-                            throw WARPError.message("VPN 已断开，测试已停止。")
-                        }
-                        let endpoint = result.endpoint
-                        testingNodeIDs = [endpoint.id]
-                        message = "延迟测试 · \(index + 1)/\(cached.results.count) · \(nodeName(endpoint))"
-                        var delay = -1
-                        var observedLocation: ConnectionLocation?
-                        do {
-                            if selected != endpoint {
-                                clearConnectionVerification()
-                                acceptRuntime(try await hotSwitch(to: endpoint, automatic: original.automatic, measurementCache: cached))
-                            }
-                            let trace = try await verifyCurrentTunnel()
-                            delay = trace.milliseconds
-                            observedLocation = trace.location
-                            markConnected(trace)
-                        } catch {
-                            try Task.checkCancellation()
-                            clearConnectionVerification()
-                            Diagnostics.record("cached latency \(endpoint.id) failed: \(error.localizedDescription)", process: "app")
-                        }
-                        try recordLatency(endpoint: endpoint, delay: delay, location: observedLocation, cache: cached)
-                    }
-                } else {
-                    try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
-                        started: { wave in await self.showLatencyWave(wave) },
-                        measured: { endpoint, delay, location in try await self.recordLatency(endpoint: endpoint, delay: delay, location: location, cache: cached) })
-                }
+                // Always run concurrent bypass measurement over the physical interface so an active VPN tunnel
+                // is never interrupted or torn down while refreshing node latencies.
+                try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
+                    started: { wave in await self.showLatencyWave(wave) },
+                    measured: { endpoint, delay, location in try await self.recordLatency(endpoint: endpoint, delay: delay, location: location, cache: cached) })
                 message = "延迟测试完成"
             } catch {
                 message = Task.isCancelled ? "测试已停止" : LocalizedText(error.localizedDescription)
                 Diagnostics.record("cached latency stopped: \(error.localizedDescription)", process: "app")
             }
-            if let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
-                // Wait for the cancelled measurement to finish before restoring or switching to a lower-latency route.
-                let restore = Task { @MainActor in
-                    let targetEndpoint: WARPEndpoint
-                    let targetAutomatic = original.automatic
-                    if switchIfLower {
-                        let baselineMS: Int? = {
-                            if let m = self.measurements[original.endpoint.id]?.latencyMS, m > 0 { return m }
-                            if let med = cached.results.first(where: { $0.endpoint == original.endpoint })?.median, med > 0 { return Int(med) }
-                            return nil
-                        }()
-                        let bestCandidate: (endpoint: WARPEndpoint, delay: Int)? = cached.results.compactMap { res in
-                            guard let ms = self.measurements[res.endpoint.id]?.latencyMS, ms > 0 else { return nil }
-                            return (res.endpoint, ms)
-                        }.min(by: { $0.delay < $1.delay })
+            if let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection, switchIfLower {
+                let baselineMS: Int? = {
+                    if let m = self.measurements[original.endpoint.id]?.latencyMS, m > 0 { return m }
+                    if let med = cached.results.first(where: { $0.endpoint == original.endpoint })?.median, med > 0 { return Int(med) }
+                    return nil
+                }()
+                let bestCandidate: (endpoint: WARPEndpoint, delay: Int)? = cached.results.compactMap { res in
+                    guard let ms = self.measurements[res.endpoint.id]?.latencyMS, ms > 0 else { return nil }
+                    return (res.endpoint, ms)
+                }.min(by: { $0.delay < $1.delay })
 
-                        if let best = bestCandidate,
-                           best.endpoint != original.endpoint,
-                           baselineMS == nil || best.delay < baselineMS! {
-                            targetEndpoint = best.endpoint
-                            let notice = baselineMS.map { "已切换更低延迟节点 · \(best.delay) ms（原 \($0) ms）" }
-                                ?? "已切换更低延迟节点 · \(best.delay) ms"
-                            self.nodeRefreshNotice = notice
-                            self.message = LocalizedText(notice)
-                        } else {
-                            targetEndpoint = original.endpoint
-                            let notice = baselineMS.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
-                                ?? "当前节点已是最低延迟，保持不变"
-                            self.nodeRefreshNotice = notice
-                            self.message = LocalizedText(notice)
+                if let best = bestCandidate,
+                   best.endpoint != original.endpoint,
+                   baselineMS == nil || best.delay < baselineMS! {
+                    do {
+                        let state = try await self.hotSwitch(to: best.endpoint, automatic: original.automatic, measurementCache: cached)
+                        self.acceptRuntime(state, preservingVerification: false)
+                        let trace = try await self.verifyCurrentTunnel()
+                        self.markConnected(trace)
+                        self.syncConnectionLatency()
+                        if !original.automatic {
+                            self.storeChoice(endpoint: best.endpoint, automatic: false)
                         }
-                    } else {
-                        targetEndpoint = original.automatic ? self.preferredNode(in: cached) ?? original.endpoint : original.endpoint
+                        let notice = baselineMS.map { "已无感切换更低延迟节点 · \(best.delay) ms（原 \($0) ms）" }
+                            ?? "已无感切换更低延迟节点 · \(best.delay) ms"
+                        self.nodeRefreshNotice = notice
+                        self.message = LocalizedText(notice)
+                    } catch {
+                        // Never tear down a working VPN just because an opportunistic switch failed.
+                        self.nodeRefreshNotice = "测速已完成（VPN 保持原节点连接）"
+                        self.message = "测速已完成（VPN 保持原节点连接）"
                     }
-                    if self.selected != targetEndpoint {
-                        self.clearConnectionVerification()
-                        let state = try await self.hotSwitch(to: targetEndpoint, automatic: targetAutomatic, measurementCache: cached)
-                        self.acceptRuntime(state)
-                    }
-                    if switchIfLower, targetEndpoint != original.endpoint, !targetAutomatic {
-                        self.storeChoice(endpoint: targetEndpoint, automatic: false)
-                    }
+                } else {
+                    let notice = baselineMS.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
+                        ?? "当前节点已是最低延迟，保持不变"
+                    self.nodeRefreshNotice = notice
+                    self.message = LocalizedText(notice)
                 }
-                do { try await restore.value }
-                catch { Diagnostics.record("latency restore failed: \(error.localizedDescription)", process: "app") }
             } else if !active, original.automatic, let first = preferredNode(in: cached) {
                 selected = first
             }
@@ -931,12 +914,12 @@ final class VPNModel {
         discardRetiredRoutingRules()
     }
 
-    private func startPreparation(force requestedForce: Bool = false, allowOptimization: Bool = true) {
+    private func startPreparation(force requestedForce: Bool = false, allowOptimization: Bool = true, allowWhileConnected: Bool = false) {
         guard initialized, foreground || !allowOptimization, connectionTask == nil, !switching, !measuring, !disconnectingForOptimization else { return }
         let kind = selected.kind
         let family = addressFamily
         let configuration = effectiveSettings
-        if active {
+        if active && !allowWhileConnected {
             do {
                 cache = try caches.load(for: configuration)
                 if let cache {
@@ -976,8 +959,8 @@ final class VPNModel {
             } catch { fail(error); return }
         }
         guard allowOptimization else { return }
-        if cache?.kind != kind || cache?.addressFamily != family {
-            cache = nil; results = [:]; endpoints = []
+        if (force && !connected) || cache?.kind != kind || cache?.addressFamily != family {
+            if !connected { cache = nil; results = [:]; endpoints = [] }
         }
         let previous = preparationTask
         previous?.cancel()
@@ -1013,7 +996,12 @@ final class VPNModel {
                     optimizationCompletedAt = Date()
                     if settings.autoConnectAfterOptimization { pendingAutoConnect = ticket }
                 }
-                message = ready.reusedCache ? "已使用 \(kind.label) 节点缓存，无需重复注册或优选（\(family.label)）" : "\(kind.label) · \(family.label) 优选完成，缓存\(configuration.cacheDurationText)"
+                if connected {
+                    if let currentEP = runtimeState?.endpoint { selected = currentEP }
+                    message = "新缓存已就绪（VPN 保持连接），可在选择线路中切换"
+                } else {
+                    message = ready.reusedCache ? "已使用 \(kind.label) 节点缓存，无需重复注册或优选（\(family.label)）" : "\(kind.label) · \(family.label) 优选完成，缓存\(configuration.cacheDurationText)"
+                }
                 Diagnostics.record("cache \(ready.reusedCache ? "hit" : "saved") protocol=\(kind.rawValue) family=\(family.rawValue)", process: "app")
                 applyRefreshBenchmarkIfNeeded(family: family, configuration: configuration)
             } catch {
@@ -1054,12 +1042,16 @@ final class VPNModel {
         case .sample(let result):
             resumablePreparation = true
             if !foreground { Diagnostics.record("background measurement saved endpoint=\(result.endpoint.id) rounds=\(result.samples.count)", process: "app") }
+            // While VPN is connected, keep the live node list stable during background scan until the new cache commits.
+            guard !connected else { return }
             results[result.endpoint.id] = result
-            endpoints = results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).map(\.endpoint)
+            let cap = effectiveSettings.strength.cacheSize
+            let ranked = Array(results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).prefix(cap))
+            endpoints = ranked.map(\.endpoint)
             // Fast-First: unlock in-memory connection immediately once the first verified node is ready,
-            // without overwriting on-disk cache until at least 2 backup nodes are collected.
+            // without exceeding the final cacheSize cap so node count never inflates then drops.
             if let account = try? accounts.load(kind),
-               let interim = try? NodeCache(account: account, results: Array(results.values), now: Date(), family: addressFamily, settings: effectiveSettings) {
+               let interim = try? NodeCache(account: account, results: ranked, now: Date(), family: addressFamily, settings: effectiveSettings) {
                 cache = interim
                 if automaticSelection, let best = endpoints.first { selected = best }
             }
@@ -1132,7 +1124,7 @@ final class VPNModel {
                 cache = saved; apply(saved)
                 preloadedKind = readyKind
             }
-        } else if force {
+        } else if force && !connected {
             cache = nil; results = [:]; endpoints = []
         }
 
@@ -1487,22 +1479,9 @@ final class VPNModel {
     func scan() {
         guard canOptimize else { return }
         autoProtocolAttempted.removeAll()
-        guard connected else { startPreparation(force: !resumablePreparation); return }
-        disconnectingForOptimization = true
         errorMessage = nil
-        disconnect()
-        Task { [self] in
-            do {
-                try await waitUntilDisconnected()
-                // Keep the user's restart request if the app goes to the background before the disconnect completes.
-                restartOptimizationAfterDisconnect = true
-                disconnectingForOptimization = false
-                startPreparation()
-            } catch {
-                disconnectingForOptimization = false
-                fail(error)
-            }
-        }
+        // Run bypass optimization over the physical interface without disconnecting an active VPN.
+        startPreparation(force: !resumablePreparation, allowOptimization: true, allowWhileConnected: connected)
     }
     func stopScan() { preparationTask?.cancel() }
 
@@ -2015,16 +1994,21 @@ extension VPNModel {
     // MARK: - Split Rule Subscriptions & FINAL Policy
 
     func fetchSplitRuleLogs() async -> SplitRuleLogSnapshot? {
-        guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected else { return nil }
-        guard let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 3, using: {
-            try session.sendProviderMessage($0, responseHandler: $1)
-        }) else { return nil }
-        return try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data)
+        SplitRuleLogStore.shared.touchViewerHeartbeat()
+        if let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
+           let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 1.5, using: {
+               try session.sendProviderMessage($0, responseHandler: $1)
+           }),
+           let decoded = try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data) {
+            return decoded
+        }
+        return SplitRuleLogStore.shared.loadSnapshot()
     }
 
     func clearSplitRuleLogs() async {
+        SplitRuleLogStore.shared.markCleared()
         guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected else { return }
-        _ = try? await ProviderMessageClient.send(Data("split_logs_clear".utf8), timeout: 3) {
+        _ = try? await ProviderMessageClient.send(Data("split_logs_clear".utf8), timeout: 1.5) {
             try session.sendProviderMessage($0, responseHandler: $1)
         }
     }
@@ -2032,7 +2016,8 @@ extension VPNModel {
     func reloadSplitRules() {
         let loaded = SplitRuleStore.shared.loadConfig()
         splitRuleConfig = loaded
-        if SplitRuleStore.shared.loadCompiled() == nil {
+        let compiled = SplitRuleStore.shared.loadCompiled()
+        if compiled == nil || (compiled?.directIPv4.count ?? 0) > 350 {
             SplitRuleStore.shared.compileAndSave(config: loaded)
         }
     }

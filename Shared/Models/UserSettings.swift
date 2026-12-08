@@ -39,8 +39,8 @@ struct UserSettings: Codable, Equatable, Sendable {
         var desiredResults: Int { switch self { case .low: return 3; case .medium: return 6; case .high: return 10 } }
         var budgetSeconds: Int { switch self { case .low: return 30; case .medium: return 65; case .high: return 130 } }
         var historyHints: Int { switch self { case .low: return 1; case .medium: return 2; case .high: return 4 } }
-        var cacheSize: Int { switch self { case .low: return 2; case .medium: return 5; case .high: return 8 } }
-        var minimumRounds: Int { switch self { case .low: return 3; case .medium: return 4; case .high: return 5 } }
+        var cacheSize: Int { switch self { case .low: return 3; case .medium: return 6; case .high: return 10 } }
+        var minimumRounds: Int { switch self { case .low: return 2; case .medium: return 2; case .high: return 3 } }
 
         // Only used to validate records persisted by older app versions.
         var rounds: Int { switch self { case .low: return 5; case .medium: return 8; case .high: return 12 } }

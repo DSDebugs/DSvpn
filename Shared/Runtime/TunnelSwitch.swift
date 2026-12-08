@@ -135,6 +135,67 @@ struct TunnelSwitchReply: Codable, Sendable {
     let error: String?
 }
 
+/// App Group file-based hot-switch command channel.
+/// Provides a reliable fallback when `NETunnelProviderSession.sendProviderMessage` returns nil under self-signing.
+final class TunnelSwitchCommandStore: @unchecked Sendable {
+    static let shared = TunnelSwitchCommandStore()
+    private let lock = NSLock()
+    private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+
+    private func requestURL() throws -> URL {
+        try WARPConfiguration.container().appendingPathComponent("switch-request.json")
+    }
+
+    private func replyURL() throws -> URL {
+        try WARPConfiguration.container().appendingPathComponent("switch-reply.json")
+    }
+
+    func writeRequest(_ request: TunnelSwitchRequest) throws {
+        lock.lock(); defer { lock.unlock() }
+        let data = try JSONEncoder().encode(request)
+        try data.write(to: requestURL(), options: Self.writeOptions)
+    }
+
+    func loadRequest() -> TunnelSwitchRequest? {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? requestURL(),
+              FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(TunnelSwitchRequest.self, from: data)
+    }
+
+    func removeRequest(id: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? requestURL(),
+              let data = try? Data(contentsOf: url),
+              let existing = try? JSONDecoder().decode(TunnelSwitchRequest.self, from: data),
+              existing.id == id else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func writeReply(_ reply: TunnelSwitchReply) {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? replyURL(),
+              let data = try? JSONEncoder().encode(reply) else { return }
+        try? data.write(to: url, options: Self.writeOptions)
+    }
+
+    func loadReply(for requestID: UUID) -> TunnelSwitchReply? {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? replyURL(),
+              let data = try? Data(contentsOf: url),
+              let reply = try? JSONDecoder().decode(TunnelSwitchReply.self, from: data),
+              reply.requestID == requestID else { return nil }
+        return reply
+    }
+
+    func clearAll() {
+        lock.lock(); defer { lock.unlock() }
+        if let u = try? requestURL() { try? FileManager.default.removeItem(at: u) }
+        if let u = try? replyURL() { try? FileManager.default.removeItem(at: u) }
+    }
+}
+
 struct TunnelReloadFailure: LocalizedError {
     let message: LocalizedText
     let mayHaveChangedCore: Bool

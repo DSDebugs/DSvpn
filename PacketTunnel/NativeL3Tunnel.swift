@@ -117,13 +117,22 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
     }
 
-    func reloadPacketFilter(splitMode: Bool) {
+    func reloadPacketFilter(splitMode: Bool, preloadedCompiled: CompiledPacketFilter? = nil) {
         let compiled = splitMode
-            ? (SplitRuleStore.shared.loadCompiled() ?? CompiledPacketFilter.globalPassThrough())
+            ? (preloadedCompiled ?? SplitRuleStore.shared.loadCompiled() ?? CompiledPacketFilter.globalPassThrough())
             : CompiledPacketFilter.globalPassThrough()
         let nextFilter = L3PacketFilterRuntime(compiled: compiled, isGlobalMode: !splitMode)
         queue.async {
+            if let existing = self.packetFilter {
+                nextFilter.inheritState(from: existing)
+            }
             self.packetFilter = nextFilter
+        }
+    }
+
+    func routingLogVersion() -> UInt64 {
+        queue.sync {
+            self.packetFilter?.currentLogVersion() ?? 0
         }
     }
 

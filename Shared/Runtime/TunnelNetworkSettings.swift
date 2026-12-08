@@ -5,7 +5,7 @@ enum TunnelNetworkSettings {
     /// Builds NEPacketTunnelNetworkSettings for Native L3 (Rust BoringTun) mode.
     /// Uses Cloudflare WARP's real assigned interface IPv4/IPv6 and kernel-level excludedRoutes for split routing.
     static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings = UserSettings(),
-        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = []) throws -> NEPacketTunnelNetworkSettings {
+        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [], preloadedCompiled: CompiledPacketFilter? = nil) throws -> NEPacketTunnelNetworkSettings {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
         guard !account.ipv4.isEmpty else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
         let transport = endpoint.transportEndpoint
@@ -13,7 +13,7 @@ enum TunnelNetworkSettings {
         settings.mtu = NSNumber(value: mtu)
 
         let v4 = NEIPv4Settings(addresses: [account.ipv4], subnetMasks: ["255.255.255.255"])
-        let compiledSplit = preferences.routing.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
+        let compiledSplit = preferences.routing.mode == .split ? (preloadedCompiled ?? SplitRuleStore.shared.loadCompiled()) : nil
         let effectiveFinal = compiledSplit?.finalAction ?? .proxy
 
         let customIPsForRoutes = ((try? preferences.dnsServers()) ?? []).compactMap { entry -> String? in

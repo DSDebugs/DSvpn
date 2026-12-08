@@ -566,7 +566,7 @@ struct ContentView: View {
             }
 
             HStack(spacing: 2) {
-                routingSegment(mode: .split, title: t("智能分流"))
+                routingSegment(mode: .split, title: t("分流"))
                 routingSegment(mode: .global, title: t("全局"))
             }
             .padding(3)

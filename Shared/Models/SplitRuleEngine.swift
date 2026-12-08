@@ -184,9 +184,9 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
         var exact = intervalsToCIDRs(merged)
         if exact.count <= maxCount { return exact }
 
-        // If count exceeds iOS route budget, progressively merge smallest gaps (up to /16 gap max)
+        // If count exceeds iOS route budget, progressively merge tiny gaps (up to /20 gap max to avoid foreign IP overlap)
         var maxGap: UInt32 = 256
-        while exact.count > maxCount && maxGap <= 65_536 {
+        while exact.count > maxCount && maxGap <= 4_096 {
             var relaxed: [(UInt32, UInt32)] = []
             relaxed.reserveCapacity(merged.count)
             for (s, e) in merged {
@@ -444,6 +444,81 @@ struct SplitRuleLogSnapshot: Codable, Equatable, Sendable {
     static let empty = SplitRuleLogSnapshot(entries: [], proxyCount: 0, directCount: 0, rejectCount: 0, totalCount: 0)
 }
 
+/// Cross-process App Group backing store for split-routing logs & config-change detection.
+/// Works reliably even in self-signed environments where `sendProviderMessage` IPC returns nil.
+final class SplitRuleLogStore: @unchecked Sendable {
+    static let shared = SplitRuleLogStore()
+    private let lock = NSLock()
+    private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+
+    private func directory() throws -> URL {
+        let dir = try WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func saveSnapshot(_ snapshot: SplitRuleLogSnapshot) {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? directory().appendingPathComponent("split-logs.json"),
+              let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: url, options: Self.writeOptions)
+    }
+
+    func loadSnapshot() -> SplitRuleLogSnapshot {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? directory().appendingPathComponent("split-logs.json"),
+              let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data) else {
+            return .empty
+        }
+        return decoded
+    }
+
+    /// Writes a unique clear token and removes the persisted snapshot so PacketTunnel clears its ring buffer too.
+    func markCleared() {
+        lock.lock(); defer { lock.unlock() }
+        guard let dir = try? directory() else { return }
+        let token = Data(UUID().uuidString.utf8)
+        try? token.write(to: dir.appendingPathComponent("split-logs-clear.token"), options: Self.writeOptions)
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("split-logs.json"))
+    }
+
+    func readClearToken() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? directory().appendingPathComponent("split-logs-clear.token"),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Called by SplitRuleLogView while visible so PacketTunnel flushes at 1.5s cadence (otherwise 15s).
+    func touchViewerHeartbeat() {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? directory().appendingPathComponent("split-logs-active.ts") else { return }
+        let payload = Data(String(Int(Date().timeIntervalSince1970)).utf8)
+        try? payload.write(to: url, options: Self.writeOptions)
+    }
+
+    func isViewerActive(within seconds: TimeInterval = 6) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let url = try? directory().appendingPathComponent("split-logs-active.ts"),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mod = attrs[.modificationDate] as? Date else { return false }
+        return Date().timeIntervalSince(mod) <= seconds
+    }
+
+    func compiledModDate() -> Date? {
+        guard let url = try? directory().appendingPathComponent("compiled.json"),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return attrs[.modificationDate] as? Date
+    }
+
+    func settingsModDate() -> Date? {
+        guard let url = try? WARPConfiguration.container().appendingPathComponent("settings.json"),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return attrs[.modificationDate] as? Date
+    }
+}
+
 final class SplitRuleStore: @unchecked Sendable {
     static let shared = SplitRuleStore()
     private let lock = NSLock()
@@ -548,8 +623,8 @@ final class SplitRuleStore: @unchecked Sendable {
             }
         }
 
-        // Keep route count cleanly inside iOS NEIPv4Settings budget (~1200 routes max).
-        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 1200)
+        // Keep route count cleanly inside iOS NEIPv4Settings kernel budget (350 routes max).
+        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 350)
         let compactedProxy = IPv4CIDR.compactIntervals(proxyIntervals, maxCount: 800)
         let compactedReject = IPv4CIDR.compactIntervals(rejectIntervals, maxCount: 800)
         let exactList = Array(rejectExact).sorted()
@@ -633,6 +708,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let maxLogEntries = 200
     private let maxDNSCache = 256
     private var nextSeqID: UInt64 = 1
+    private var logVersion: UInt64 = 0
     private var logEntries: [SplitRuleLogEntry] = []
     private var proxyCount = 0
     private var directCount = 0
@@ -660,6 +736,41 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.rejectRuleName = compiled.rejectRuleName ?? "广告拦截"
     }
 
+    func currentLogVersion() -> UInt64 {
+        logLock.lock()
+        defer { logLock.unlock() }
+        return logVersion
+    }
+
+    /// Preserves existing routing logs, counters, and reverse DNS cache across hot rule reloads.
+    func inheritState(from previous: L3PacketFilterRuntime) {
+        previous.logLock.lock()
+        let seq = previous.nextSeqID
+        let ver = previous.logVersion
+        let entries = previous.logEntries
+        let pCount = previous.proxyCount
+        let dCount = previous.directCount
+        let rCount = previous.rejectCount
+        let dnsMap = previous.ipToDomain
+        let dnsOrder = previous.dnsCacheOrder
+        let flows = previous.activeFlows
+        let recentDirect = previous.recentDirectDNS
+        previous.logLock.unlock()
+
+        logLock.lock()
+        nextSeqID = seq
+        logVersion = ver
+        logEntries = entries
+        proxyCount = pCount
+        directCount = dCount
+        rejectCount = rCount
+        ipToDomain = dnsMap
+        dnsCacheOrder = dnsOrder
+        activeFlows = flows
+        recentDirectDNS = recentDirect
+        logLock.unlock()
+    }
+
     func snapshotLogs() -> SplitRuleLogSnapshot {
         logLock.lock()
         defer { logLock.unlock() }
@@ -680,6 +791,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         proxyCount = 0
         directCount = 0
         rejectCount = 0
+        logVersion &+= 1
         logLock.unlock()
     }
 
@@ -860,6 +972,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         if let entryID = activeFlows[key],
            let idx = logEntries.lastIndex(where: { $0.id == entryID }) {
             logEntries[idx].rxBytes &+= UInt64(packet.count)
+            logVersion &+= 1
         }
         logLock.unlock()
     }
@@ -874,6 +987,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
            logEntries[idx].action == action {
             logEntries[idx].txBytes &+= bytes
             logEntries[idx].timestamp = now
+            logVersion &+= 1
             logLock.unlock()
             return
         }
@@ -941,6 +1055,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         case .direct: directCount += 1
         case .reject: rejectCount += 1
         }
+        logVersion &+= 1
         return id
     }
 

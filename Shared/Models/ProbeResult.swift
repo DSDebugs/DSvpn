@@ -61,7 +61,7 @@ struct ProbeResult: Codable, Equatable, Sendable {
         qualityVersion == 4 && samples.count == settings.strength.minimumRounds && passedTraceVerification
     }
     var passedTraceVerification: Bool {
-        (3...5).contains(samples.count) && samples.allSatisfy { $0 == -1 || (1...120_000).contains($0) }
+        (2...5).contains(samples.count) && samples.allSatisfy { $0 == -1 || (1...120_000).contains($0) }
             && successes.count >= 2 && (samples.last ?? -1) > 0
     }
     private var jitterBand: Int {

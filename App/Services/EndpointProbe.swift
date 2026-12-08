@@ -42,23 +42,42 @@ enum EndpointProbe {
             if state.pending.isEmpty && remaining.isEmpty { break }
             do {
                 guard now < deadline else { throw BudgetReached() }
-                if state.pending.isEmpty || (waves == 1 && !remaining.isEmpty) {
-                    let nodes = Array(remaining.prefix(tier.workers))
+                if state.pending.isEmpty || (waves == 1 && state.pending.count < targetCount && !remaining.isEmpty) {
+                    let udpBatchSize = min(64, remaining.count)
+                    let nodes = Array(remaining.prefix(udpBatchSize))
                     let fraction = Double(state.cursor) / Double(state.candidates.count)
                     await progress(.progress(.init(stage: .screening,
-                        fraction: 0.38 + 0.40 * fraction,
-                        title: "并发握手筛选", detail: "通过候选节点建立 TLS 连接",
+                        fraction: 0.38 + 0.32 * fraction,
+                        title: "极速 UDP 握手初筛", detail: "Rust 引擎并发筛选 \(nodes.count) 个候选节点",
                         substep: state.cursor + nodes.count, substepTotal: state.candidates.count, substepLabel: "候选节点")))
-                    let passed = try await withListeners(nodes, account: account, settings: settings, platform: platform, coarse: true) { ports in
-                        try await screen(nodes: nodes, ports: ports, timeout: Double(settings.probeTimeout), deadline: deadline)
-                    }
+                    let waveStart = now
+                    let udpMatches = try await FastHandshakeScreener.screen(
+                        endpoints: nodes,
+                        account: account,
+                        timeout: min(1.8, max(0.9, deadline - now)),
+                        maxWinners: max(targetCount * 2, 12)
+                    )
                     try Task.checkCancellation()
-                    try await journal.advance(waveSize: nodes.count, passed: passed)
-                    Diagnostics.record("TLS wave tested=\(nodes.count) passed=\(passed.count)", process: "probe")
+                    let passed: [WARPEndpoint]
+                    if !udpMatches.isEmpty {
+                        passed = udpMatches.map(\.endpoint)
+                        let ms = Int((now - waveStart) * 1000)
+                        Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches[0].rttMS)ms elapsed=\(ms)ms", process: "probe")
+                        try await journal.advance(waveSize: nodes.count, passed: passed)
+                    } else {
+                        // Fallback to Mihomo TLS screening if raw UDP sockets were blocked by carrier/network
+                        let tlsNodes = Array(remaining.prefix(tier.workers))
+                        passed = try await withListeners(tlsNodes, account: account, settings: settings, platform: platform, coarse: true) { ports in
+                            try await screen(nodes: tlsNodes, ports: ports, timeout: Double(settings.probeTimeout), deadline: deadline)
+                        }
+                        try Task.checkCancellation()
+                        try await journal.advance(waveSize: tlsNodes.count, passed: passed)
+                        Diagnostics.record("TLS fallback wave tested=\(tlsNodes.count) passed=\(passed.count)", process: "probe")
+                    }
                     waves += 1
                 } else {
                     let needed = max(1, targetCount - state.completed.count)
-                    let batchSize = min(3, needed, state.pending.count)
+                    let batchSize = min(6, needed, state.pending.count)
                     let batch = Array(state.pending.prefix(batchSize))
                     let baseCount = state.completed.count
                     try await withListeners(batch, account: account, settings: settings, platform: platform, coarse: false) { ports in
@@ -131,7 +150,7 @@ enum EndpointProbe {
         try platform.prepare(family: settings.addressFamily)
         defer { platform.shutdown() }
         try CoreRuntime.setup(isExtension: false, family: settings.addressFamily, mtu: settings.effectiveMTU)
-        let workers = 4
+        let workers = 8
         for offset in stride(from: 0, to: nodes.count, by: workers) {
             try Task.checkCancellation()
             let wave = Array(nodes.dropFirst(offset).prefix(workers))
@@ -210,7 +229,7 @@ enum EndpointProbe {
                        pause: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1e9)) },
                        probe: (Int, TimeInterval) async throws -> Int32) async throws -> ProbeResult? {
         let rounds = tier.minimumRounds
-        let cap = min(configured, Double(tier.budgetSeconds - 2) / Double(rounds + 1))
+        let cap = min(min(configured, 3.5), Double(tier.budgetSeconds - 2) / Double(rounds + 1))
         var confirmAt: TimeInterval?
         var samples: [Int32] = []
         var successes = 0
@@ -231,7 +250,7 @@ enum EndpointProbe {
             samples.append(value)
             if value > 0 {
                 successes += 1
-                if confirmAt == nil { confirmAt = clock() + 2 }
+                if confirmAt == nil { confirmAt = clock() + 0.6 }
             }
             if successes + rounds - round < 2 { return nil }
         }

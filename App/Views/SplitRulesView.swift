@@ -77,7 +77,7 @@ struct SplitRulesView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(t(model.updatingSplitRules ? "正在同步规则…" : "智能分流已就绪"))
+                    Text(t(model.updatingSplitRules ? "正在同步规则…" : "分流已就绪"))
                         .font(.headline)
                         .foregroundStyle(.primary)
                     Text("已启用 \(model.splitRuleConfig.enabledGroupCount) 组 · \(formatRuleCount(model.splitRuleConfig.enabledRuleCount)) 条规则")
