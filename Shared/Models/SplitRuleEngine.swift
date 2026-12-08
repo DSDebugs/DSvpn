@@ -762,8 +762,10 @@ final class SplitRuleStore: @unchecked Sendable {
             }
         }
 
-        // Keep route count cleanly inside iOS NEIPv4Settings kernel budget (350 routes max).
-        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 800)
+        // Scheme A: keep the FULL direct rule set for data-plane exact matching. The data plane no longer
+        // feeds these into kernel excludedRoutes (that now carries only a small dynamic direct-IP set),
+        // so we no longer need to compact direct IPv4 down to the kernel budget. Proxy/reject stay compacted.
+        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 100_000)
         let compactedProxy = IPv4CIDR.compactIntervals(proxyIntervals, maxCount: 800)
         let compactedReject = IPv4CIDR.compactIntervals(rejectIntervals, maxCount: 800)
         // Lossless parent-suffix pruning: removes redundant child subdomains already covered by a parent suffix
@@ -904,6 +906,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var activeFlows: [FlowKey: UInt64] = [:]
         var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
         var recentDirectDNS: [String: TimeInterval] = [:]
+        // Scheme A: LRU-ordered set of learned domestic IPs (max 256) that the tunnel kernel
+        // excludes from the tunnel on the fly. Version bumps on every change so the provider
+        // can throttle a hot `setTunnelNetworkSettings` refresh.
+        var directIPSet: [UInt32] = []
+        var directIPVersion: UInt64 = 0
     }
 
     let finalAction: RuleAction
@@ -924,6 +931,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
     private let maxDNSCache = 256
+    private let maxDirectIPSet = 256
 
     // Cloudflare IPv6 DNS (2606:4700:4700::1111 and ::1001) allowed in strict FINAL == .reject mode.
     private static let cfDNSv6Prefix: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
@@ -948,6 +956,33 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
 
     func currentLogVersion() -> UInt64 {
         stateLock.withLock { $0.logVersion }
+    }
+
+    /// Scheme A: snapshot of learned domestic direct IPs for kernel `excludedRoutes` (LRU order, max 256).
+    func currentDirectIPv4s() -> [IPv4CIDR] {
+        stateLock.withLock { st in
+            st.directIPSet.map { IPv4CIDR(network: $0, prefix: 32) }
+        }
+    }
+
+    /// Scheme A: monotonically increasing version; bumps whenever `directIPSet` changes.
+    func directIPVersionValue() -> UInt64 {
+        stateLock.withLock { $0.directIPVersion }
+    }
+
+    /// Adds learned domestic IPs into the LRU set. Must be called while already holding `stateLock`
+    /// (i.e. from inside a `stateLock.withLock` block) to avoid double-locking.
+    private func learnDirectIPsLocked(_ ips: [UInt32], st: inout LogState) {
+        guard !ips.isEmpty else { return }
+        var changed = false
+        for ip in ips where !st.directIPSet.contains(ip) {
+            st.directIPSet.append(ip)
+            changed = true
+        }
+        if st.directIPSet.count > maxDirectIPSet {
+            st.directIPSet.removeFirst(st.directIPSet.count - maxDirectIPSet)
+        }
+        if changed { st.directIPVersion &+= 1 }
     }
 
     /// Preserves existing routing logs, counters, and reverse DNS cache across hot rule reloads.
@@ -1156,6 +1191,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 var directIPToLog: UInt32?
                 stateLock.withLock { st in
                     var firstDirectIP: UInt32?
+                    var learnedDirectIPs: [UInt32] = []
                     for ip in ips {
                         if st.ipToDomain[ip] == nil {
                             st.dnsCacheOrder.append(ip)
@@ -1165,10 +1201,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                             }
                         }
                         st.ipToDomain[ip] = qname
-                        if firstDirectIP == nil, !isGlobalMode, !directIntervals.isEmpty, Self.contains(ip, in: directIntervals) {
-                            firstDirectIP = ip
+                        if !isGlobalMode, !directIntervals.isEmpty, Self.contains(ip, in: directIntervals) {
+                            if firstDirectIP == nil { firstDirectIP = ip }
+                            learnedDirectIPs.append(ip)
                         }
                     }
+                    learnDirectIPsLocked(learnedDirectIPs, st: &st)
                     if let dIP = firstDirectIP {
                         if let prev = st.recentDirectDNS[qname], now - prev < 15 {
                             directIPToLog = nil
@@ -1518,6 +1556,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 }
                 st.ipToDomain[ip] = qname
             }
+            // Scheme A: domestic DNS answers come from 223.5.5.5, so their A records are domestic by definition.
+            learnDirectIPsLocked(ips, st: &st)
             if let prev = st.recentDirectDNS[qname], now - prev < 15 {
                 shouldLog = false
             } else {

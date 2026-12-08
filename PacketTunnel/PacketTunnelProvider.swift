@@ -33,6 +33,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastCompiledModDate: Date?
     private var lastSettingsModDate: Date?
     private var isSleeping = false
+    // Scheme A: dynamic domestic direct-IP route refresh state.
+    private var cachedCompiled: CompiledPacketFilter?
+    private var lastAppliedDirectRouteVersion: UInt64 = 0
+    private var lastDirectRouteRefreshUptime: TimeInterval = 0
 
     private static func processMemoryFootprint() -> UInt64 {
         var info = task_vm_info_data_t()
@@ -79,6 +83,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 let mtu = preferences.effectiveMTU
                 let compiled = preferences.routing.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
+                cachedCompiled = compiled
                 let settings = try TunnelNetworkSettings.makeNativeL3(
                     endpoint: endpoint,
                     account: account,
@@ -103,6 +108,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 lastCompiledModDate = SplitRuleLogStore.shared.compiledModDate()
                 lastSettingsModDate = SplitRuleLogStore.shared.settingsModDate()
                 isSleeping = false
+                lastAppliedDirectRouteVersion = 0
+                lastDirectRouteRefreshUptime = 0
                 let engine = NativeL3Tunnel(provider: self)
                 engine.reloadPacketFilter(splitMode: preferences.routing.mode == .split, preloadedCompiled: compiled)
                 try engine.start(endpoint: endpoint, account: account)
@@ -193,6 +200,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             TunnelSwitchCommandStore.shared.writeReply(reply)
         }
 
+        // Scheme A: refresh kernel excludedRoutes whenever the data plane learns new domestic IPs
+        // (throttled to avoid hammering setTunnelNetworkSettings).
+        let directVersion = nativeL3.directRouteVersion()
+        if directVersion != lastAppliedDirectRouteVersion {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastDirectRouteRefreshUptime >= 0.8 {
+                refreshDirectRoutes()
+                lastAppliedDirectRouteVersion = directVersion
+                lastDirectRouteRefreshUptime = now
+            }
+        }
+
         // Run log flush & routing watcher at 1.5s / 3s cadence
         guard maintenanceTickCount % 3 == 0 else { return }
 
@@ -236,6 +255,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// Scheme A: hot-refresh kernel excludedRoutes with the currently learned domestic direct IPs.
+    private func refreshDirectRoutes() {
+        guard preferences.routing.mode == .split, let endpoint = selected, let nativeL3 else { return }
+        guard let account = try? KeychainAccountStore().load(endpoint.kind) else { return }
+        let dynamicIPs = nativeL3.directRouteIPs()
+        guard !dynamicIPs.isEmpty else { return }
+        let mtu = appliedMTU ?? preferences.effectiveMTU
+        do {
+            let settings = try TunnelNetworkSettings.makeNativeL3(
+                endpoint: endpoint,
+                account: account,
+                mtu: mtu,
+                preferences: preferences,
+                preloadedCompiled: cachedCompiled,
+                dynamicDirectIPv4s: dynamicIPs
+            )
+            try applyNetworkSettings(settings)
+            Diagnostics.record("dynamic direct routes refreshed count=\(dynamicIPs.count)", process: "tunnel")
+        } catch {
+            Diagnostics.record("dynamic direct route refresh failed: \(error.localizedDescription)", process: "tunnel")
+        }
+    }
+
     private func checkAndApplyExternalRoutingChanges() {
         guard let current = runtimeState, let endpoint = selected, let nativeL3 else { return }
         let compiledMod = SplitRuleLogStore.shared.compiledModDate()
@@ -253,6 +295,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let desiredRouting = latestSettings?.routing ?? preferences.routing
         let compiled = desiredRouting.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
+        cachedCompiled = compiled
         let desiredRevision: String? = desiredRouting.mode == .split
             ? (compiled?.revision ?? CompiledPacketFilter.defaultRevision)
             : nil
@@ -269,7 +312,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 account: account,
                 mtu: mtu,
                 preferences: updatedPreferences,
-                preloadedCompiled: compiled
+                preloadedCompiled: compiled,
+                dynamicDirectIPv4s: nativeL3.directRouteIPs()
             )
             nativeL3.reloadPacketFilter(splitMode: desiredRouting.mode == .split, preloadedCompiled: compiled)
             try applyNetworkSettings(newSettings)
@@ -482,20 +526,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     account: account,
                     mtu: nextMTU,
                     preferences: nextPreferences,
-                    additionalEndpoints: [target]
+                    additionalEndpoints: [target],
+                    dynamicDirectIPv4s: nativeL3.directRouteIPs()
                 )
                 : nil
             let finalSettings = try TunnelNetworkSettings.makeNativeL3(
                 endpoint: target,
                 account: account,
                 mtu: nextMTU,
-                preferences: nextPreferences
+                preferences: nextPreferences,
+                dynamicDirectIPv4s: nativeL3.directRouteIPs()
             )
             let previousSettings = try TunnelNetworkSettings.makeNativeL3(
                 endpoint: previous.endpoint,
                 account: previousAccount,
                 mtu: prevMTU,
-                preferences: previousPreferences
+                preferences: previousPreferences,
+                dynamicDirectIPv4s: nativeL3.directRouteIPs()
             )
 
             let transaction = TunnelSwitchTransaction(

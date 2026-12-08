@@ -158,6 +158,16 @@ final class NativeL3Tunnel: @unchecked Sendable {
         filterLock.withLock { $0 }?.clearLogs()
     }
 
+    /// Scheme A: current learned domestic IPs to install into kernel excludedRoutes.
+    func directRouteIPs() -> [IPv4CIDR] {
+        filterLock.withLock { $0 }?.currentDirectIPv4s() ?? []
+    }
+
+    /// Scheme A: version of the learned direct-IP set; provider polls this to throttle hot refreshes.
+    func directRouteVersion() -> UInt64 {
+        filterLock.withLock { $0 }?.directIPVersionValue() ?? 0
+    }
+
     /// Rebuilds the underlying NWUDPSession and BoringTun session after device sleep/wake or network path changes.
     func reconnectForWake(reason: String = "wake") {
         queue.async { [weak self] in

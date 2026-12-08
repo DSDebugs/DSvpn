@@ -2087,8 +2087,12 @@ extension VPNModel {
         let loaded = SplitRuleStore.shared.loadConfig()
         splitRuleConfig = loaded
         let compiled = SplitRuleStore.shared.loadCompiled()
-        let needsUpgradeTo800 = (compiled?.directIPv4.count ?? 0) <= 350 && loaded.enabledRuleCount > 1000
-        if compiled == nil || (compiled?.directIPv4.count ?? 0) > 800 || needsUpgradeTo800 {
+        // Scheme A migration: older builds persisted a budget-compacted directIPv4 (350 or 800 entries).
+        // The data plane now needs the FULL direct CIDR set, so recompile whenever the persisted set still
+        // looks compacted relative to the source rule count.
+        let compiledDirectCount = compiled?.directIPv4.count ?? 0
+        let needsFullRecompile = compiledDirectCount <= 800 && loaded.enabledRuleCount > 800
+        if compiled == nil || needsFullRecompile {
             SplitRuleStore.shared.compileAndSave(config: loaded)
         }
     }

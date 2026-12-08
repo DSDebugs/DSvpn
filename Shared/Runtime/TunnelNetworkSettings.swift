@@ -5,7 +5,8 @@ enum TunnelNetworkSettings {
     /// Builds NEPacketTunnelNetworkSettings for Native L3 (Rust BoringTun) mode.
     /// Uses Cloudflare WARP's real assigned interface IPv4/IPv6 and kernel-level excludedRoutes for split routing.
     static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings = UserSettings(),
-        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [], preloadedCompiled: CompiledPacketFilter? = nil) throws -> NEPacketTunnelNetworkSettings {
+        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [], preloadedCompiled: CompiledPacketFilter? = nil,
+        dynamicDirectIPv4s: [IPv4CIDR] = []) throws -> NEPacketTunnelNetworkSettings {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
         guard !account.ipv4.isEmpty else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
         let transport = endpoint.transportEndpoint
@@ -43,8 +44,10 @@ enum TunnelNetworkSettings {
                 ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
                 : [NEIPv4Route.default()]
             if preferences.routing.mode == .split {
-                if let compiledSplit {
-                    v4Excluded.append(contentsOf: compiledSplit.directIPv4.map(\.neIPv4Route))
+                if compiledSplit != nil {
+                    // Scheme A: exclude only the small dynamic set of learned domestic IPs instead of
+                    // the full (multi-thousand) direct CIDR list, keeping well inside the ~350 route budget.
+                    v4Excluded.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
                 } else {
                     v4Excluded = CNExcludedRoutes.splitRoutes(for: preferences.routing.region)
                 }
