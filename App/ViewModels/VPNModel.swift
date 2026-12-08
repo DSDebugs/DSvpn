@@ -468,7 +468,7 @@ final class VPNModel {
             if let state = try? await queryRuntime(session), state.sessionID == request.sessionID, systemConnected {
                 if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
                 acceptRuntime(state)
-            } else if routing == nil { manager?.connection.stopVPNTunnel() }
+            } else if routing == nil { await stopTunnelDisablingOnDemand() }
             throw error
         }
     }
@@ -553,7 +553,15 @@ final class VPNModel {
                     try await startTunnel(to: endpoint, automatic: true)
                     try await waitForTunnel()
                 } else if runtimeState?.endpoint != endpoint || runtimeState?.automatic != automatic {
-                    acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic))
+                    do {
+                        acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic))
+                    } catch {
+                        guard startingConnection, automatic else { throw error }
+                        await stopTunnelDisablingOnDemand()
+                        try await waitUntilDisconnected()
+                        try await startTunnel(to: endpoint, automatic: true)
+                        try await waitForTunnel()
+                    }
                 }
                 let trace = try await verifyCurrentTunnel()
                 markConnected(trace)
@@ -565,6 +573,16 @@ final class VPNModel {
             }
         }
         throw WARPError.message("尝试的节点均未通过 WARP 连通验证。")
+    }
+
+    private func stopTunnelDisablingOnDemand() async {
+        guard let manager else { return }
+        if manager.isOnDemandEnabled {
+            manager.isOnDemandEnabled = false
+            manager.onDemandRules = nil
+            try? await manager.saveToPreferences()
+        }
+        manager.connection.stopVPNTunnel()
     }
 
     private func stopUnverifiedConnection() {
@@ -1995,6 +2013,21 @@ extension VPNModel {
     }
 
     // MARK: - Split Rule Subscriptions & FINAL Policy
+
+    func fetchSplitRuleLogs() async -> SplitRuleLogSnapshot? {
+        guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected else { return nil }
+        guard let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 3) {
+            try session.sendProviderMessage($0, responseHandler: $1)
+        } else { return nil }
+        return try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data)
+    }
+
+    func clearSplitRuleLogs() async {
+        guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected else { return }
+        _ = try? await ProviderMessageClient.send(Data("split_logs_clear".utf8), timeout: 3) {
+            try session.sendProviderMessage($0, responseHandler: $1)
+        }
+    }
 
     func reloadSplitRules() {
         let loaded = SplitRuleStore.shared.loadConfig()

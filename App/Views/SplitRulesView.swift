@@ -25,7 +25,15 @@ struct SplitRulesView: View {
         .navigationTitle(t("分流规则"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                NavigationLink {
+                    SplitRuleLogView(model: model)
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .accessibilityLabel(t("分流日志"))
+
                 Button {
                     showingAddSheet = true
                 } label: {

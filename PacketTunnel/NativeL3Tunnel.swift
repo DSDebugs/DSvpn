@@ -30,6 +30,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var betterPathObs: NSKeyValueObservation?
     private var lastReconnectUptime: TimeInterval = 0
     private var consecutiveWriteErrors = 0
+    private var sentReadyHandshake = false
     private var scratchOut = [UInt8](repeating: 0, count: 4096)
     private var packetFilter: L3PacketFilterRuntime?
 
@@ -67,11 +68,15 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.currentAccount = account
             self.udpSession = session
             self.consecutiveWriteErrors = 0
+            self.sentReadyHandshake = false
             self.running = true
             self.attachSessionObserversLocked(session)
             self.attachUDPReadHandler(session)
             self.startTimerLocked()
-            self.sendForceHandshakeLocked()
+            if session.state == .ready {
+                self.sentReadyHandshake = true
+                self.sendForceHandshakeLocked()
+            }
             self.startFlowReadLoopLocked()
         }
     }
@@ -100,20 +105,37 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.currentAccount = account
             self.udpSession = nextSession
             self.consecutiveWriteErrors = 0
+            self.sentReadyHandshake = false
             self.running = true
             self.attachSessionObserversLocked(nextSession)
             self.attachUDPReadHandler(nextSession)
-            self.sendForceHandshakeLocked()
+            if nextSession.state == .ready {
+                self.sentReadyHandshake = true
+                self.sendForceHandshakeLocked()
+            }
             self.startFlowReadLoopLocked()
         }
     }
 
     func reloadPacketFilter(splitMode: Bool) {
-        let nextFilter: L3PacketFilterRuntime? = splitMode
-            ? SplitRuleStore.shared.loadCompiled().map(L3PacketFilterRuntime.init(compiled:))
-            : nil
+        let compiled = splitMode
+            ? (SplitRuleStore.shared.loadCompiled() ?? CompiledPacketFilter.globalPassThrough())
+            : CompiledPacketFilter.globalPassThrough()
+        let nextFilter = L3PacketFilterRuntime(compiled: compiled, isGlobalMode: !splitMode)
         queue.async {
             self.packetFilter = nextFilter
+        }
+    }
+
+    func routingLogSnapshot() -> SplitRuleLogSnapshot {
+        queue.sync {
+            self.packetFilter?.snapshotLogs() ?? .empty
+        }
+    }
+
+    func clearRoutingLogs() {
+        queue.async {
+            self.packetFilter?.clearLogs()
         }
     }
 
@@ -135,10 +157,17 @@ final class NativeL3Tunnel: @unchecked Sendable {
             }
         }
         sessionStateObs = session.observe(\.state, options: [.new]) { [weak self] observed, _ in
-            guard observed.state == .failed || observed.state == .cancelled else { return }
+            let state = observed.state
+            guard state == .ready || state == .failed || state == .cancelled else { return }
             self?.queue.async {
                 guard let self, self.running, self.udpSession === observed else { return }
-                self.reconnectUDPLocked(reason: "sessionState-\(observed.state.rawValue)")
+                if state == .ready {
+                    guard !self.sentReadyHandshake else { return }
+                    self.sentReadyHandshake = true
+                    self.sendForceHandshakeLocked()
+                } else {
+                    self.reconnectUDPLocked(reason: "sessionState-\(state.rawValue)")
+                }
             }
         }
     }
@@ -167,9 +196,13 @@ final class NativeL3Tunnel: @unchecked Sendable {
         handle = nextHandle
         udpSession = nextSession
         consecutiveWriteErrors = 0
+        sentReadyHandshake = false
         attachSessionObserversLocked(nextSession)
         attachUDPReadHandler(nextSession)
-        sendForceHandshakeLocked()
+        if nextSession.state == .ready {
+            sentReadyHandshake = true
+            sendForceHandshakeLocked()
+        }
         startFlowReadLoopLocked()
         Diagnostics.record("native L3 reconnected reason=\(reason) endpoint=\(endpoint.id)", process: "tunnel")
     }
@@ -221,6 +254,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         sessionStateObs?.invalidate(); sessionStateObs = nil
         betterPathObs?.invalidate(); betterPathObs = nil
         consecutiveWriteErrors = 0
+        sentReadyHandshake = false
         timer?.cancel()
         timer = nil
         if let session = udpSession {
@@ -366,7 +400,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
                         switch res.action {
                         case DSVPN_L3_WRITE_TO_TUNNEL_V4:
                             if res.len > 0 {
-                                toTunnelPackets.append(Data(self.scratchOut.prefix(res.len)))
+                                let pkt = Data(self.scratchOut.prefix(res.len))
+                                self.packetFilter?.observeInbound(pkt)
+                                toTunnelPackets.append(pkt)
                                 toTunnelProtocols.append(NSNumber(value: AF_INET))
                                 rxBytes &+= UInt64(res.len)
                             }

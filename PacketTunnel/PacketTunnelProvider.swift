@@ -20,6 +20,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var hasUnpersistedTrafficBytes = false
     private var defaultPathObs: NSKeyValueObservation?
     private var lastPathStatus: NWPathStatus = .invalid
+    private var lastPathExpensive: Bool?
     private var trafficFlushTimer: DispatchSourceTimer?
 
     private static func processMemoryFootprint() -> UInt64 {
@@ -74,14 +75,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 nativeL3 = engine
                 startTrafficFlushTimer()
                 lastPathStatus = self.defaultPath?.status ?? .satisfied
+                lastPathExpensive = self.defaultPath?.isExpensive
                 defaultPathObs?.invalidate()
                 defaultPathObs = self.observe(\.defaultPath, options: [.new]) { [weak self] provider, _ in
                     guard let self, let path = provider.defaultPath else { return }
                     self.queue.async {
-                        let prev = self.lastPathStatus
+                        let prevStatus = self.lastPathStatus
+                        let prevExpensive = self.lastPathExpensive
                         self.lastPathStatus = path.status
-                        if path.status == .satisfied && prev != .invalid {
-                            self.nativeL3?.reconnectForWake(reason: "defaultPath")
+                        self.lastPathExpensive = path.isExpensive
+                        guard path.status == .satisfied else { return }
+                        let recoveredFromOffline = prevStatus != .invalid && prevStatus != .satisfied
+                        let interfaceTypeChanged = prevExpensive != nil && prevExpensive != path.isExpensive
+                        if recoveredFromOffline || interfaceTypeChanged {
+                            let reason = interfaceTypeChanged ? "interfaceSwitch" : "pathRecovered"
+                            self.nativeL3?.reconnectForWake(reason: reason)
                         }
                     }
                 }
@@ -161,9 +169,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         defaultPathObs?.invalidate()
         defaultPathObs = nil
         lastPathStatus = .invalid
+        lastPathExpensive = nil
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
         _ = currentTrafficStats(persist: true)
+        if let snap = nativeL3?.snapshot() {
+            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B", process: "tunnel")
+        }
         nativeL3?.stop()
         nativeL3 = nil
         lastFlushedSessionBytes = 0
@@ -185,6 +197,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             if messageData == Data("wake".utf8) {
                 nativeL3?.reconnectForWake(reason: "ipc-wake")
+                completionHandler?(Data("ok".utf8))
+                return
+            }
+            if messageData == Data("split_logs".utf8) {
+                let snapshot = nativeL3?.routingLogSnapshot() ?? .empty
+                completionHandler?(try? JSONEncoder().encode(snapshot))
+                return
+            }
+            if messageData == Data("split_logs_clear".utf8) {
+                nativeL3?.clearRoutingLogs()
                 completionHandler?(Data("ok".utf8))
                 return
             }
