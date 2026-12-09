@@ -88,7 +88,7 @@ enum TunnelNetworkSettings {
                 candidates.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
                 var seen = Set<String>()
                 candidates = candidates.filter { route in
-                    let key = "\(route.destinationAddress)/\(route.subnetMask)"
+                    let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
                     return seen.insert(key).inserted
                 }
                 if candidates.count > routeBudget { candidates = Array(candidates.prefix(routeBudget)) }
@@ -139,7 +139,7 @@ enum TunnelNetworkSettings {
     }
 
     private static func cidr(from route: NEIPv4Route) -> IPv4CIDR? {
-        let octets = route.subnetMask.split(separator: ".").compactMap { UInt8(String($0)) }
+        let octets = route.destinationSubnetMask.split(separator: ".").compactMap { UInt8(String($0)) }
         guard octets.count == 4 else { return nil }
         let mask = octets.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         let prefix = mask.nonzeroBitCount

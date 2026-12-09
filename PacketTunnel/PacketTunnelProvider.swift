@@ -257,7 +257,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         guard !learned.isEmpty else { lastDirectRouteVersion = version; lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime; return }
         do {
             let settings = try TunnelNetworkSettings.makeNativeL3(
-                endpoint: current.endpoint, account: account, mtu: appliedMTU,
+                endpoint: current.endpoint, account: account, mtu: current.settings.effectiveMTU,
                 preferences: current.settings, policy: activePolicy,
                 dynamicDirectIPv4s: learned)
             try applyNetworkSettings(settings)
