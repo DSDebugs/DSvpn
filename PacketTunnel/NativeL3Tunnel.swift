@@ -767,7 +767,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
 
         directUDPMeta[flowKey] = (request: packet, ihl: ihl, lastActive: now)
-        let udpPayload = Data(packet[ihl + 8...])
+        let udpOffset = ihl + 8
+        let udpPayload = Data(packet[udpOffset...])
         session.writeDatagram(udpPayload) { _ in }
     }
 
