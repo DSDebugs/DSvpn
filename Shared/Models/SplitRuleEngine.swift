@@ -1139,6 +1139,18 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             return .drop
         }
 
+        // 3.4b. Scheme A fallback: learn any in-tunnel destination IP that matches the direct CIDR set.
+        // These are domestic IPs that missed the coarse static CN fallback in the kernel excludedRoutes.
+        // Learning them bumps directIPVersion, and the provider's next throttled excludedRoutes refresh
+        // routes FUTURE connections to these IPs directly. UDP below is also NAT'd userspace (3.5);
+        // TCP has no userspace NAT, so a fresh TCP flow tunnels once, learns, then later flows go direct.
+        if !isGlobalMode, finalAction == .proxy, (proto == 6 || proto == 17),
+           !directIntervals.isEmpty, Self.contains(dstIP, in: directIntervals) {
+            stateLock.withLock { st in
+                learnDirectIPsLocked([dstIP], st: &st)
+            }
+        }
+
         // 3.5. Scheme B (UDP): user-space NAT direct route for domestic non-DNS UDP
         // (QUIC/gaming/STUN) whose destination IP matches the direct CIDR set but was not
         // covered by the kernel excludedRoutes fallback. UDP has no connection handshake, so

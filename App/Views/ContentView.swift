@@ -718,21 +718,21 @@ struct ContentView: View {
                     .lineLimit(1)
             }
             if model.settings.trafficStatsEnabled {
-                HStack(spacing: 5) {
-                    HStack(spacing: 1) {
-                        Text("↓")
-                            .foregroundStyle(DSTheme.sapphire)
-                        Text(VPNModel.formatCompactTraffic(model.todayRxBytes))
-                            .foregroundStyle(.primary)
-                    }
-                    HStack(spacing: 1) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 2) {
                         Text("↑")
                             .foregroundStyle(DSTheme.emerald)
                         Text(VPNModel.formatCompactTraffic(model.todayTxBytes))
                             .foregroundStyle(.primary)
                     }
+                    HStack(spacing: 2) {
+                        Text("↓")
+                            .foregroundStyle(DSTheme.sapphire)
+                        Text(VPNModel.formatCompactTraffic(model.todayRxBytes))
+                            .foregroundStyle(.primary)
+                    }
                 }
-                .font(.caption.weight(.semibold).monospacedDigit())
+                .font(.footnote.weight(.semibold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             } else {
