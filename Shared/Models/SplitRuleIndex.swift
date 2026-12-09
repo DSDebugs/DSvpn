@@ -140,7 +140,7 @@ final class SplitRuleIndex: @unchecked Sendable {
             }
         }
         var h = SHA256(); d.withUnsafeBytes { h.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[40...])) }
-        d.replaceSubrange(8..<40, with: h.finalize()); return d
+        d.replaceSubrange(8..<40, with: Array(h.finalize())); return d
     }
     private func cidr(_ action: RuleAction, _ j: Int) -> IPv4CIDR {
         let i = ips[Self.slot(action)].start + 5*j

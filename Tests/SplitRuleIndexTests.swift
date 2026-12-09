@@ -65,7 +65,7 @@ final class SplitRuleIndexTests: XCTestCase {
         for length in 0..<raw.count { XCTAssertThrowsError(try SplitRuleIndex(data: Data(raw.prefix(length)))) }
         var damaged = raw; damaged[40] ^= 1; XCTAssertThrowsError(try SplitRuleIndex(data: damaged))
         // Corrupt first string length while keeping checksum valid: parser must reject before slicing.
-        damaged.replaceSubrange(41..<45, with: [255,255,255,255]); let hash = SHA256.hash(data: damaged[40...]); damaged.replaceSubrange(8..<40,with:hash)
+        damaged.replaceSubrange(41..<45, with: [255,255,255,255]); let hash = SHA256.hash(data: damaged[40...]); damaged.replaceSubrange(8..<40,with:Array(hash))
         XCTAssertThrowsError(try SplitRuleIndex(data: damaged))
     }
 
