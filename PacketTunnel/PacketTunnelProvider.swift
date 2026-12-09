@@ -205,7 +205,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let directVersion = nativeL3.directRouteVersion()
         if directVersion != lastAppliedDirectRouteVersion {
             let now = ProcessInfo.processInfo.systemUptime
-            if now - lastDirectRouteRefreshUptime >= 0.8 {
+            if now - lastDirectRouteRefreshUptime >= 3.0 {
                 refreshDirectRoutes()
                 lastAppliedDirectRouteVersion = directVersion
                 lastDirectRouteRefreshUptime = now

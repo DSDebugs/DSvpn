@@ -907,10 +907,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var activeFlows: [FlowKey: UInt64] = [:]
         var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
         var recentDirectDNS: [String: TimeInterval] = [:]
-        // Scheme A: LRU-ordered set of learned domestic IPs (max 256) that the tunnel kernel
-        // excludes from the tunnel on the fly. Version bumps on every change so the provider
-        // can throttle a hot `setTunnelNetworkSettings` refresh.
+        // Scheme A: stable LRU set of learned domestic IPs that the tunnel kernel excludes on the
+        // fly. Version bumps only on content change (add/evict), not on LRU re-touch, so a settled
+        // set stops triggering `setTunnelNetworkSettings` churn.
         var directIPSet: [UInt32] = []
+        var directIPCandidateHits: [UInt32: Int] = [:]  // repeat-sightings for a new IP while set is full
         var directIPVersion: UInt64 = 0
     }
 
@@ -932,7 +933,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
     private let maxDNSCache = 256
-    private let maxDirectIPSet = 150
+    private let maxDirectIPSet = 235
+    private let directIPEvictHits = 3
 
     // Cloudflare IPv6 DNS (2606:4700:4700::1111 and ::1001) allowed in strict FINAL == .reject mode.
     private static let cfDNSv6Prefix: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
@@ -971,17 +973,35 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         stateLock.withLock { $0.directIPVersion }
     }
 
-    /// Adds learned domestic IPs into the LRU set. Must be called while already holding `stateLock`
+    /// Adds learned domestic IPs into a stable LRU set. Must be called while already holding `stateLock`
     /// (i.e. from inside a `stateLock.withLock` block) to avoid double-locking.
+    /// While the set has free slots, new IPs are added immediately. Once full, a candidate must be
+    /// seen `directIPEvictHits` times before it evicts the oldest entry — this stops the every-packet
+    /// add/evict churn observed when the set saturated within 20s of tunnel start.
     private func learnDirectIPsLocked(_ ips: [UInt32], st: inout LogState) {
         guard !ips.isEmpty else { return }
         var changed = false
-        for ip in ips where !st.directIPSet.contains(ip) {
-            st.directIPSet.append(ip)
-            changed = true
+        for ip in ips {
+            if st.directIPSet.contains(ip) { continue }
+            if st.directIPSet.count < maxDirectIPSet {
+                st.directIPSet.append(ip)
+                changed = true
+                continue
+            }
+            // Set full: require repeat sightings before evicting the oldest entry.
+            let hits = (st.directIPCandidateHits[ip] ?? 0) + 1
+            if hits >= directIPEvictHits {
+                st.directIPCandidateHits.removeValue(forKey: ip)
+                st.directIPSet.removeFirst()
+                st.directIPSet.append(ip)
+                changed = true
+            } else {
+                st.directIPCandidateHits[ip] = hits
+            }
         }
-        if st.directIPSet.count > maxDirectIPSet {
-            st.directIPSet.removeFirst(st.directIPSet.count - maxDirectIPSet)
+        // Bound the candidate dictionary so long sessions cannot grow it without limit.
+        if st.directIPCandidateHits.count > maxDirectIPSet * 2 {
+            st.directIPCandidateHits.removeAll(keepingCapacity: true)
         }
         if changed { st.directIPVersion &+= 1 }
     }

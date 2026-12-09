@@ -46,10 +46,10 @@ enum TunnelNetworkSettings {
             if preferences.routing.mode == .split {
                 if compiledSplit != nil {
                     // Scheme C (static domestic fallback) + Scheme A (dynamic learned IPs).
-                    // Static coarse CN CIDRs (~185 routes) keep pure-IP domestic traffic direct even
-                    // without any DNS learning; dynamic IPs refine coverage for small/new allocations.
-                    // Budget: 7 LAN + 2 DNS + 185 CN + <=150 dynamic ≈ 344 <= 350 kernel limit.
-                    v4Excluded.append(contentsOf: CNExcludedRoutes.cnRoutes())
+                    // Static CN CIDRs are capped to the 100 largest blocks (/10-/12 first) so pure-IP
+                    // domestic traffic still goes direct; dynamic IPs refine small/new allocations.
+                    // Budget: 7 LAN + 2 DNS + 100 CN + <=235 dynamic ≈ 344 <= 350 kernel limit.
+                    v4Excluded.append(contentsOf: CNExcludedRoutes.cnRoutes(limit: 100))
                     v4Excluded.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
                 } else {
                     v4Excluded = CNExcludedRoutes.splitRoutes(for: preferences.routing.region)

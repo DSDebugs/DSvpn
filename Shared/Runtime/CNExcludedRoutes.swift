@@ -96,11 +96,25 @@ enum CNExcludedRoutes {
     }
 
     /// Scheme C: static coarse-grained China mainland IPv4 fallback (without LAN) for kernel
-    /// `excludedRoutes`. ~185 /10-/16 routes keep pure-IP domestic traffic direct even when the
-    /// dynamic (Scheme A) learned-IP set is still empty. `lanRoutes()` is already prepended by
-    /// the caller, so it is intentionally not included here to avoid duplicate routes.
-    static func cnRoutes() -> [NEIPv4Route] {
-        cnCIDRs.map { NEIPv4Route(destinationAddress: $0.0, subnetMask: subnetMask(forPrefix: $0.1)) }
+    /// `excludedRoutes`. Keeps pure-IP domestic traffic direct even when the dynamic (Scheme A)
+    /// learned-IP set is still empty. `lanRoutes()` is already prepended by the caller, so it is
+    /// intentionally not included here to avoid duplicate routes.
+    ///
+    /// Budget-aware: the caller passes `limit` so static + dynamic routes stay under the ~350
+    /// kernel budget. Large blocks (/10-/12) are prioritized over fine-grained (/15-/16) so the
+    /// reduced static set still covers the bulk of domestic address space.
+    static func cnRoutes(limit: Int? = nil) -> [NEIPv4Route] {
+        let selected: [(String, Int)]
+        if let limit, limit < cnCIDRs.count {
+            let indexed = cnCIDRs.enumerated().sorted { a, b in
+                if a.element.1 != b.element.1 { return a.element.1 < b.element.1 }  // smaller prefix (larger block) first
+                return a.offset < b.offset
+            }
+            selected = Array(indexed.prefix(limit).map(\.element))
+        } else {
+            selected = cnCIDRs
+        }
+        return selected.map { NEIPv4Route(destinationAddress: $0.0, subnetMask: subnetMask(forPrefix: $0.1)) }
     }
 
     static func splitRoutes(for region: RoutingRegion) -> [NEIPv4Route] {
