@@ -39,6 +39,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var scratchOut = [UInt8](repeating: 0, count: 4096)
     private var directDNSSession: NWUDPSession?
     private var pendingDirectDNS: [UInt16: (request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
+    // Scheme B: user-space UDP NAT for domestic non-DNS UDP (QUIC/gaming/STUN).
+    // All accesses happen on `queue`, so no extra lock is required.
+    private var directUDPSessions: [String: NWUDPSession] = [:]   // key: "srcIP:srcPort:dstIP:dstPort"
+    private var directUDPMeta: [String: (request: Data, ihl: Int, lastActive: TimeInterval)] = [:]
     private let filterLock = OSAllocatedUnfairLock<L3PacketFilterRuntime?>(initialState: nil)
     private let hadWriteErrors = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let rxQueueLock = OSAllocatedUnfairLock<RXQueueState>(initialState: RXQueueState())
@@ -50,6 +54,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private static let maxInFlightWrites = 32
     private static let protoV4 = NSNumber(value: AF_INET)
     private static let protoV6 = NSNumber(value: AF_INET6)
+    private static let maxDirectUDPFlows = 128
+    private static let directUDPIdleTimeout: TimeInterval = 60
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
     private static let awgI1Suffix: [UInt8] = [
@@ -232,6 +238,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             udpSession = nil
         }
         resetDirectDNSSessionLocked()
+        resetDirectUDPFlowsLocked()
         handle = nextHandle
         udpSession = nextSession
         consecutiveWriteErrors = 0
@@ -303,6 +310,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             udpSession = nil
         }
         resetDirectDNSSessionLocked()
+        resetDirectUDPFlowsLocked()
         if let h = handle {
             dsvpn_l3_free(h)
             handle = nil
@@ -334,6 +342,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 if !self.pendingDirectDNS.isEmpty {
                     self.flushExpiredDirectDNSLocked(handle: handle, session: session)
                 }
+                self.flushExpiredDirectUDPFlowsLocked()
             }
         }
         t.resume()
@@ -385,6 +394,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 continue
                             case .directDNS(let qname, let origPacket, let ihl):
                                 self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
+                                continue
+                            case .directUDP(let targetIP, let targetPort, let origPacket, let ihl):
+                                self.forwardDirectUDPLocked(targetIP: targetIP, targetPort: targetPort, packet: origPacket, ihl: ihl)
                                 continue
                             }
                         }
@@ -724,5 +736,92 @@ final class NativeL3Tunnel: @unchecked Sendable {
         if !fallbackOut.isEmpty {
             sendNetworkDatagrams(fallbackOut, via: session)
         }
+    }
+
+    // MARK: - User-space UDP NAT (Scheme B: domestic non-DNS UDP direct route)
+
+    private func forwardDirectUDPLocked(targetIP: UInt32, targetPort: UInt16, packet: Data, ihl: Int) {
+        guard packet.count >= ihl + 8, let provider else { return }
+        let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
+        let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
+        let flowKey = "\(srcIP):\(srcPort):\(targetIP):\(targetPort)"
+        let now = ProcessInfo.processInfo.systemUptime
+
+        let session: NWUDPSession
+        if let existing = directUDPSessions[flowKey] {
+            session = existing
+        } else {
+            if directUDPSessions.count >= Self.maxDirectUDPFlows {
+                evictOldestDirectUDPFlowLocked()
+            }
+            let remote = NWHostEndpoint(hostname: Self.ipString(targetIP), port: "\(targetPort)")
+            let s = provider.createUDPSession(to: remote, from: nil)
+            s.setReadHandler({ [weak self] datagrams, error in
+                guard let self, error == nil, let datagrams, !datagrams.isEmpty else { return }
+                self.queue.async {
+                    self.handleDirectUDPReplyLocked(flowKey: flowKey, datagrams: datagrams)
+                }
+            }, maxDatagrams: 32)
+            directUDPSessions[flowKey] = s
+            session = s
+        }
+
+        directUDPMeta[flowKey] = (request: packet, ihl: ihl, lastActive: now)
+        let udpPayload = Data(packet[ihl + 8...])
+        session.writeDatagram(udpPayload) { _ in }
+    }
+
+    private func handleDirectUDPReplyLocked(flowKey: String, datagrams: [Data]) {
+        guard running, let provider, let meta = directUDPMeta[flowKey] else { return }
+        directUDPMeta[flowKey] = (request: meta.request, ihl: meta.ihl, lastActive: ProcessInfo.processInfo.systemUptime)
+        var replies: [Data] = []
+        var protos: [NSNumber] = []
+        replies.reserveCapacity(datagrams.count)
+        protos.reserveCapacity(datagrams.count)
+        for dgram in datagrams {
+            if let reply = L3PacketFilterRuntime.wrapIPv4UDPResponse(request: meta.request, ihl: meta.ihl, udpPayload: dgram) {
+                replies.append(reply)
+                protos.append(Self.protoV4)
+            }
+        }
+        if !replies.isEmpty {
+            provider.packetFlow.writePackets(replies, withProtocols: protos)
+        }
+    }
+
+    private func flushExpiredDirectUDPFlowsLocked() {
+        guard !directUDPMeta.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let expired = directUDPMeta.compactMap { (k, v) in (now - v.lastActive >= Self.directUDPIdleTimeout) ? k : nil }
+        guard !expired.isEmpty else { return }
+        for key in expired {
+            directUDPMeta.removeValue(forKey: key)
+            if let s = directUDPSessions.removeValue(forKey: key) {
+                s.setReadHandler({ _, _ in }, maxDatagrams: 0)
+                s.cancel()
+            }
+        }
+    }
+
+    private func evictOldestDirectUDPFlowLocked() {
+        guard let oldest = directUDPMeta.min(by: { $0.value.lastActive < $1.value.lastActive })?.key else { return }
+        directUDPMeta.removeValue(forKey: oldest)
+        if let s = directUDPSessions.removeValue(forKey: oldest) {
+            s.setReadHandler({ _, _ in }, maxDatagrams: 0)
+            s.cancel()
+        }
+    }
+
+    private func resetDirectUDPFlowsLocked() {
+        for (_, s) in directUDPSessions {
+            s.setReadHandler({ _, _ in }, maxDatagrams: 0)
+            s.cancel()
+        }
+        directUDPSessions.removeAll(keepingCapacity: true)
+        directUDPMeta.removeAll(keepingCapacity: true)
+    }
+
+    private static func ipString(_ ip: UInt32) -> String {
+        "\(ip >> 24).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
     }
 }

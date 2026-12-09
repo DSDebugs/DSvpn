@@ -45,8 +45,11 @@ enum TunnelNetworkSettings {
                 : [NEIPv4Route.default()]
             if preferences.routing.mode == .split {
                 if compiledSplit != nil {
-                    // Scheme A: exclude only the small dynamic set of learned domestic IPs instead of
-                    // the full (multi-thousand) direct CIDR list, keeping well inside the ~350 route budget.
+                    // Scheme C (static domestic fallback) + Scheme A (dynamic learned IPs).
+                    // Static coarse CN CIDRs (~185 routes) keep pure-IP domestic traffic direct even
+                    // without any DNS learning; dynamic IPs refine coverage for small/new allocations.
+                    // Budget: 7 LAN + 2 DNS + 185 CN + <=150 dynamic ≈ 344 <= 350 kernel limit.
+                    v4Excluded.append(contentsOf: CNExcludedRoutes.cnRoutes())
                     v4Excluded.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
                 } else {
                     v4Excluded = CNExcludedRoutes.splitRoutes(for: preferences.routing.region)

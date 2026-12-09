@@ -858,6 +858,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         case drop
         case localReply(Data, Int32)
         case directDNS(qname: String, originalPacket: Data, ihl: Int)
+        case directUDP(targetIP: UInt32, targetPort: UInt16, originalPacket: Data, ihl: Int)
     }
 
     /// High-frequency China mainland primary domains resolved directly via domestic DNS (223.5.5.5)
@@ -931,7 +932,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
     private let maxDNSCache = 256
-    private let maxDirectIPSet = 256
+    private let maxDirectIPSet = 150
 
     // Cloudflare IPv6 DNS (2606:4700:4700::1111 and ::1001) allowed in strict FINAL == .reject mode.
     private static let cfDNSv6Prefix: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
@@ -1136,6 +1137,24 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 note: "已拦截"
             )
             return .drop
+        }
+
+        // 3.5. Scheme B (UDP): user-space NAT direct route for domestic non-DNS UDP
+        // (QUIC/gaming/STUN) whose destination IP matches the direct CIDR set but was not
+        // covered by the kernel excludedRoutes fallback. UDP has no connection handshake, so
+        // setTunnelNetworkSettings arrives too late — NAT in userspace instead.
+        if proto == 17, dstPort != 53, !isGlobalMode, finalAction == .proxy,
+           !directIntervals.isEmpty, Self.contains(dstIP, in: directIntervals) {
+            recordFlowOutbound(
+                protoNum: proto,
+                dstIP: dstIP,
+                dstPort: dstPort,
+                action: .direct,
+                ruleDetail: "IP-CIDR · \(directRuleName)",
+                bytes: UInt64(packet.count),
+                note: "UDP 直连"
+            )
+            return .directUDP(targetIP: dstIP, targetPort: dstPort, originalPacket: packet, ihl: ihl)
         }
 
         // 4. Allowed TCP/UDP outbound flow through tunnel (PROXY)
@@ -1579,6 +1598,50 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 note: "内核直连"
             )
         }
+    }
+
+    /// Wraps a raw UDP payload (received from a user-space UDP NAT session) back into a valid
+    /// IPv4 + UDP reply packet addressed to the original flow source. Generalized from the
+    /// domestic-DNS forwarder: swaps src/dst IP + ports and recomputes the IPv4 header checksum.
+    static func wrapIPv4UDPResponse(request: Data, ihl: Int, udpPayload: Data) -> Data? {
+        let totalCount = ihl + 8 + udpPayload.count
+        guard request.count >= ihl + 8, totalCount <= Int(UInt16.max) else { return nil }
+        var reply = Data(capacity: totalCount)
+        reply.append(request.prefix(ihl + 8))
+        reply.append(udpPayload)
+
+        let totalLen = UInt16(totalCount)
+        reply[2] = UInt8(totalLen >> 8)
+        reply[3] = UInt8(totalLen & 0xFF)
+
+        for i in 0..<4 {
+            let tmp = reply[12 + i]
+            reply[12 + i] = reply[16 + i]
+            reply[16 + i] = tmp
+        }
+        reply[8] = 64
+        reply[10] = 0
+        reply[11] = 0
+        var sum: UInt32 = 0
+        var i = 0
+        while i < ihl {
+            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+            i += 2
+        }
+        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        let csum = ~UInt16(sum & 0xFFFF)
+        reply[10] = UInt8(csum >> 8)
+        reply[11] = UInt8(csum & 0xFF)
+
+        let s0 = reply[ihl]; let s1 = reply[ihl + 1]
+        reply[ihl] = reply[ihl + 2]; reply[ihl + 1] = reply[ihl + 3]
+        reply[ihl + 2] = s0; reply[ihl + 3] = s1
+        let udpLen = UInt16(8 + udpPayload.count)
+        reply[ihl + 4] = UInt8(udpLen >> 8)
+        reply[ihl + 5] = UInt8(udpLen & 0xFF)
+        reply[ihl + 6] = 0
+        reply[ihl + 7] = 0
+        return reply
     }
 
     /// Wraps a raw DNS response payload (received from 223.5.5.5:53) back into a valid IPv4 + UDP reply packet.

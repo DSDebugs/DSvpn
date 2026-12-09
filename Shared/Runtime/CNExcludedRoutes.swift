@@ -95,6 +95,14 @@ enum CNExcludedRoutes {
         lanCIDRs.map { NEIPv4Route(destinationAddress: $0.0, subnetMask: $0.1) }
     }
 
+    /// Scheme C: static coarse-grained China mainland IPv4 fallback (without LAN) for kernel
+    /// `excludedRoutes`. ~185 /10-/16 routes keep pure-IP domestic traffic direct even when the
+    /// dynamic (Scheme A) learned-IP set is still empty. `lanRoutes()` is already prepended by
+    /// the caller, so it is intentionally not included here to avoid duplicate routes.
+    static func cnRoutes() -> [NEIPv4Route] {
+        cnCIDRs.map { NEIPv4Route(destinationAddress: $0.0, subnetMask: subnetMask(forPrefix: $0.1)) }
+    }
+
     static func splitRoutes(for region: RoutingRegion) -> [NEIPv4Route] {
         var routes = lanRoutes()
         guard region == .cn else { return routes }
