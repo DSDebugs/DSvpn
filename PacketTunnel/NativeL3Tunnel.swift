@@ -139,16 +139,30 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
     }
 
-    func reloadPacketFilter(splitMode: Bool, preloadedCompiled: CompiledPacketFilter? = nil) {
-        let compiled = splitMode
-            ? (preloadedCompiled ?? SplitRuleStore.shared.loadCompiled() ?? CompiledPacketFilter.globalPassThrough())
-            : CompiledPacketFilter.globalPassThrough()
-        let nextFilter = L3PacketFilterRuntime(compiled: compiled, isGlobalMode: !splitMode)
-        filterLock.withLock { current in
-            if let existing = current {
-                nextFilter.inheritState(from: existing)
-            }
-            current = nextFilter
+    func makeFilter(_ policy: ProviderRoutingPolicy) -> L3PacketFilterRuntime {
+        switch policy {
+        case .global: return L3PacketFilterRuntime(compiled: .globalPassThrough(), isGlobalMode: true)
+        case .split(let index): return L3PacketFilterRuntime(index: index)
+        }
+    }
+
+    // Drain packet batches on their own queue before changing generation. Do not inherit
+    // DNS answers, policy decisions or outstanding direct sockets from the old ruleset.
+    func installFilter(_ filter: L3PacketFilterRuntime) {
+        queue.sync {
+            resetDirectDNSSessionLocked()
+            resetDirectUDPFlowsLocked()
+            filterLock.withLock { $0 = filter }
+        }
+    }
+
+    func currentFilter() -> L3PacketFilterRuntime? { filterLock.withLock { $0 } }
+
+    private var policyTransition = false
+    func setPolicyTransition(_ active: Bool) {
+        queue.sync {
+            policyTransition = active
+            if active { resetDirectDNSSessionLocked(); resetDirectUDPFlowsLocked() }
         }
     }
 
@@ -164,15 +178,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
         filterLock.withLock { $0 }?.clearLogs()
     }
 
-    /// Scheme A: current learned domestic IPs to install into kernel excludedRoutes.
-    func directRouteIPs() -> [IPv4CIDR] {
-        filterLock.withLock { $0 }?.currentDirectIPv4s() ?? []
-    }
-
-    /// Scheme A: version of the learned direct-IP set; provider polls this to throttle hot refreshes.
-    func directRouteVersion() -> UInt64 {
-        filterLock.withLock { $0 }?.directIPVersionValue() ?? 0
-    }
 
     /// Rebuilds the underlying NWUDPSession and BoringTun session after device sleep/wake or network path changes.
     func reconnectForWake(reason: String = "wake") {
@@ -372,6 +377,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 autoreleasepool {
                     self.readingFromFlow = false
                     guard self.running, let handle = self.handle, let session = self.udpSession else { return }
+                    if self.policyTransition {
+                        self.startFlowReadLoopLocked()
+                        return
+                    }
                     var outgoing: [Data] = []
                     outgoing.reserveCapacity(packets.count)
                     var localReplies: [Data] = []
@@ -492,7 +501,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 }
                 return extracted
             }
-            guard !slice.isEmpty else { return }
+            guard !slice.isEmpty, !self.policyTransition else { return }
 
             let totalDatagrams = slice.reduce(0) { $0 + $1.count }
             var toTunnelPackets: [Data] = []
@@ -759,6 +768,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             s.setReadHandler({ [weak self] datagrams, error in
                 guard let self, error == nil, let datagrams, !datagrams.isEmpty else { return }
                 self.queue.async {
+                    guard self.directUDPSessions[flowKey] === s else { return }
                     self.handleDirectUDPReplyLocked(flowKey: flowKey, datagrams: datagrams)
                 }
             }, maxDatagrams: 32)

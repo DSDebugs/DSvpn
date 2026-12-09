@@ -1,99 +1,127 @@
 import Foundation
 import NetworkExtension
 
+/// One immutable policy per provider generation. A split policy can never silently become global.
+enum ProviderRoutingPolicy {
+    case global
+    case split(SplitRuleIndex)
+
+    var revision: String? {
+        if case .split(let index) = self { return index.revision }
+        return nil
+    }
+
+    static func load(mode: RoutingMode, using loader: () throws -> SplitRuleIndex = { try SplitRuleStore.shared.loadIndex() }) throws -> Self {
+        switch mode {
+        case .global: return .global
+        case .split: return .split(try loader())
+        }
+    }
+
+    func validate(requestedRevision: String?) throws {
+        guard revision == requestedRevision else { throw WARPError.message("规则版本已变化，请重新应用。") }
+    }
+}
+
 enum TunnelNetworkSettings {
-    /// Builds NEPacketTunnelNetworkSettings for Native L3 (Rust BoringTun) mode.
-    /// Uses Cloudflare WARP's real assigned interface IPv4/IPv6 and kernel-level excludedRoutes for split routing.
-    static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings = UserSettings(),
-        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [], preloadedCompiled: CompiledPacketFilter? = nil,
-        dynamicDirectIPv4s: [IPv4CIDR] = []) throws -> NEPacketTunnelNetworkSettings {
+    static let routeBudget = 350
+
+    static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings,
+        policy: ProviderRoutingPolicy, systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = []) throws -> NEPacketTunnelNetworkSettings {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
-        guard !account.ipv4.isEmpty else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
-        let transport = endpoint.transportEndpoint
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: transport.host)
+        guard IPAddressFamily.ipv4.contains(account.ipv4) else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
+        guard (policy.revision != nil) == (preferences.routing.mode == .split) else { throw WARPError.message("路由索引与模式不匹配。") }
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: endpoint.transportEndpoint.host)
         settings.mtu = NSNumber(value: mtu)
-
         let v4 = NEIPv4Settings(addresses: [account.ipv4], subnetMasks: ["255.255.255.255"])
-        let compiledSplit = preferences.routing.mode == .split ? (preloadedCompiled ?? SplitRuleStore.shared.loadCompiled()) : nil
-        let effectiveFinal = compiledSplit?.finalAction ?? .proxy
-
-        let customIPsForRoutes = ((try? preferences.dnsServers()) ?? []).compactMap { entry -> String? in
-            guard let url = URLComponents(string: entry), let host = url.host else { return nil }
-            let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            return IPAddressFamily.allCases.contains(where: { $0.contains(clean) }) ? clean : nil
+        let customIPs = ((try? preferences.dnsServers()) ?? []).compactMap { entry -> String? in
+            guard let raw = URLComponents(string: entry)?.host else { return nil }
+            let host = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return IPAddressFamily.allCases.contains { $0.contains(host) } ? host : nil
         }
-        let activeDNSServers = customIPsForRoutes.isEmpty
-            ? (preferences.addressFamily == .ipv6 ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"])
-            : customIPsForRoutes
-
-        var v4Excluded: [NEIPv4Route] = CNExcludedRoutes.lanRoutes() + [
-            NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
-            NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
-        ]
-        if preferences.routing.mode == .split, let compiledSplit, effectiveFinal == .direct {
-            // Blacklist mode (FINAL == DIRECT): only route proxy/reject IP rules + tunnel DNS into the tunnel.
-            var included: [NEIPv4Route] = []
-            for server in activeDNSServers where IPAddressFamily.ipv4.contains(server) {
-                included.append(NEIPv4Route(destinationAddress: server, subnetMask: "255.255.255.255"))
+        let dnsServers = customIPs.isEmpty
+            ? (preferences.addressFamily == .ipv6 ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"]) : customIPs
+        let dnsHosts = preferences.doNotSetDNS ? systemDNS : dnsServers
+        let dnsV4 = dnsHosts.compactMap { IPv4CIDR(cidrString: $0) }
+        var v6Includes: [NEIPv6Route] = [NEIPv6Route.default()]
+        var v6Excludes: [NEIPv6Route] = []
+        v4.includedRoutes = [NEIPv4Route.default()]
+        switch policy {
+        case .global:
+            // Global keeps the existing LAN and system-DNS exceptions.
+            if preferences.doNotSetDNS {
+                v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
+                                     NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
+                v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
+                              NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
             }
-            included.append(contentsOf: compiledSplit.proxyIPv4.map(\.neIPv4Route))
-            included.append(contentsOf: compiledSplit.rejectIPv4.map(\.neIPv4Route))
-            v4.includedRoutes = included.isEmpty ? [NEIPv4Route(destinationAddress: "1.1.1.1", subnetMask: "255.255.255.255")] : included
-        } else {
-            v4.includedRoutes = preferences.doNotSetDNS
-                ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
-                : [NEIPv4Route.default()]
-            if preferences.routing.mode == .split {
-                if compiledSplit != nil {
-                    // Scheme C (static domestic fallback) + Scheme A (dynamic learned IPs).
-                    // Static CN CIDRs are capped to the 100 largest blocks (/10-/12 first) so pure-IP
-                    // domestic traffic still goes direct; dynamic IPs refine small/new allocations.
-                    // Budget: 7 LAN + 2 DNS + 100 CN + <=235 dynamic ≈ 344 <= 350 kernel limit.
-                    v4Excluded.append(contentsOf: CNExcludedRoutes.cnRoutes(limit: 100))
-                    v4Excluded.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
-                } else {
-                    v4Excluded = CNExcludedRoutes.splitRoutes(for: preferences.routing.region)
+            var exclusions = CNExcludedRoutes.lanRoutes()
+            let hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }
+                + (preferences.doNotSetDNS ? systemDNS : []) + ["223.5.5.5", "119.29.29.29"]
+            for host in Set(hosts) {
+                if let cidr = IPv4CIDR(cidrString: host) { exclusions.append(cidr.neIPv4Route) }
+                else if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
+            }
+            v4.excludedRoutes = exclusions
+        case .split(let index):
+            // Provider-created outer UDP sockets are outside packetFlow. A system-wide /32 for
+            // their peer would exempt *application* traffic to that IP as well. No such exception.
+            if index.finalAction == .direct {
+                guard !index.hasProtectedDomainRules, !preferences.doNotSetDNS || !systemDNS.isEmpty else {
+                    throw WARPError.message("直连兜底无法安全表达域名保护规则或未知系统 DNS。")
                 }
-            }
-        }
-        var v6Excluded: [NEIPv6Route] = []
-
-        var seen = Set<String>()
-        for server in ([endpoint] + additionalEndpoints).map(\.transportEndpoint) where seen.insert(server.host).inserted {
-            if server.family == .ipv6 {
-                v6Excluded.append(NEIPv6Route(destinationAddress: server.host, networkPrefixLength: 128))
-            } else {
-                v4Excluded.append(NEIPv4Route(destinationAddress: server.host, subnetMask: "255.255.255.255"))
-            }
-        }
-        if preferences.doNotSetDNS {
-            for server in Set(systemDNS) where !seen.contains(server) {
-                if IPAddressFamily.ipv4.contains(server) {
-                    v4Excluded.append(NEIPv4Route(destinationAddress: server, subnetMask: "255.255.255.255"))
-                } else if IPAddressFamily.ipv6.contains(server) {
-                    v6Excluded.append(NEIPv6Route(destinationAddress: server, networkPrefixLength: 128))
+                var routes = Set(dnsV4)
+                for action in [RuleAction.reject, .proxy] {
+                    routes.formUnion(try index.cidrs(for: action, limit: routeBudget))
                 }
+                v6Includes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map { NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128) }
+                guard routes.count + v6Includes.count <= routeBudget else { throw WARPError.message("受保护路由超过系统预算，已拒绝应用。") }
+                v4.includedRoutes = routes.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
+            } else if index.finalAction == .proxy, !preferences.doNotSetDNS || !systemDNS.isEmpty {
+                // No learned DNS answers, approximate CN aggregates, LAN or public resolver exemptions.
+                v4.excludedRoutes = index.safeDirectCIDRs(limit: routeBudget - 2).filter { cidr in
+                    cidr.prefix > 0 && !dnsV4.contains { cidr.overlaps($0) }
+                }.map(\.neIPv4Route)
             }
         }
-        v4.excludedRoutes = v4Excluded
         settings.ipv4Settings = v4
-
-        if preferences.addressFamily == .ipv6, !account.ipv6.isEmpty {
+        if preferences.addressFamily == .ipv6 || preferences.routing.mode == .split {
+            guard IPAddressFamily.ipv6.contains(account.ipv6) else { throw WARPError.message("无法安全设置 IPv6 路由，账号缺少 IPv6 隧道地址。") }
             let v6 = NEIPv6Settings(addresses: [account.ipv6], networkPrefixLengths: [128])
-            v6.includedRoutes = preferences.doNotSetDNS
-                ? [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1), NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
-                : [NEIPv6Route.default()]
-            if !v6Excluded.isEmpty { v6.excludedRoutes = v6Excluded }
+            v6.includedRoutes = v6Includes
+            v6.excludedRoutes = v6Excludes
             settings.ipv6Settings = v6
         }
-
         if !preferences.doNotSetDNS {
-            let dns = NEDNSSettings(servers: activeDNSServers)
-            dns.matchDomains = [""]
-            dns.matchDomainsNoSearch = true
+            let dns = NEDNSSettings(servers: dnsServers)
+            dns.matchDomains = [""]; dns.matchDomainsNoSearch = true
             settings.dnsSettings = dns
         }
         return settings
+    }
+
+    // Legacy Clash TUN callers supply the in-tunnel DNS listener rather than a WARP account.
+    // Clash evaluates policy in userspace; unlike Native L3 it uses synthetic interface addresses.
+    static func make(endpoint: WARPEndpoint, mtu: Int, dnsAddress: String, preferences: UserSettings = UserSettings(),
+        systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = []) throws -> NEPacketTunnelNetworkSettings {
+        guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
+        let result = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: endpoint.transportEndpoint.host)
+        result.mtu = NSNumber(value: mtu)
+        let v4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
+        let v6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::1"], networkPrefixLengths: [126])
+        v4.includedRoutes = preferences.doNotSetDNS ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")] : [.default()]
+        v6.includedRoutes = preferences.doNotSetDNS ? [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1), NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)] : [.default()]
+        let hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host } + (preferences.doNotSetDNS ? systemDNS : [])
+        var seen = Set<String>()
+        let unique = hosts.filter { seen.insert($0).inserted }
+        v4.excludedRoutes = unique.filter { IPAddressFamily.ipv4.contains($0) }.map { NEIPv4Route(destinationAddress: $0, subnetMask: "255.255.255.255") }
+        v6.excludedRoutes = unique.filter { IPAddressFamily.ipv6.contains($0) }.map { NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128) }
+        result.ipv4Settings = v4; result.ipv6Settings = v6
+        if !preferences.doNotSetDNS {
+            let dns = NEDNSSettings(servers: [dnsAddress]); dns.matchDomains = [""]; dns.matchDomainsNoSearch = true
+            result.dnsSettings = dns
+        }
+        return result
     }
 
     static func parseSystemDNS(_ lines: String) -> [String] {

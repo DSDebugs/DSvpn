@@ -66,9 +66,9 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
     init?(cidrString: String) {
         let trimmed = cidrString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let parts = trimmed.split(separator: "/", maxSplits: 1)
+        let parts = trimmed.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         let ipPart = String(parts[0])
-        let octets = ipPart.split(separator: ".")
+        let octets = ipPart.split(separator: ".", omittingEmptySubsequences: false)
         guard octets.count == 4 else { return nil }
         var value: UInt32 = 0
         for part in octets {
@@ -110,18 +110,17 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
         (ip & mask) == network
     }
 
+    func overlaps(_ other: IPv4CIDR) -> Bool { start <= other.end && other.start <= end }
+
     /// Converts CIDRs into sorted, non-overlapping, coalesced closed intervals `[start, end]`.
     static func normalizedIntervals(from cidrs: [IPv4CIDR]) -> [(UInt32, UInt32)] {
-        let raw: [(UInt32, UInt32)] = cidrs.compactMap { c in
-            guard c.prefix > 0 else { return nil } // Never accidentally swallow 0.0.0.0/0
-            return (c.start, c.end)
-        }
-        return mergeIntervals(raw)
+        mergeIntervals(cidrs.map { ($0.start, $0.end) })
     }
 
     /// Merges overlapping or adjacent closed intervals `[start, end]`.
     static func mergeIntervals(_ raw: [(UInt32, UInt32)]) -> [(UInt32, UInt32)] {
         guard !raw.isEmpty else { return [] }
+        // Subtraction output must be canonical before another priority layer consumes it.
         let sorted = raw.sorted { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 > $1.1) }
         var merged: [(UInt32, UInt32)] = []
         merged.reserveCapacity(sorted.count)
@@ -172,44 +171,13 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
         return result
     }
 
-    /// Merges overlapping/adjacent IPv4 ranges and optionally aggregates tiny gaps to stay within iOS route limits.
+    /// Route budgets belong at installation. Never widen across a gap or discard a rule.
     static func compact(_ cidrs: [IPv4CIDR], maxCount: Int) -> [IPv4CIDR] {
         compactIntervals(normalizedIntervals(from: cidrs), maxCount: maxCount)
     }
 
     static func compactIntervals(_ intervals: [(UInt32, UInt32)], maxCount: Int) -> [IPv4CIDR] {
-        var merged = mergeIntervals(intervals)
-        guard !merged.isEmpty else { return [] }
-
-        // Convert merged intervals into exact minimal CIDRs
-        var exact = intervalsToCIDRs(merged)
-        if exact.count <= maxCount { return exact }
-
-        // If count exceeds iOS route budget, progressively merge tiny gaps (up to /20 gap max to avoid foreign IP overlap)
-        var maxGap: UInt32 = 256
-        while exact.count > maxCount && maxGap <= 8_192 {
-            var relaxed: [(UInt32, UInt32)] = []
-            relaxed.reserveCapacity(merged.count)
-            for (s, e) in merged {
-                if let last = relaxed.last, s > last.1 {
-                    let gap = UInt64(s) - UInt64(last.1) - 1
-                    // Do not bridge across major /8 boundaries to preserve accuracy
-                    if gap <= UInt64(maxGap) && (last.1 >> 24) == (s >> 24) {
-                        relaxed[relaxed.count - 1].1 = max(last.1, e)
-                        continue
-                    }
-                }
-                relaxed.append((s, e))
-            }
-            merged = relaxed
-            exact = intervalsToCIDRs(merged)
-            maxGap <<= 2
-        }
-        if exact.count > maxCount {
-            // Keep largest blocks first if still above cap
-            return Array(exact.sorted { $0.prefix < $1.prefix }.prefix(maxCount))
-        }
-        return exact
+        intervalsToCIDRs(mergeIntervals(intervals))
     }
 
     private static func intervalsToCIDRs(_ intervals: [(UInt32, UInt32)]) -> [IPv4CIDR] {
@@ -415,7 +383,7 @@ struct CompiledPacketFilter: Codable, Sendable {
     /// Valid 64-char lowercase hex SHA-256 fallback digest (satisfies `RoutingManifest.isDigest`).
     static let defaultRevision = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-    let revision: String
+    var revision: String
     let finalAction: RuleAction
     let directIPv4: [IPv4CIDR]
     let proxyIPv4: [IPv4CIDR]
@@ -427,6 +395,30 @@ struct CompiledPacketFilter: Codable, Sendable {
     var proxyRuleName: String? = nil
     var rejectRuleName: String? = nil
     var directDomainSuffixes: [String]? = nil
+
+    var directExactDomains: [String]? = nil
+    var directDomainKeywords: [String]? = nil
+    var proxyExactDomains: [String]? = nil
+    var proxyDomainSuffixes: [String]? = nil
+    var proxyDomainKeywords: [String]? = nil
+    var domainGroups: [SplitDomainGroup]? = nil
+
+    var effectiveDomainGroups: [SplitDomainGroup] {
+        domainGroups ?? [
+            SplitDomainGroup(action: .reject, exact: rejectExactDomains, suffix: rejectDomainSuffixes, keyword: rejectDomainKeywords),
+            SplitDomainGroup(action: .proxy, exact: proxyExactDomains ?? [], suffix: proxyDomainSuffixes ?? [], keyword: proxyDomainKeywords ?? []),
+            SplitDomainGroup(action: .direct, exact: directExactDomains ?? [], suffix: directDomainSuffixes ?? [], keyword: directDomainKeywords ?? [])
+        ].filter { !$0.exact.isEmpty || !$0.suffix.isEmpty || !$0.keyword.isEmpty }
+    }
+
+    static func make(finalAction: RuleAction, ips: [[IPv4CIDR]], groups: [SplitDomainGroup], names: [String?], revision: String) -> Self {
+        let direct = groups.filter { $0.action == .direct }, proxy = groups.filter { $0.action == .proxy }, reject = groups.filter { $0.action == .reject }
+        return Self(revision: revision, finalAction: finalAction, directIPv4: ips[0], proxyIPv4: ips[1], rejectIPv4: ips[2],
+                    rejectExactDomains: reject.flatMap(\.exact), rejectDomainSuffixes: reject.flatMap(\.suffix), rejectDomainKeywords: reject.flatMap(\.keyword),
+                    directRuleName: names[0], proxyRuleName: names[1], rejectRuleName: names[2], directDomainSuffixes: direct.flatMap(\.suffix),
+                    directExactDomains: direct.flatMap(\.exact), directDomainKeywords: direct.flatMap(\.keyword), proxyExactDomains: proxy.flatMap(\.exact),
+                    proxyDomainSuffixes: proxy.flatMap(\.suffix), proxyDomainKeywords: proxy.flatMap(\.keyword), domainGroups: groups)
+    }
 
     static func globalPassThrough() -> CompiledPacketFilter {
         CompiledPacketFilter(
@@ -451,59 +443,17 @@ struct CompiledPacketFilter: Codable, Sendable {
         rejectDomainSuffixes: [String],
         rejectDomainKeywords: [String]
     ) -> String {
-        var hasher = SHA256()
-        hasher.update(data: Data("v2|\(finalAction.rawValue)|".utf8))
-        func feedCIDRs(_ tag: String, _ list: [IPv4CIDR]) {
-            hasher.update(data: Data(tag.utf8))
-            for c in list {
-                var n = c.network.bigEndian
-                withUnsafeBytes(of: &n) { hasher.update(bufferPointer: $0) }
-                var p = c.prefix
-                withUnsafeBytes(of: &p) { hasher.update(bufferPointer: $0) }
-            }
-        }
-        func feedStrings(_ tag: String, _ list: [String]) {
-            hasher.update(data: Data(tag.utf8))
-            for s in list.sorted() {
-                hasher.update(data: Data(s.utf8))
-                hasher.update(data: Data([0]))
-            }
-        }
-        feedCIDRs("D:", directIPv4)
-        feedCIDRs("P:", proxyIPv4)
-        feedCIDRs("R:", rejectIPv4)
-        feedStrings("E:", rejectExactDomains)
-        feedStrings("S:", rejectDomainSuffixes)
-        feedStrings("K:", rejectDomainKeywords)
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let policy = Self(revision: "", finalAction: finalAction, directIPv4: directIPv4, proxyIPv4: proxyIPv4, rejectIPv4: rejectIPv4,
+                          rejectExactDomains: rejectExactDomains, rejectDomainSuffixes: rejectDomainSuffixes, rejectDomainKeywords: rejectDomainKeywords)
+        return policy.withValidDigestRevision().revision
     }
 
-    /// Returns a copy guaranteed to have a valid 64-char hex digest revision (migrates legacy UUID revisions).
-    func withValidDigestRevision() -> CompiledPacketFilter {
-        if RoutingManifest.isDigest(revision) { return self }
-        let digest = Self.computeRevision(
-            finalAction: finalAction,
-            directIPv4: directIPv4,
-            proxyIPv4: proxyIPv4,
-            rejectIPv4: rejectIPv4,
-            rejectExactDomains: rejectExactDomains,
-            rejectDomainSuffixes: rejectDomainSuffixes,
-            rejectDomainKeywords: rejectDomainKeywords
-        )
-        return CompiledPacketFilter(
-            revision: digest,
-            finalAction: finalAction,
-            directIPv4: directIPv4,
-            proxyIPv4: proxyIPv4,
-            rejectIPv4: rejectIPv4,
-            rejectExactDomains: rejectExactDomains,
-            rejectDomainSuffixes: rejectDomainSuffixes,
-            rejectDomainKeywords: rejectDomainKeywords,
-            directRuleName: directRuleName,
-            proxyRuleName: proxyRuleName,
-            rejectRuleName: rejectRuleName,
-            directDomainSuffixes: directDomainSuffixes
-        )
+    func withValidDigestRevision() -> Self {
+        var copy = self
+        if let data = try? SplitRuleIndex.encode(self) {
+            copy.revision = data[8..<40].map { String(format: "%02x", $0) }.joined()
+        } else { copy.revision = Self.defaultRevision }
+        return copy
     }
 }
 
@@ -598,7 +548,7 @@ final class SplitRuleLogStore: @unchecked Sendable {
     }
 
     func compiledModDate() -> Date? {
-        guard let url = try? directory().appendingPathComponent("compiled.json"),
+        guard let url = try? directory().appendingPathComponent(SplitRuleIndex.filename),
               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
         return attrs[.modificationDate] as? Date
     }
@@ -612,10 +562,17 @@ final class SplitRuleLogStore: @unchecked Sendable {
 
 final class SplitRuleStore: @unchecked Sendable {
     static let shared = SplitRuleStore()
+    private let home: URL?
+    init(home: URL? = nil) { self.home = home }
+    private func indexURL() throws -> URL {
+        try (home ?? WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)).appendingPathComponent(SplitRuleIndex.filename)
+    }
+    func loadIndex() throws -> SplitRuleIndex { try SplitRuleIndex(url: indexURL()) }
+    func currentRevision() throws -> String { try SplitRuleIndex.currentRevision(at: indexURL()) }
     private let lock = NSLock()
 
     private func directory() throws -> URL {
-        let dir = try WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)
+        let dir = try indexURL().deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -672,25 +629,27 @@ final class SplitRuleStore: @unchecked Sendable {
         return config
     }
 
-    func saveConfig(_ config: SplitRuleConfig) {
+    func saveConfig(_ config: SplitRuleConfig) { try? saveConfigChecked(config) }
+    func saveConfigChecked(_ config: SplitRuleConfig) throws {
         lock.lock(); defer { lock.unlock() }
-        guard let url = try? directory().appendingPathComponent("config.json"),
-              let data = try? JSONEncoder().encode(config) else { return }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try JSONEncoder().encode(config).write(to: directory().appendingPathComponent("config.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
-
-    func loadParsed(id: UUID) -> ParsedRuleSet? {
-        lock.lock(); defer { lock.unlock() }
-        guard let url = try? directory().appendingPathComponent("sub-\(id.uuidString).json"),
-              let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(ParsedRuleSet.self, from: data)
+    func loadParsed(id: UUID) -> ParsedRuleSet? { try? parsedChecked(id: id) }
+    private func parsedChecked(id: UUID) throws -> ParsedRuleSet? {
+        let url = try directory().appendingPathComponent("sub-\(id.uuidString).json")
+        do {
+            let data = try Data(contentsOf: url, options: .alwaysMapped)
+            guard data.count <= SplitRuleIndex.maxBytes else { throw SplitRuleIndex.Failure.budget }
+            return try JSONDecoder().decode(ParsedRuleSet.self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
-
-    func saveParsed(_ parsed: ParsedRuleSet, id: UUID) {
+    func saveParsed(_ parsed: ParsedRuleSet, id: UUID) { try? saveParsedChecked(parsed, id: id) }
+    func saveParsedChecked(_ parsed: ParsedRuleSet, id: UUID) throws {
+        guard parsed.totalCount <= SplitRuleIndex.maxRules else { throw SplitRuleIndex.Failure.budget }
+        let data = try JSONEncoder().encode(parsed)
+        guard data.count <= SplitRuleIndex.maxBytes else { throw SplitRuleIndex.Failure.budget }
         lock.lock(); defer { lock.unlock() }
-        guard let url = try? directory().appendingPathComponent("sub-\(id.uuidString).json"),
-              let data = try? JSONEncoder().encode(parsed) else { return }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try data.write(to: directory().appendingPathComponent("sub-\(id.uuidString).json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     func removeParsed(id: UUID) {
@@ -702,156 +661,55 @@ final class SplitRuleStore: @unchecked Sendable {
 
     @discardableResult
     func compileAndSave(config: SplitRuleConfig) -> CompiledPacketFilter {
-        var directIntervals: [(UInt32, UInt32)] = []
-        var proxyIntervals: [(UInt32, UInt32)] = []
-        var rejectIntervals: [(UInt32, UInt32)] = []
-        var claimedIntervals: [(UInt32, UInt32)] = []
-        var rejectExact = Set<String>()
-        var rejectSuffix = Set<String>()
-        var rejectKeyword = Set<String>()
-        var directSuffix = Set<String>()
-        var directRuleName: String?
-        var proxyRuleName: String?
-        var rejectRuleName: String?
+        (try? compileAndPublish(config: config)) ?? loadCompiled() ?? .globalPassThrough()
+    }
 
-        // Honor subscription list order: higher-priority subscriptions claim IP ranges first,
-        // and lower-priority subscriptions have already-claimed ranges subtracted out.
-        for sub in config.subscriptions where sub.enabled {
-            let parsed = loadParsed(id: sub.id)
-            let ips: [IPv4CIDR]
-            if let parsed, !parsed.ipv4CIDRs.isEmpty {
-                ips = parsed.ipv4CIDRs
-            } else if sub.isBuiltIn {
-                ips = CNExcludedRoutes.cnCIDRs.compactMap { IPv4CIDR(cidrString: "\($0.0)/\($0.1)") }
-            } else {
-                ips = []
-            }
-
-            switch sub.action {
-            case .direct:
-                if directRuleName == nil { directRuleName = sub.name }
-            case .proxy:
-                if proxyRuleName == nil { proxyRuleName = sub.name }
-            case .reject:
-                if rejectRuleName == nil { rejectRuleName = sub.name }
-            }
-
-            let subIntervals = IPv4CIDR.normalizedIntervals(from: ips)
-            let effective = IPv4CIDR.subtract(subIntervals, removing: claimedIntervals)
-            if !effective.isEmpty {
-                switch sub.action {
-                case .direct:
-                    directIntervals.append(contentsOf: effective)
-                case .proxy:
-                    proxyIntervals.append(contentsOf: effective)
-                case .reject:
-                    rejectIntervals.append(contentsOf: effective)
-                }
-                claimedIntervals = IPv4CIDR.mergeIntervals(claimedIntervals + effective)
-            }
-
+    @discardableResult
+    func compileAndPublish(config: SplitRuleConfig) throws -> CompiledPacketFilter {
+        lock.lock(); defer { lock.unlock() }
+        let enabled = config.subscriptions.filter(\.enabled)
+        guard enabled.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
+        var intervals = Array(repeating: [(UInt32, UInt32)](), count: 3), claimed: [(UInt32, UInt32)] = []
+        var groups: [SplitDomainGroup] = [], names: [String?] = [nil, nil, nil], records = 0, keywords = 0, sourceBytes = 0
+        for sub in enabled {
+            let slot = sub.action == .direct ? 0 : sub.action == .proxy ? 1 : 2
+            let parsed = try parsedChecked(id: sub.id)
+            if parsed == nil, sub.totalRuleCount > 0 { throw SplitRuleIndex.Failure.invalid }
+            let ips = parsed?.ipv4CIDRs ?? (sub.isBuiltIn ? CNExcludedRoutes.cnCIDRs.compactMap { IPv4CIDR(cidrString: "\($0.0)/\($0.1)") } : [])
+            records += ips.count + (parsed?.domainCount ?? 0); keywords += parsed?.domainKeywords.count ?? 0
+            guard records <= SplitRuleIndex.maxRules, keywords <= SplitRuleIndex.maxKeywords, ips.allSatisfy({ $0.prefix <= 32 }) else { throw SplitRuleIndex.Failure.budget }
             if let parsed {
-                if sub.action == .reject {
-                    rejectExact.formUnion(parsed.exactDomains)
-                    rejectSuffix.formUnion(parsed.domainSuffixes)
-                    rejectKeyword.formUnion(parsed.domainKeywords)
-                } else if sub.action == .direct {
-                    directSuffix.formUnion(parsed.exactDomains)
-                    directSuffix.formUnion(parsed.domainSuffixes)
-                }
+                sourceBytes += parsed.exactDomains.reduce(0) { $0 + $1.utf8.count + 4 }
+                    + parsed.domainSuffixes.reduce(0) { $0 + $1.utf8.count + 4 }
+                    + parsed.domainKeywords.reduce(0) { $0 + $1.utf8.count + 4 }
+                guard sourceBytes <= SplitRuleIndex.maxBytes else { throw SplitRuleIndex.Failure.budget }
+            }
+            let effective = IPv4CIDR.subtract(IPv4CIDR.normalizedIntervals(from: ips), removing: claimed)
+            intervals[slot].append(contentsOf: effective)
+            claimed = IPv4CIDR.mergeIntervals(claimed + effective)
+            if names[slot] == nil { names[slot] = sub.name }
+            if let p = parsed, p.domainCount > 0 {
+                groups.append(SplitDomainGroup(action: sub.action, exact: p.exactDomains, suffix: p.domainSuffixes, keyword: p.domainKeywords))
             }
         }
-
-        // Scheme A: keep the FULL direct rule set for data-plane exact matching. The data plane no longer
-        // feeds these into kernel excludedRoutes (that now carries only a small dynamic direct-IP set),
-        // so we no longer need to compact direct IPv4 down to the kernel budget. Proxy/reject stay compacted.
-        let compactedDirect = IPv4CIDR.compactIntervals(directIntervals, maxCount: 100_000)
-        let compactedProxy = IPv4CIDR.compactIntervals(proxyIntervals, maxCount: 800)
-        let compactedReject = IPv4CIDR.compactIntervals(rejectIntervals, maxCount: 800)
-        // Lossless parent-suffix pruning: removes redundant child subdomains already covered by a parent suffix
-        // (typically shrinks 220k ad-block lists by 40-60% with 100% identical blocking coverage).
-        let prunedSuffixSet = Self.pruneRedundantSuffixes(rejectSuffix)
-        let prunedExact = rejectExact.filter { !Self.isCoveredBySuffixSet($0, suffixes: prunedSuffixSet) }
-        let exactList = Array(prunedExact).sorted()
-        let suffixList = Array(prunedSuffixSet).sorted()
-        let keywordList = Array(rejectKeyword).sorted()
-        let directSuffixList = Array(Self.pruneRedundantSuffixes(directSuffix)).sorted()
-
-        let revision = CompiledPacketFilter.computeRevision(
-            finalAction: config.finalAction,
-            directIPv4: compactedDirect,
-            proxyIPv4: compactedProxy,
-            rejectIPv4: compactedReject,
-            rejectExactDomains: exactList,
-            rejectDomainSuffixes: suffixList,
-            rejectDomainKeywords: keywordList
-        )
-
-        let compiled = CompiledPacketFilter(
-            revision: revision,
-            finalAction: config.finalAction,
-            directIPv4: compactedDirect,
-            proxyIPv4: compactedProxy,
-            rejectIPv4: compactedReject,
-            rejectExactDomains: exactList,
-            rejectDomainSuffixes: suffixList,
-            rejectDomainKeywords: keywordList,
-            directRuleName: directRuleName,
-            proxyRuleName: proxyRuleName,
-            rejectRuleName: rejectRuleName,
-            directDomainSuffixes: directSuffixList.isEmpty ? nil : directSuffixList
-        )
-
-        lock.lock()
-        if let url = try? directory().appendingPathComponent("compiled.json"),
-           let data = try? JSONEncoder().encode(compiled) {
-            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        var compiled = CompiledPacketFilter.make(finalAction: config.finalAction, ips: intervals.map { IPv4CIDR.compactIntervals($0, maxCount: .max) }, groups: groups, names: names, revision: "")
+        let data = try SplitRuleIndex.encode(compiled)
+        let validated = try SplitRuleIndex(data: data)
+        if config.finalAction == .direct {
+            guard !validated.hasProtectedDomainRules,
+                  compiled.proxyIPv4.count + compiled.rejectIPv4.count <= TunnelNetworkSettings.routeBudget - 2 else {
+                throw WARPError.message("直连兜底无法安全表达此规则集；请减少受保护的 IP 路由或改用代理兜底。")
+            }
         }
-        lock.unlock()
+        compiled.revision = validated.revision
+        try data.write(to: directory().appendingPathComponent(SplitRuleIndex.filename), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return compiled
     }
 
-    private static func pruneRedundantSuffixes(_ input: Set<String>) -> Set<String> {
-        guard input.count > 1 else { return input }
-        let sorted = input.sorted { $0.count < $1.count }
-        var kept = Set<String>()
-        kept.reserveCapacity(sorted.count)
-        for domain in sorted {
-            if !isCoveredBySuffixSet(domain, suffixes: kept) {
-                kept.insert(domain)
-            }
-        }
-        return kept
-    }
-
-    private static func isCoveredBySuffixSet(_ host: String, suffixes: Set<String>) -> Bool {
-        if suffixes.contains(host) { return true }
-        var idx = host.startIndex
-        while let dot = host[idx...].firstIndex(of: ".") {
-            let next = host.index(after: dot)
-            if next < host.endIndex {
-                if suffixes.contains(String(host[next...])) { return true }
-            }
-            idx = next
-        }
-        return false
-    }
-
-    func loadCompiled() -> CompiledPacketFilter? {
-        lock.lock(); defer { lock.unlock() }
-        return autoreleasepool {
-            guard let url = try? directory().appendingPathComponent("compiled.json"),
-                  let data = try? Data(contentsOf: url),
-                  let decoded = try? JSONDecoder().decode(CompiledPacketFilter.self, from: data) else {
-                return nil
-            }
-            return decoded.withValidDigestRevision()
-        }
-    }
+    func loadCompiled() -> CompiledPacketFilter? { try? loadIndex().materialize() }
 }
 
-/// Lightweight, zero-Go runtime packet & DNS filter + fixed-capacity routing activity logger
-/// used inside PacketTunnel's NativeL3Tunnel (< 80 KB total RAM).
+/// Native L3 packet filter with a read-only policy mapping and bounded diagnostic caches.
 final class L3PacketFilterRuntime: @unchecked Sendable {
     enum Decision {
         case allow
@@ -861,33 +719,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         case directUDP(targetIP: UInt32, targetPort: UInt16, originalPacket: Data, ihl: Int)
     }
 
-    /// High-frequency China mainland primary domains resolved directly via domestic DNS (223.5.5.5)
-    /// so domestic apps/CDNs receive true local ISP IPs instead of overseas Cloudflare PoP IPs.
-    private static let builtInCNDirectSuffixes: Set<String> = [
-        "qq.com", "weixin.com", "wechat.com", "gtimg.com", "qcloud.com", "myqcloud.com", "tencent.com", "tencent-cloud.net",
-        "taobao.com", "tmall.com", "alipay.com", "alicdn.com", "aliyun.com", "aliyuncs.com", "alibaba.com", "1688.com",
-        "amap.com", "autonavi.com", "ele.me", "youku.com", "ucweb.com", "dingtalk.com",
-        "douyin.com", "douyincdn.com", "douyinpic.com", "douyinvod.com", "douyinstatic.com",
-        "bytedance.com", "byteimg.com", "bytetos.com", "toutiao.com", "snssdk.com", "ixigua.com", "larkoffice.com", "volces.com", "volccdn.com",
-        "baidu.com", "bdstatic.com", "bdimg.com", "bcebos.com",
-        "jd.com", "360buyimg.com", "jcloudcs.com",
-        "bilibili.com", "hdslb.com", "bilivideo.com", "biliapi.net", "acgvideo.com",
-        "163.com", "126.com", "126.net", "netease.com", "ydstatic.com",
-        "xiaohongshu.com", "xhscdn.com", "weibo.com", "weibocdn.com", "zhihu.com", "zhimg.com",
-        "meituan.com", "meituan.net", "dianping.com", "dpfile.com",
-        "kuaishou.com", "kwimgs.com", "yximgs.com", "pinduoduo.com", "yangkeduo.com", "pddpic.com",
-        "iqiyi.com", "qiyi.com", "qy.net", "mgtv.com", "iq.com",
-        "mi.com", "xiaomi.com", "miui.com", "huawei.com", "hicloud.com", "dbankcdn.com", "oppo.com", "heytap.com", "vivo.com",
-        "didiglobal.com", "xiaojukeji.com", "ctrip.com", "trip.com",
-        "cmbchina.com", "ccb.com", "boc.cn", "abchina.com", "unionpay.com",
-        "csdn.net", "cnblogs.com", "gitee.com", "jianshu.com", "douban.com", "doubanio.com", "sohu.com", "sohucs.com", "sogou.com",
-        "cdn-apple.com", "mzstatic.com", "aaplimg.com", "icloud-content.com",
-        "deepseek.com", "minimax.chat", "ksyun.com", "qiniucdn.com", "upaiyun.com", "upyun.com",
-        "chinanetcenter.com", "wswebpic.com", "wangsu.com", "cloudglb.com", "cdngslb.com",
-        "kunlun.com", "kunluncan.com", "kunlunar.com", "kunlunca.com", "kunlungem.com", "kunlungr.com",
-        "kunlunhuf.com", "kunlunle.com", "kunlunno.com", "kunlunpi.com", "kunlunra.com", "kunlunsa.com",
-        "kunlunsc.com", "kunlunsl.com", "kunlunso.com", "kunlunta.com", "kunlunvi.com", "kunlunwe.com"
-    ]
 
     private struct FlowKey: Hashable {
         let proto: UInt8
@@ -907,104 +738,32 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var activeFlows: [FlowKey: UInt64] = [:]
         var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
         var recentDirectDNS: [String: TimeInterval] = [:]
-        // Scheme A: stable LRU set of learned domestic IPs that the tunnel kernel excludes on the
-        // fly. Version bumps only on content change (add/evict), not on LRU re-touch, so a settled
-        // set stops triggering `setTunnelNetworkSettings` churn.
-        var directIPSet: [UInt32] = []
-        var directIPCandidateHits: [UInt32: Int] = [:]  // repeat-sightings for a new IP while set is full
-        var directIPVersion: UInt64 = 0
     }
 
     let finalAction: RuleAction
     let isGlobalMode: Bool
-    private let directIntervals: [(UInt32, UInt32)]
-    private let proxyIntervals: [(UInt32, UInt32)]
-    private let rejectIntervals: [(UInt32, UInt32)]
-    private let directDomainSuffixes: Set<String>
-    private let rejectExact: Set<String>
-    private let rejectSuffixes: Set<String>
-    private let rejectKeywords: [String]
-    private let hasDomainRejects: Bool
-    private let directRuleName: String
-    private let proxyRuleName: String
-    private let rejectRuleName: String
-
-    // Fixed-capacity in-memory ring buffer & O(1) hot-path flow counters (< 80 KB total)
+    private let index: SplitRuleIndex?
     private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
     private let maxDNSCache = 256
-    private let maxDirectIPSet = 235
-    private let directIPEvictHits = 3
 
-    // Cloudflare IPv6 DNS (2606:4700:4700::1111 and ::1001) allowed in strict FINAL == .reject mode.
-    private static let cfDNSv6Prefix: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-
-    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false) {
-        self.finalAction = compiled.finalAction
+    init(index: SplitRuleIndex, isGlobalMode: Bool = false) {
+        self.index = index
+        self.finalAction = index.finalAction
         self.isGlobalMode = isGlobalMode
-        self.directIntervals = IPv4CIDR.normalizedIntervals(from: compiled.directIPv4)
-        self.proxyIntervals = IPv4CIDR.normalizedIntervals(from: compiled.proxyIPv4)
-        self.rejectIntervals = IPv4CIDR.normalizedIntervals(from: compiled.rejectIPv4)
-        var directDoms = Self.builtInCNDirectSuffixes
-        if let customDirect = compiled.directDomainSuffixes { directDoms.formUnion(customDirect) }
-        self.directDomainSuffixes = directDoms
-        self.rejectExact = Set(compiled.rejectExactDomains)
-        self.rejectSuffixes = Set(compiled.rejectDomainSuffixes)
-        self.rejectKeywords = compiled.rejectDomainKeywords
-        self.hasDomainRejects = !rejectExact.isEmpty || !rejectSuffixes.isEmpty || !rejectKeywords.isEmpty
-        self.directRuleName = compiled.directRuleName ?? "GeoIP2-CN 中国直连"
-        self.proxyRuleName = compiled.proxyRuleName ?? "代理规则"
-        self.rejectRuleName = compiled.rejectRuleName ?? "广告拦截"
     }
 
-    func currentLogVersion() -> UInt64 {
-        stateLock.withLock { $0.logVersion }
+    /// Compatibility for small in-memory callers. Production split mode opens the file mapping.
+    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false) {
+        let loaded = isGlobalMode ? nil : (try? SplitRuleIndex(data: SplitRuleIndex.encode(compiled)))
+        self.index = loaded
+        self.finalAction = isGlobalMode ? .proxy : (loaded?.finalAction ?? .reject)
+        self.isGlobalMode = isGlobalMode
     }
-
-    /// Scheme A: snapshot of learned domestic direct IPs for kernel `excludedRoutes` (LRU order, max 256).
-    func currentDirectIPv4s() -> [IPv4CIDR] {
-        stateLock.withLock { st in
-            st.directIPSet.map { IPv4CIDR(network: $0, prefix: 32) }
-        }
-    }
-
-    /// Scheme A: monotonically increasing version; bumps whenever `directIPSet` changes.
-    func directIPVersionValue() -> UInt64 {
-        stateLock.withLock { $0.directIPVersion }
-    }
-
-    /// Adds learned domestic IPs into a stable LRU set. Must be called while already holding `stateLock`
-    /// (i.e. from inside a `stateLock.withLock` block) to avoid double-locking.
-    /// While the set has free slots, new IPs are added immediately. Once full, a candidate must be
-    /// seen `directIPEvictHits` times before it evicts the oldest entry — this stops the every-packet
-    /// add/evict churn observed when the set saturated within 20s of tunnel start.
-    private func learnDirectIPsLocked(_ ips: [UInt32], st: inout LogState) {
-        guard !ips.isEmpty else { return }
-        var changed = false
-        for ip in ips {
-            if st.directIPSet.contains(ip) { continue }
-            if st.directIPSet.count < maxDirectIPSet {
-                st.directIPSet.append(ip)
-                changed = true
-                continue
-            }
-            // Set full: require repeat sightings before evicting the oldest entry.
-            let hits = (st.directIPCandidateHits[ip] ?? 0) + 1
-            if hits >= directIPEvictHits {
-                st.directIPCandidateHits.removeValue(forKey: ip)
-                st.directIPSet.removeFirst()
-                st.directIPSet.append(ip)
-                changed = true
-            } else {
-                st.directIPCandidateHits[ip] = hits
-            }
-        }
-        // Bound the candidate dictionary so long sessions cannot grow it without limit.
-        if st.directIPCandidateHits.count > maxDirectIPSet * 2 {
-            st.directIPCandidateHits.removeAll(keepingCapacity: true)
-        }
-        if changed { st.directIPVersion &+= 1 }
-    }
+    func currentLogVersion() -> UInt64 { stateLock.withLock { $0.logVersion } }
+    // DNS observations cannot safely authorize kernel bypass for shared IPs.
+    func currentDirectIPv4s() -> [IPv4CIDR] { [] }
+    func directIPVersionValue() -> UInt64 { 0 }
 
     /// Preserves existing routing logs, counters, and reverse DNS cache across hot rule reloads.
     func inheritState(from previous: L3PacketFilterRuntime) {
@@ -1045,182 +804,57 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     }
 
     func evaluateOutbound(_ packet: Data) -> Decision {
-        guard packet.count >= 20 else { return .allow }
-        let version = packet[0] >> 4
-        if version == 6 {
-            guard packet.count >= 40 else { return .allow }
-            let nextHeader = packet[6]
-            if !isGlobalMode, hasDomainRejects, nextHeader == 17, packet.count >= 40 + 8 + 12 {
-                let dstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
-                if dstPort == 53,
-                   let qname = Self.extractDNSQueryName(packet: packet, dnsOffset: 48),
-                   let matchKind = matchedRejectedDomainKind(qname) {
-                    recordLog(
-                        proto: "DNS",
-                        host: qname,
-                        port: 0,
-                        resolvedIP: "",
-                        action: .reject,
-                        ruleDetail: "\(matchKind) · \(rejectRuleName)",
-                        txDelta: UInt64(packet.count),
-                        note: "NXDOMAIN 已拦截 (IPv6)"
-                    )
-                    if let reply = Self.buildIPv6NXDomainResponse(request: packet) {
-                        return .localReply(reply, AF_INET6)
-                    }
-                    return .drop
-                }
+        guard packet.count >= 20 else { return .drop }
+        if packet[0] >> 4 == 6 {
+            guard packet.count >= 40 else { return .drop }
+            if !isGlobalMode, packet[6] == 17, packet.count >= 60,
+               packet[42] == 0, packet[43] == 53,
+               let q = Self.extractDNSQueryName(packet: packet, dnsOffset: 48),
+               let match = index?.domainMatch(q), match.action == .reject {
+                recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: match.kind, txDelta: UInt64(packet.count), note: "明文 DNS 已拦截 (IPv6)")
+                if let reply = Self.buildIPv6NXDomainResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                return .drop
             }
-            guard !isGlobalMode, finalAction == .reject else { return .allow }
-            let dstMatchesCF = packet[24..<38].elementsEqual(Self.cfDNSv6Prefix)
-                && ((packet[38] == 0x11 && packet[39] == 0x11) || (packet[38] == 0x10 && packet[39] == 0x01))
-            return dstMatchesCF ? .allow : .drop
+            // No IPv6 CIDR index or direct DNS forwarder: never claim direct here.
+            return finalAction == .reject ? .drop : .allow
         }
-        guard version == 4 else { return .allow }
-        let ihl = Int(packet[0] & 0x0F) * 4
-        guard ihl >= 20, packet.count >= ihl else { return .allow }
-        let proto = packet[9]
-        let dstIP = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
-
-        let dstPort: UInt16
-        if (proto == 6 || proto == 17), packet.count >= ihl + 4 {
-            dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-        } else {
-            dstPort = 0
+        let ihl = Int(packet[0] & 15) * 4
+        guard packet[0] >> 4 == 4, ihl >= 20, packet.count >= ihl else { return .drop }
+        let proto = packet[9], ip = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
+        let whole = packet[6] & 0x3f == 0 && packet[7] == 0
+        let port: UInt16 = whole && (proto == 6 || proto == 17) && packet.count >= ihl+4 ? UInt16(packet[ihl+2]) << 8 | UInt16(packet[ihl+3]) : 0
+        let size = UInt64(packet.count)
+        func log(_ action: RuleAction, _ detail: String, _ note: String) {
+            recordFlowOutbound(protoNum: proto, dstIP: ip, dstPort: port, action: action, ruleDetail: detail, bytes: size, note: note)
         }
-
-        // 1. Fast UDP port 53 DNS domain REJECT + domestic CN direct DNS routing
-        if proto == 17, dstPort == 53, packet.count >= ihl + 8 + 12 {
-            let dnsOffset = ihl + 8
-            if !isGlobalMode, let qname = Self.extractDNSQueryName(packet: packet, dnsOffset: dnsOffset) {
-                if hasDomainRejects, let matchKind = matchedRejectedDomainKind(qname) {
-                    recordLog(
-                        proto: "DNS",
-                        host: qname,
-                        port: 0,
-                        resolvedIP: "",
-                        action: .reject,
-                        ruleDetail: "\(matchKind) · \(rejectRuleName)",
-                        txDelta: UInt64(packet.count),
-                        note: "NXDOMAIN 已拦截"
-                    )
-                    if let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) {
-                        return .localReply(reply, AF_INET)
-                    }
-                    return .drop
-                }
-                if finalAction != .reject, matchesDirectCNDomain(qname) {
-                    return .directDNS(qname: qname.lowercased(), originalPacket: packet, ihl: ihl)
-                }
-            }
-            return .allow
-        }
-
-        // 2. Explicit IP-CIDR REJECT (O(log N) binary search)
-        if !isGlobalMode, !rejectIntervals.isEmpty, Self.contains(dstIP, in: rejectIntervals) {
-            recordFlowOutbound(
-                protoNum: proto,
-                dstIP: dstIP,
-                dstPort: dstPort,
-                action: .reject,
-                ruleDetail: "IP-CIDR · \(rejectRuleName)",
-                bytes: UInt64(packet.count),
-                note: "已拦截"
-            )
-            return .drop
-        }
-
-        // 3. FINAL == .reject strict isolation mode
-        if !isGlobalMode, finalAction == .reject {
-            if dstIP == 0x01010101 || dstIP == 0x01000001 || (dstIP & 0xFFFF0000) == 0xA29F0000 {
-                return .allow
-            }
-            if Self.contains(dstIP, in: proxyIntervals) {
-                recordFlowOutbound(
-                    protoNum: proto,
-                    dstIP: dstIP,
-                    dstPort: dstPort,
-                    action: .proxy,
-                    ruleDetail: "IP-CIDR · \(proxyRuleName)",
-                    bytes: UInt64(packet.count),
-                    note: ""
-                )
-                return .allow
-            }
-            recordFlowOutbound(
-                protoNum: proto,
-                dstIP: dstIP,
-                dstPort: dstPort,
-                action: .reject,
-                ruleDetail: "FINAL · 拒绝兜底",
-                bytes: UInt64(packet.count),
-                note: "已拦截"
-            )
-            return .drop
-        }
-
-        // 3.4b. Scheme A fallback: learn any in-tunnel destination IP that matches the direct CIDR set.
-        // These are domestic IPs that missed the coarse static CN fallback in the kernel excludedRoutes.
-        // Learning them bumps directIPVersion, and the provider's next throttled excludedRoutes refresh
-        // routes FUTURE connections to these IPs directly. UDP below is also NAT'd userspace (3.5);
-        // TCP has no userspace NAT, so a fresh TCP flow tunnels once, learns, then later flows go direct.
-        if !isGlobalMode, finalAction == .proxy, (proto == 6 || proto == 17),
-           !directIntervals.isEmpty, Self.contains(dstIP, in: directIntervals) {
-            stateLock.withLock { st in
-                learnDirectIPsLocked([dstIP], st: &st)
+        if isGlobalMode { if proto == 6 || proto == 17 { log(.proxy,"GLOBAL","") }; return .allow }
+        guard let index else { return .drop }
+        if index.contains(ip, action: .reject) { log(.reject, "IP-CIDR", "已拦截"); return .drop }
+        let explicitProxy = index.contains(ip, action: .proxy)
+        if proto == 17, port == 53, packet.count >= ihl+20,
+           let q = Self.extractDNSQueryName(packet: packet, dnsOffset: ihl+8), let match = index.domainMatch(q) {
+            switch match.action {
+            case .reject:
+                recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: match.kind, txDelta: size, note: "明文 DNS 已拦截")
+                if let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) { return .localReply(reply, AF_INET) }
+                return .drop
+            case .direct where !explicitProxy && finalAction != .reject && !index.contains(0xDF050505, action: .reject) && !index.contains(0xDF050505, action: .proxy):
+                return .directDNS(qname: q.lowercased(), originalPacket: packet, ihl: ihl)
+            case .proxy where finalAction != .reject || explicitProxy:
+                log(.proxy, match.kind, "仅此明文 DNS 查询经隧道"); return .allow
+            default: break
             }
         }
-
-        // 3.5. Scheme B (UDP): user-space NAT direct route for domestic non-DNS UDP
-        // (QUIC/gaming/STUN) whose destination IP matches the direct CIDR set but was not
-        // covered by the kernel excludedRoutes fallback. UDP has no connection handshake, so
-        // setTunnelNetworkSettings arrives too late — NAT in userspace instead.
-        if proto == 17, dstPort != 53, !isGlobalMode, finalAction == .proxy,
-           !directIntervals.isEmpty, Self.contains(dstIP, in: directIntervals) {
-            recordFlowOutbound(
-                protoNum: proto,
-                dstIP: dstIP,
-                dstPort: dstPort,
-                action: .direct,
-                ruleDetail: "IP-CIDR · \(directRuleName)",
-                bytes: UInt64(packet.count),
-                note: "UDP 直连"
-            )
-            return .directUDP(targetIP: dstIP, targetPort: dstPort, originalPacket: packet, ihl: ihl)
+        if explicitProxy { log(.proxy, "IP-CIDR", ""); return .allow }
+        if finalAction == .reject { log(.reject,"FINAL", "已拦截"); return .drop }
+        let direct = index.contains(ip, action: .direct)
+        if proto == 17, port != 0, port != 53, whole, packet.count >= ihl+8, !index.hasProtectedDomainRules,
+           direct || finalAction == .direct {
+            log(.direct, direct ? "IP-CIDR" : "FINAL", "UDP 用户态直连")
+            return .directUDP(targetIP: ip, targetPort: port, originalPacket: packet, ihl: ihl)
         }
-
-        // 4. Allowed TCP/UDP outbound flow through tunnel (PROXY)
         if proto == 6 || proto == 17 {
-            let key = FlowKey(proto: proto, ip: dstIP, port: dstPort)
-            let pktBytes = UInt64(packet.count)
-            // Ultra-fast O(1) hot path for existing active flows: zero Date(), zero allocations, zero array scans!
-            let hitFastPath: Bool = stateLock.withLock { st in
-                guard let id = st.activeFlows[key] else { return false }
-                var cur = st.flowBytes[id] ?? (0, 0)
-                cur.tx &+= pktBytes
-                st.flowBytes[id] = cur
-                st.logVersion &+= 1
-                return true
-            }
-            if hitFastPath { return .allow }
-
-            let detail: String
-            if isGlobalMode {
-                detail = "GLOBAL · 全局代理"
-            } else if !proxyIntervals.isEmpty, Self.contains(dstIP, in: proxyIntervals) {
-                detail = "IP-CIDR · \(proxyRuleName)"
-            } else {
-                detail = "FINAL · 代理兜底"
-            }
-            recordFlowOutbound(
-                protoNum: proto,
-                dstIP: dstIP,
-                dstPort: dstPort,
-                action: .proxy,
-                ruleDetail: detail,
-                bytes: pktBytes,
-                note: ""
-            )
+            log(.proxy, direct || finalAction == .direct ? "直连未由系统旁路" : "FINAL", "经隧道")
         }
         return .allow
     }
@@ -1238,398 +872,104 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         // DNS response snooping (UDP srcPort == 53)
         if proto == 17, srcPort == 53, packet.count >= ihl + 8 + 12 {
             if let (qname, ips) = Self.extractDNSResponseIPv4s(packet: packet, dnsOffset: ihl + 8), !ips.isEmpty {
-                let now = Date().timeIntervalSince1970
-                var directIPToLog: UInt32?
-                stateLock.withLock { st in
-                    var firstDirectIP: UInt32?
-                    var learnedDirectIPs: [UInt32] = []
-                    for ip in ips {
-                        if st.ipToDomain[ip] == nil {
-                            st.dnsCacheOrder.append(ip)
-                            if st.dnsCacheOrder.count > maxDNSCache {
-                                let oldest = st.dnsCacheOrder.removeFirst()
-                                st.ipToDomain.removeValue(forKey: oldest)
-                            }
-                        }
-                        st.ipToDomain[ip] = qname
-                        if !isGlobalMode, !directIntervals.isEmpty, Self.contains(ip, in: directIntervals) {
-                            if firstDirectIP == nil { firstDirectIP = ip }
-                            learnedDirectIPs.append(ip)
-                        }
-                    }
-                    learnDirectIPsLocked(learnedDirectIPs, st: &st)
-                    if let dIP = firstDirectIP {
-                        if let prev = st.recentDirectDNS[qname], now - prev < 15 {
-                            directIPToLog = nil
-                        } else {
-                            st.recentDirectDNS[qname] = now
-                            if st.recentDirectDNS.count > 128 { st.recentDirectDNS.removeAll(keepingCapacity: true) }
-                            directIPToLog = dIP
-                        }
-                    }
-                }
-                if let directIP = directIPToLog {
-                    recordLog(
-                        proto: "DNS",
-                        host: qname,
-                        port: 0,
-                        resolvedIP: Self.ipString(directIP),
-                        action: .direct,
-                        ruleDetail: "IP-CIDR · \(directRuleName)",
-                        txDelta: 0,
-                        note: "内核直连"
-                    )
-                }
+                stateLock.withLock { st in for ip in ips { cacheDomain(qname, ip: ip, state: &st) } }
             }
             return
         }
-
-        // Ultra-fast O(1) inbound rxBytes accumulation (zero array scan!)
         let key = FlowKey(proto: proto, ip: srcIP, port: srcPort)
-        let pktBytes = UInt64(packet.count)
         stateLock.withLock { st in
-            guard let entryID = st.activeFlows[key] else { return }
-            var cur = st.flowBytes[entryID] ?? (0, 0)
-            cur.rx &+= pktBytes
-            st.flowBytes[entryID] = cur
-            st.logVersion &+= 1
+            if let id = st.activeFlows[key], var bytes = st.flowBytes[id] {
+                bytes.rx &+= UInt64(packet.count); st.flowBytes[id] = bytes; st.logVersion &+= 1
+            }
         }
+    }
+
+    private func cacheDomain(_ host: String, ip: UInt32, state st: inout LogState) {
+        if st.ipToDomain[ip] == nil {
+            st.dnsCacheOrder.append(ip)
+            if st.dnsCacheOrder.count > maxDNSCache { let old = st.dnsCacheOrder.removeFirst(); st.ipToDomain.removeValue(forKey: old) }
+        }
+        st.ipToDomain[ip] = host
     }
 
     private func recordFlowOutbound(protoNum: UInt8, dstIP: UInt32, dstPort: UInt16, action: RuleAction, ruleDetail: String, bytes: UInt64, note: String) {
         let key = FlowKey(proto: protoNum, ip: dstIP, port: dstPort)
-        let now = Date().timeIntervalSince1970
-        let ipStr = Self.ipString(dstIP)
-        let protoName = protoNum == 6 ? "TCP" : "UDP"
         stateLock.withLock { st in
-            if let existingID = st.activeFlows[key] {
-                var cur = st.flowBytes[existingID] ?? (0, 0)
-                cur.tx &+= bytes
-                st.flowBytes[existingID] = cur
-                st.logVersion &+= 1
-                return
+            if let id = st.activeFlows[key], var b = st.flowBytes[id] {
+                b.tx &+= bytes; st.flowBytes[id] = b; st.logVersion &+= 1; return
             }
-            let host = st.ipToDomain[dstIP] ?? ipStr
-            let id = appendEntryLocked(
-                state: &st,
-                proto: protoName,
-                host: host,
-                port: dstPort,
-                resolvedIP: ipStr,
-                action: action,
-                ruleDetail: ruleDetail,
-                txDelta: bytes,
-                note: note,
-                now: now
-            )
-            st.activeFlows[key] = id
-            st.flowBytes[id] = (0, bytes)
-            if st.activeFlows.count > 256 {
-                st.activeFlows.removeAll(keepingCapacity: true)
-                st.activeFlows[key] = id
-            }
+            let ip = Self.ipString(dstIP), host = st.ipToDomain[dstIP] ?? ip
+            let id = appendEntry(state: &st, proto: protoNum == 6 ? "TCP" : protoNum == 17 ? "UDP" : "IP", host: host, port: dstPort, ip: ip, action: action, detail: ruleDetail, bytes: bytes, note: note)
+            if st.activeFlows.count >= 256 { st.activeFlows.removeAll(keepingCapacity: true) }
+            st.activeFlows[key] = id; st.flowBytes[id] = (0, bytes)
         }
     }
-
     private func recordLog(proto: String, host: String, port: UInt16, resolvedIP: String, action: RuleAction, ruleDetail: String, txDelta: UInt64, note: String) {
-        let now = Date().timeIntervalSince1970
-        stateLock.withLock { st in
-            _ = appendEntryLocked(
-                state: &st,
-                proto: proto,
-                host: host,
-                port: port,
-                resolvedIP: resolvedIP,
-                action: action,
-                ruleDetail: ruleDetail,
-                txDelta: txDelta,
-                note: note,
-                now: now
-            )
-        }
+        stateLock.withLock { st in _ = appendEntry(state: &st, proto: proto, host: host, port: port, ip: resolvedIP, action: action, detail: ruleDetail, bytes: txDelta, note: note) }
     }
-
-    private func appendEntryLocked(state st: inout LogState, proto: String, host: String, port: UInt16, resolvedIP: String, action: RuleAction, ruleDetail: String, txDelta: UInt64, note: String, now: TimeInterval) -> UInt64 {
-        let id = st.nextSeqID
-        st.nextSeqID &+= 1
-        let entry = SplitRuleLogEntry(
-            id: id,
-            timestamp: now,
-            proto: proto,
-            host: host,
-            port: port,
-            resolvedIP: resolvedIP,
-            action: action,
-            ruleDetail: ruleDetail,
-            rxBytes: 0,
-            txBytes: txDelta,
-            note: note
-        )
-        st.logEntries.append(entry)
-        if st.logEntries.count > maxLogEntries {
-            let removed = st.logEntries.removeFirst()
-            st.flowBytes.removeValue(forKey: removed.id)
-        }
-        switch action {
-        case .proxy: st.proxyCount += 1
-        case .direct: st.directCount += 1
-        case .reject: st.rejectCount += 1
-        }
-        st.logVersion &+= 1
-        return id
+    private func appendEntry(state st: inout LogState, proto: String, host: String, port: UInt16, ip: String, action: RuleAction, detail: String, bytes: UInt64, note: String) -> UInt64 {
+        let id = st.nextSeqID; st.nextSeqID &+= 1
+        st.logEntries.append(SplitRuleLogEntry(id: id, timestamp: Date().timeIntervalSince1970, proto: proto, host: host, port: port, resolvedIP: ip, action: action, ruleDetail: detail, rxBytes: 0, txBytes: bytes, note: note))
+        if st.logEntries.count > maxLogEntries { let old = st.logEntries.removeFirst(); st.flowBytes.removeValue(forKey: old.id) }
+        switch action { case .direct: st.directCount += 1; case .proxy: st.proxyCount += 1; case .reject: st.rejectCount += 1 }
+        st.logVersion &+= 1; return id
     }
+    private static func ipString(_ ip: UInt32) -> String { "\(ip >> 24).\((ip >> 16) & 255).\((ip >> 8) & 255).\(ip & 255)" }
+    private static func word(_ p: Data, _ i: Int) -> Int { Int(p[i]) << 8 | Int(p[i+1]) }
 
-    private func matchedRejectedDomainKind(_ raw: String) -> String? {
-        let host = raw.lowercased()
-        if rejectExact.contains(host) { return "DOMAIN" }
-        if !rejectSuffixes.isEmpty {
-            if rejectSuffixes.contains(host) { return "DOMAIN-SUFFIX" }
-            var idx = host.startIndex
-            while let dot = host[idx...].firstIndex(of: ".") {
-                let next = host.index(after: dot)
-                if next < host.endIndex {
-                    let suffix = String(host[next...])
-                    if rejectSuffixes.contains(suffix) { return "DOMAIN-SUFFIX" }
-                }
-                idx = next
-            }
-        }
-        if !rejectKeywords.isEmpty {
-            for kw in rejectKeywords where host.contains(kw) { return "DOMAIN-KEYWORD" }
-        }
-        return nil
+    /// Accept a single complete, uncompressed question. Do not classify multi-question or
+    /// ambiguous DNS as a match; the enclosing IP/FINAL policy remains authoritative.
+    private static func question(_ p: Data, at d: Int) -> (host: String, end: Int)? {
+        guard p.count >= d+12, word(p,d+4) == 1 else { return nil }
+        var i = d+12, labels = [String]()
+        while i < p.count, i-(d+12) <= 253 {
+            let len = Int(p[i]); i += 1
+            if len == 0 { return !labels.isEmpty && i+4 <= p.count ? (labels.joined(separator: ".").lowercased(), i+4) : nil }
+            guard len <= 63, i+len <= p.count else { return nil }
+            let bytes = p[i..<i+len]
+            guard bytes.allSatisfy({ (33...126).contains($0) && $0 != 46 }) else { return nil }
+            labels.append(String(decoding: bytes, as: UTF8.self)); i += len
+        }; return nil
     }
-
-    private static func ipString(_ ip: UInt32) -> String {
-        "\((ip >> 24) & 0xFF).\((ip >> 16) & 0xFF).\((ip >> 8) & 0xFF).\(ip & 0xFF)"
-    }
-
-    /// O(log N) binary search over sorted non-overlapping closed IPv4 intervals `[start, end]`.
-    @inline(__always)
-    private static func contains(_ ip: UInt32, in intervals: [(UInt32, UInt32)]) -> Bool {
-        var lo = 0
-        var hi = intervals.count - 1
-        while lo <= hi {
-            let mid = (lo + hi) >> 1
-            let iv = intervals[mid]
-            if ip < iv.0 {
-                hi = mid - 1
-            } else if ip > iv.1 {
-                lo = mid + 1
-            } else {
-                return true
-            }
-        }
-        return false
-    }
-
+    private static func findDNSQuestionEnd(packet: Data, dnsOffset: Int) -> Int? { question(packet,at:dnsOffset)?.end }
     private static func extractDNSQueryName(packet: Data, dnsOffset: Int) -> String? {
-        guard packet.count >= dnsOffset + 12 else { return nil }
-        let flags = (UInt16(packet[dnsOffset + 2]) << 8) | UInt16(packet[dnsOffset + 3])
-        if (flags & 0x8000) != 0 { return nil }
-        let qdCount = (UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5])
-        if qdCount == 0 { return nil }
-
-        var pos = dnsOffset + 12
-        var labels: [String] = []
-        var totalLen = 0
-        while pos < packet.count {
-            let len = Int(packet[pos])
-            if len == 0 { break }
-            if (len & 0xC0) != 0 || pos + 1 + len > packet.count { return nil }
-            totalLen += len + 1
-            if totalLen > 255 { return nil }
-            let slice = packet[(pos + 1)..<(pos + 1 + len)]
-            guard let label = String(bytes: slice, encoding: .ascii) else { return nil }
-            labels.append(label)
-            pos += 1 + len
-        }
-        return labels.isEmpty ? nil : labels.joined(separator: ".")
+        guard packet.count >= dnsOffset+12, packet[dnsOffset+2] & 0xf8 == 0 else { return nil }
+        return question(packet, at: dnsOffset)?.host
     }
-
-    /// Parses QNAME and IPv4 A-record answers from a standard DNS response packet.
-    private static func extractDNSResponseIPv4s(packet: Data, dnsOffset: Int) -> (String, [UInt32])? {
-        guard packet.count >= dnsOffset + 12 else { return nil }
-        let flags = (UInt16(packet[dnsOffset + 2]) << 8) | UInt16(packet[dnsOffset + 3])
-        guard (flags & 0x8000) != 0, (flags & 0x000F) == 0 else { return nil }
-        let qdCount = Int((UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5]))
-        let anCount = Int((UInt16(packet[dnsOffset + 6]) << 8) | UInt16(packet[dnsOffset + 7]))
-        guard qdCount >= 1, qdCount <= 8, anCount >= 1, anCount <= 32 else { return nil }
-
-        var pos = dnsOffset + 12
-        var labels: [String] = []
-        var totalLen = 0
-        while pos < packet.count {
-            let len = Int(packet[pos])
-            if len == 0 { pos += 1; break }
-            if (len & 0xC0) != 0 || pos + 1 + len > packet.count { return nil }
-            totalLen += len + 1
-            if totalLen > 255 { return nil }
-            guard let label = String(bytes: packet[(pos + 1)..<(pos + 1 + len)], encoding: .ascii) else { return nil }
-            labels.append(label)
-            pos += 1 + len
-        }
-        guard !labels.isEmpty, pos + 4 <= packet.count else { return nil }
-        let qname = labels.joined(separator: ".").lowercased()
-        pos += 4
-
-        for _ in 1..<qdCount {
-            guard let nextPos = skipDNSName(packet: packet, pos: pos), nextPos + 4 <= packet.count else { return nil }
-            pos = nextPos + 4
-        }
-
-        var ips: [UInt32] = []
-        for _ in 0..<anCount {
-            guard let nameEnd = skipDNSName(packet: packet, pos: pos), nameEnd + 10 <= packet.count else { break }
-            let rrType = (UInt16(packet[nameEnd]) << 8) | UInt16(packet[nameEnd + 1])
-            let rrClass = (UInt16(packet[nameEnd + 2]) << 8) | UInt16(packet[nameEnd + 3])
-            let rdLen = Int((UInt16(packet[nameEnd + 8]) << 8) | UInt16(packet[nameEnd + 9]))
-            let rdataStart = nameEnd + 10
-            guard rdataStart + rdLen <= packet.count else { break }
-            if rrType == 1 && rrClass == 1 && rdLen == 4 {
-                let ip = (UInt32(packet[rdataStart]) << 24)
-                    | (UInt32(packet[rdataStart + 1]) << 16)
-                    | (UInt32(packet[rdataStart + 2]) << 8)
-                    | UInt32(packet[rdataStart + 3])
-                ips.append(ip)
+    private static func extractDNSResponseIPv4s(packet p: Data, dnsOffset d: Int) -> (String, [UInt32])? {
+        guard p.count >= d+12, p[d+2] & 0x80 != 0, p[d+3] & 15 == 0, let q = question(p,at:d) else { return nil }
+        let answers = word(p,d+6); guard (1...32).contains(answers) else { return nil }
+        var i = q.end, ips = [UInt32]()
+        for _ in 0..<answers {
+            while true {
+                guard i < p.count else { return nil }; let len = Int(p[i]); i += 1
+                if len == 0 { break }; if len & 192 == 192 { i += 1; break }
+                guard len <= 63, i+len <= p.count else { return nil }; i += len
             }
-            pos = rdataStart + rdLen
-        }
-        return ips.isEmpty ? nil : (qname, ips)
+            guard i+10 <= p.count else { return nil }
+            let type = word(p,i), klass = word(p,i+2), len = word(p,i+8); i += 10
+            guard i+len <= p.count else { return nil }
+            if type == 1, klass == 1, len == 4 { ips.append(p[i..<i+4].reduce(UInt32(0)) { ($0<<8) | UInt32($1) }) }; i += len
+        }; return (q.host, ips)
     }
-
-    private static func skipDNSName(packet: Data, pos start: Int) -> Int? {
-        var pos = start
-        var steps = 0
-        while pos < packet.count {
-            steps += 1
-            if steps > 128 { return nil }
-            let len = Int(packet[pos])
-            if len == 0 { return pos + 1 }
-            if (len & 0xC0) == 0xC0 {
-                return pos + 2 <= packet.count ? pos + 2 : nil
-            }
-            guard (len & 0xC0) == 0, pos + 1 + len <= packet.count else { return nil }
-            pos += 1 + len
-        }
-        return nil
-    }
-
-    private static func findDNSQuestionEnd(packet: Data, dnsOffset: Int) -> Int? {
-        guard packet.count >= dnsOffset + 12 else { return nil }
-        let qdCount = Int((UInt16(packet[dnsOffset + 4]) << 8) | UInt16(packet[dnsOffset + 5]))
-        guard qdCount > 0, qdCount <= 16 else { return nil }
-        var pos = dnsOffset + 12
-        for _ in 0..<qdCount {
-            guard let nameEnd = skipDNSName(packet: packet, pos: pos), nameEnd + 4 <= packet.count else { return nil }
-            pos = nameEnd + 4
-        }
-        return pos
-    }
-
     private static func buildNXDomainResponse(request: Data, ihl: Int) -> Data? {
-        let dnsOffset = ihl + 8
-        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset),
-              questionEnd <= Int(UInt16.max) else { return nil }
-
-        var reply = Data(request.prefix(questionEnd))
-
-        let totalLen = UInt16(reply.count)
-        reply[2] = UInt8(totalLen >> 8)
-        reply[3] = UInt8(totalLen & 0xFF)
-
-        for i in 0..<4 {
-            let tmp = reply[12 + i]
-            reply[12 + i] = reply[16 + i]
-            reply[16 + i] = tmp
-        }
-        reply[8] = 64
-
-        reply[10] = 0
-        reply[11] = 0
-        var sum: UInt32 = 0
-        var i = 0
-        while i < ihl {
-            let word = (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
-            sum += word
-            i += 2
-        }
-        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        let csum = ~UInt16(sum & 0xFFFF)
-        reply[10] = UInt8(csum >> 8)
-        reply[11] = UInt8(csum & 0xFF)
-
-        let s0 = reply[ihl]; let s1 = reply[ihl + 1]
-        reply[ihl] = reply[ihl + 2]; reply[ihl + 1] = reply[ihl + 3]
-        reply[ihl + 2] = s0; reply[ihl + 3] = s1
-        let udpLen = UInt16(reply.count - ihl)
-        reply[ihl + 4] = UInt8(udpLen >> 8)
-        reply[ihl + 5] = UInt8(udpLen & 0xFF)
-        reply[ihl + 6] = 0
-        reply[ihl + 7] = 0
-
-        let rd = reply[dnsOffset + 2] & 0x01
-        reply[dnsOffset + 2] = 0x80 | rd
-        reply[dnsOffset + 3] = 0x83
-        for j in 6..<12 { reply[dnsOffset + j] = 0 }
-        return reply
+        let d = ihl+8
+        guard let end = findDNSQuestionEnd(packet: request,dnsOffset:d) else { return nil }
+        var dns = Data(request[d..<end]); dns[2] = 0x80 | (dns[2] & 1); dns[3] = 0x83
+        for i in 6..<12 { dns[i] = 0 }
+        return wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dns)
     }
-
-    private func matchesDirectCNDomain(_ raw: String) -> Bool {
-        let host = raw.lowercased()
-        if host.hasSuffix(".cn") || host == "cn" { return true }
-        if directDomainSuffixes.contains(host) { return true }
-        var idx = host.startIndex
-        while let dot = host[idx...].firstIndex(of: ".") {
-            let next = host.index(after: dot)
-            if next < host.endIndex {
-                if directDomainSuffixes.contains(String(host[next...])) { return true }
-            }
-            idx = next
-        }
-        return false
-    }
-
-    /// Records a domestic DNS answer returned by 223.5.5.5:53 into reverse DNS cache and routing logs.
+    /// An A record is diagnostic only, never evidence that a shared IP may bypass the tunnel.
     func recordDirectDNSAnswer(qname: String, dnsPayload: Data) {
-        let parsed = Self.extractDNSResponseIPv4s(packet: dnsPayload, dnsOffset: 0)
-        let ips = parsed?.1 ?? []
+        guard let (name, ips) = Self.extractDNSResponseIPv4s(packet: dnsPayload, dnsOffset: 0), name == qname.lowercased() else { return }
         let now = Date().timeIntervalSince1970
-        var shouldLog = false
-        stateLock.withLock { st in
-            for ip in ips {
-                if st.ipToDomain[ip] == nil {
-                    st.dnsCacheOrder.append(ip)
-                    if st.dnsCacheOrder.count > maxDNSCache {
-                        let oldest = st.dnsCacheOrder.removeFirst()
-                        st.ipToDomain.removeValue(forKey: oldest)
-                    }
-                }
-                st.ipToDomain[ip] = qname
-            }
-            // Scheme A: domestic DNS answers come from 223.5.5.5, so their A records are domestic by definition.
-            learnDirectIPsLocked(ips, st: &st)
-            if let prev = st.recentDirectDNS[qname], now - prev < 15 {
-                shouldLog = false
-            } else {
-                st.recentDirectDNS[qname] = now
-                if st.recentDirectDNS.count > 128 { st.recentDirectDNS.removeAll(keepingCapacity: true) }
-                shouldLog = true
-            }
+        let shouldLog = stateLock.withLock { st -> Bool in
+            for ip in ips { cacheDomain(name, ip: ip, state: &st) }
+            if let last = st.recentDirectDNS[name], now-last < 15 { return false }
+            if st.recentDirectDNS.count >= 128 { st.recentDirectDNS.removeAll(keepingCapacity: true) }
+            st.recentDirectDNS[name] = now; return true
         }
-        if shouldLog {
-            let ipStr = ips.first.map(Self.ipString) ?? ""
-            recordLog(
-                proto: "DNS",
-                host: qname,
-                port: 0,
-                resolvedIP: ipStr,
-                action: .direct,
-                ruleDetail: "国内 DNS 直连 · \(directRuleName)",
-                txDelta: 0,
-                note: "内核直连"
-            )
-        }
+        if shouldLog { recordLog(proto: "DNS", host: name, port: 53, resolvedIP: ips.first.map(Self.ipString) ?? "", action: .direct, ruleDetail: "DOMAIN", txDelta: 0, note: "仅此 DNS 查询直连") }
     }
 
     /// Wraps a raw UDP payload (received from a user-space UDP NAT session) back into a valid

@@ -18,31 +18,27 @@ enum SplitRuleFetcher {
             throw WARPError.message("请输入有效的 http 或 https 规则链接。")
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 45
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw WARPError.message("规则下载失败（HTTP \(code)）。")
-        }
-        guard !data.isEmpty, data.count <= maxBytes else {
-            throw WARPError.message("规则文件为空或超过 15 MB 限制。")
+        var request = URLRequest(url: url)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        // Bounded streaming: the byte limit is enforced while the body arrives, so an
+        // oversized or endless response can never be fully buffered first.
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+            BoundedRuleDownload(limit: maxBytes) { continuation.resume(with: $0) }.start(request: request)
         }
 
         if hasMMDBMarker(data) {
             return try parseMaxMindMMDB(data)
         }
-        return parseTextRules(data)
+        let parsed = try parseTextRules(data)
+        guard parsed.domainCount > 0 || !parsed.ipv4CIDRs.isEmpty else {
+            throw WARPError.message("订阅不包含可识别的分流规则，保留旧版。")
+        }
+        return parsed
     }
 
     // MARK: - Multi-format Text Parser (.list / .conf / .yaml / .txt)
-
-    static func parseTextRules(_ data: Data) -> ParsedRuleSet {
+    static func parseTextRules(_ data: Data) throws -> ParsedRuleSet {
+        guard data.count <= SplitRuleIndex.maxBytes else { throw WARPError.message("规则订阅超过编译字节预算。") }
         let text = String(decoding: data, as: UTF8.self)
         var cidrs: [IPv4CIDR] = []
         var exact = Set<String>()
@@ -50,91 +46,104 @@ enum SplitRuleFetcher {
         var keyword = Set<String>()
         var whitelist = Set<String>()
 
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") || line.hasPrefix("!") || line.hasPrefix("[") {
-                continue
-            }
-            if line == "payload:" || line.hasPrefix("payload:") { continue }
-
-            // AdGuard / EasyList whitelist exception: @@||example.com^
-            if line.hasPrefix("@@") {
-                let rest = String(line.dropFirst(2))
-                if let dom = parseAdGuardDomain(rest) { whitelist.insert(dom) }
-                continue
-            }
-
-            // Strip inline comments
-            if let commentIdx = line.range(of: " #")?.lowerBound { line = String(line[..<commentIdx]) }
-            if let commentIdx = line.range(of: "//")?.lowerBound { line = String(line[..<commentIdx]) }
-            line = line.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            // Strip Clash YAML list prefix "- " and quotes
-            if line.hasPrefix("- ") {
-                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            line = line.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-            if line.isEmpty { continue }
-
-            // AdGuard domain rule: ||ads.example.com^ (or ||ads.example.com^$important)
-            if line.hasPrefix("||") {
-                if let dom = parseAdGuardDomain(line) { suffix.insert(dom) }
-                continue
-            }
-
-            let parts = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            if parts.count >= 2 {
-                let kind = parts[0].uppercased()
-                let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-                switch kind {
-                case "IP-CIDR", "IP-CIDR4":
-                    if let cidr = IPv4CIDR(cidrString: value) { cidrs.append(cidr) }
-                case "HOST", "DOMAIN":
-                    let clean = normalizeDomain(value)
-                    if !clean.isEmpty { exact.insert(clean) }
-                case "HOST-SUFFIX", "DOMAIN-SUFFIX":
-                    let clean = normalizeDomain(value)
-                    if !clean.isEmpty { suffix.insert(clean) }
-                case "HOST-KEYWORD", "DOMAIN-KEYWORD":
-                    let clean = value.lowercased()
-                    if !clean.isEmpty { keyword.insert(clean) }
-                default:
-                    continue
-                }
-            } else {
-                // Hosts format: "0.0.0.0 ads.example.com" / "127.0.0.1 ads.example.com" / ":: ads.example.com"
-                let tokens = line.split(whereSeparator: \.isWhitespace)
-                if tokens.count >= 2, (tokens[0] == "0.0.0.0" || tokens[0] == "127.0.0.1" || tokens[0] == "::") {
-                    let clean = normalizeDomain(String(tokens[1]))
-                    if !clean.isEmpty && clean != "localhost" && clean != "localhost.localdomain" && clean != "broadcasthost" {
-                        suffix.insert(clean)
-                    }
-                    continue
-                }
-                // Bare CIDR (e.g., CN-ip-cidr.txt) or +.domain.com or bare domain (DOMAIN-SET)
-                if let cidr = IPv4CIDR(cidrString: line) {
-                    cidrs.append(cidr)
-                } else if line.hasPrefix("+.") || line.hasPrefix(".") || line.hasPrefix("*.") {
-                    let clean = normalizeDomain(line.trimmingCharacters(in: CharacterSet(charactersIn: "+.*")))
-                    if !clean.isEmpty { suffix.insert(clean) }
-                } else {
-                    let clean = normalizeDomain(line)
-                    if !clean.isEmpty { suffix.insert(clean) }
-                }
+        var lines = 0
+        var sourceRecords = 0
+        var sourceBytes = 0
+        var overflow = false
+        text.enumerateLines { rawLine, stop in
+            // Process one line at a time instead of allocating a substring array for the entire file.
+            lines += 1
+            if lines > 600_000 || rawLine.utf8.count > 16_384 { stop = true; overflow = true; return }
+            sourceBytes += rawLine.utf8.count
+            if sourceBytes > SplitRuleIndex.maxBytes { stop = true; overflow = true; return }
+            let before = cidrs.count + exact.count + suffix.count + keyword.count
+            Self.parseLine(rawLine, cidrs: &cidrs, exact: &exact, suffix: &suffix, keyword: &keyword, whitelist: &whitelist)
+            let after = cidrs.count + exact.count + suffix.count + keyword.count
+            sourceRecords += after - before
+            if sourceRecords > SplitRuleIndex.maxRules || keyword.count > SplitRuleIndex.maxKeywords || sourceBytes > SplitRuleIndex.maxBytes {
+                stop = true; overflow = true
             }
         }
-
+        guard !overflow else { throw WARPError.message("规则订阅超出行数、规则数、关键词数或字节预算。") }
         if !whitelist.isEmpty {
             exact.subtract(whitelist)
             suffix.subtract(whitelist)
         }
+        return ParsedRuleSet(ipv4CIDRs: cidrs, exactDomains: Array(exact), domainSuffixes: Array(suffix), domainKeywords: Array(keyword))
+    }
 
-        return ParsedRuleSet(
-            ipv4CIDRs: cidrs,
-            exactDomains: Array(exact),
-            domainSuffixes: Array(suffix),
-            domainKeywords: Array(keyword)
-        )
+    private static func parseLine(_ rawLine: String, cidrs: inout [IPv4CIDR], exact: inout Set<String>, suffix: inout Set<String>, keyword: inout Set<String>, whitelist: inout Set<String>) {
+        var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") || line.hasPrefix("!") || line.hasPrefix("[") {
+            return
+        }
+        if line == "payload:" || line.hasPrefix("payload:") { return }
+
+        // AdGuard / EasyList whitelist exception: @@||example.com^
+        if line.hasPrefix("@@") {
+            let rest = String(line.dropFirst(2))
+            if let dom = parseAdGuardDomain(rest) { whitelist.insert(dom) }
+            return
+        }
+
+        // Strip inline comments
+        if let commentIdx = line.range(of: " #")?.lowerBound { line = String(line[..<commentIdx]) }
+        if let commentIdx = line.range(of: "//")?.lowerBound { line = String(line[..<commentIdx]) }
+        line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip Clash YAML list prefix "- " and quotes
+        if line.hasPrefix("- ") {
+            line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        line = line.trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+        if line.isEmpty { return }
+
+        // AdGuard domain rule: ||ads.example.com^ (or ||ads.example.com^$important)
+        if line.hasPrefix("||") {
+            if let dom = parseAdGuardDomain(line) { suffix.insert(dom) }
+            return
+        }
+
+        let parts = line.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if parts.count >= 2 {
+            let kind = parts[0].uppercased()
+            let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
+            switch kind {
+            case "IP-CIDR", "IP-CIDR4":
+                if let cidr = IPv4CIDR(cidrString: value) { cidrs.append(cidr) }
+            case "HOST", "DOMAIN":
+                let clean = normalizeDomain(value)
+                if !clean.isEmpty { exact.insert(clean) }
+            case "HOST-SUFFIX", "DOMAIN-SUFFIX":
+                let clean = normalizeDomain(value)
+                if !clean.isEmpty { suffix.insert(clean) }
+            case "HOST-KEYWORD", "DOMAIN-KEYWORD":
+                let clean = value.lowercased()
+                if !clean.isEmpty { keyword.insert(clean) }
+            default:
+                return
+            }
+        } else {
+            // Hosts format: "0.0.0.0 ads.example.com" / "127.0.0.1 ads.example.com" / ":: ads.example.com"
+            let tokens = line.split(whereSeparator: \.isWhitespace)
+            if tokens.count >= 2, (tokens[0] == "0.0.0.0" || tokens[0] == "127.0.0.1" || tokens[0] == "::") {
+                let clean = normalizeDomain(String(tokens[1]))
+                if !clean.isEmpty && clean != "localhost" && clean != "localhost.localdomain" && clean != "broadcasthost" {
+                    suffix.insert(clean)
+                }
+                return
+            }
+            // Bare CIDR (e.g., CN-ip-cidr.txt) or +.domain.com or bare domain (DOMAIN-SET)
+            if let cidr = IPv4CIDR(cidrString: line) {
+                cidrs.append(cidr)
+            } else if line.hasPrefix("+.") || line.hasPrefix(".") || line.hasPrefix("*.") {
+                let clean = normalizeDomain(line.trimmingCharacters(in: CharacterSet(charactersIn: "+.*")))
+                if !clean.isEmpty { suffix.insert(clean) }
+            } else {
+                let clean = normalizeDomain(line)
+                if !clean.isEmpty { suffix.insert(clean) }
+            }
+        }
     }
 
     private static func parseAdGuardDomain(_ raw: String) -> String? {
@@ -220,7 +229,10 @@ enum SplitRuleFetcher {
         var stack: [(node: Int, prefix: UInt8, addr: UInt32)] = [(rootNode, 0, 0)]
         stack.reserveCapacity(128)
 
+        var visits = 0
         while let (node, prefix, addr) = stack.popLast() {
+            visits += 1
+            guard visits <= 2_000_000, cidrs.count <= 600_000 else { throw WARPError.message("MMDB 遍历或结果数量超出预算。") }
             if node == nodeCount { continue } // empty leaf
             if node > nodeCount {
                 if let iso = leafISOCache[node] {
@@ -451,5 +463,81 @@ enum SplitRuleFetcher {
             }
         }
         return (nodeCount, recordSize, ipVersion)
+    }
+}
+
+/// Streams a rule subscription body while enforcing a hard byte ceiling.
+/// Uses a data delegate rather than `URLSession.bytes`, because consuming that
+/// AsyncSequence element-by-element suspends once per byte.
+private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate {
+    private let limit: Int
+    private let completion: (Result<Data, Error>) -> Void
+    private var session: URLSession?
+    private var buffer = Data()
+    private var status = -1
+    private var settled = false
+    private let lock = NSLock()
+
+    init(limit: Int, completion: @escaping (Result<Data, Error>) -> Void) {
+        self.limit = limit
+        self.completion = completion
+    }
+
+    func start(request: URLRequest) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        self.session = session
+        session.dataTask(with: request).resume()
+    }
+
+    private var tooLarge: Error { WARPError.message("规则文件超过 15 MB 限制。") }
+
+    /// Invalidates the session exactly once; the session strongly retains this delegate,
+    /// so this call is also what releases the download.
+    private func settle(_ result: Result<Data, Error>) {
+        lock.lock()
+        if settled { lock.unlock(); return }
+        settled = true
+        let session = self.session
+        self.session = nil
+        lock.unlock()
+        session?.invalidateAndCancel()
+        completion(result)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        if (200..<300).contains(status), response.expectedContentLength > Int64(limit) {
+            completionHandler(.cancel)
+            settle(.failure(tooLarge))
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let overflowing = settled || buffer.count + data.count > limit
+        if !overflowing { buffer.append(data) }
+        lock.unlock()
+        if overflowing { settle(.failure(tooLarge)) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error { settle(.failure(error)); return }
+        guard (200..<300).contains(status) else {
+            settle(.failure(WARPError.message("规则下载失败（HTTP \(status)）。")))
+            return
+        }
+        lock.lock(); let body = buffer; lock.unlock()
+        if body.isEmpty {
+            settle(.failure(WARPError.message("规则文件为空或超过 15 MB 限制。")))
+        } else {
+            settle(.success(body))
+        }
     }
 }

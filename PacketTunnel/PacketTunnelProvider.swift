@@ -33,10 +33,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastCompiledModDate: Date?
     private var lastSettingsModDate: Date?
     private var isSleeping = false
-    // Scheme A: dynamic domestic direct-IP route refresh state.
-    private var cachedCompiled: CompiledPacketFilter?
-    private var lastAppliedDirectRouteVersion: UInt64 = 0
-    private var lastDirectRouteRefreshUptime: TimeInterval = 0
+    private var activeAccount: WARPAccount?
+    private var activePolicy: ProviderRoutingPolicy = .global
+    private var installedSettings: NEPacketTunnelNetworkSettings?
+    private var settingsOutcomeUnknown = false
 
     private static func processMemoryFootprint() -> UInt64 {
         var info = task_vm_info_data_t()
@@ -63,14 +63,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 var preferences = UserSettings(); preferences.addressFamily = family; preferences.tunnelProtocol = kind
                 if let data = config["settings"] as? Data { preferences = try JSONDecoder().decode(UserSettings.self, from: data).validated() }
                 guard preferences.addressFamily == family, endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
-                let latest = try? UserSettings.load()
-                if let latest {
-                    preferences.routing = latest.routing
-                    preferences.trafficStatsEnabled = latest.trafficStatsEnabled
-                    preferences.trafficDisplayPeriod = latest.trafficDisplayPeriod
-                    preferences.trafficBillingDay = latest.trafficBillingDay
-                    preferences.trafficSplitNetworkType = latest.trafficSplitNetworkType
-                }
+                let settingsStamp = SplitRuleLogStore.shared.settingsModDate()
+                let indexStamp = SplitRuleLogStore.shared.compiledModDate()
+                let latest = try UserSettings.load()
+                preferences.routing = latest.routing
+                preferences.trafficStatsEnabled = latest.trafficStatsEnabled
+                preferences.trafficDisplayPeriod = latest.trafficDisplayPeriod
+                preferences.trafficBillingDay = latest.trafficBillingDay
+                preferences.trafficSplitNetworkType = latest.trafficSplitNetworkType
                 self.preferences = preferences
                 guard let account = try KeychainAccountStore().load(kind), account.isRegistered,
                       let cache = try NodeCacheStore().load(for: preferences), cache.canExport(for: account, family: family),
@@ -82,16 +82,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 Diagnostics.record("start build=\(buildNum) endpoint=\(endpoint.id) engine=native-l3", process: "tunnel")
 
                 let mtu = preferences.effectiveMTU
-                let compiled = preferences.routing.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
-                cachedCompiled = compiled
-                let settings = try TunnelNetworkSettings.makeNativeL3(
-                    endpoint: endpoint,
-                    account: account,
-                    mtu: mtu,
-                    preferences: preferences,
-                    preloadedCompiled: compiled
-                )
+                let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode)
+                let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu,
+                    preferences: preferences, policy: policy)
                 try applyNetworkSettings(settings)
+                installedSettings = settings
+                activeAccount = account
+                activePolicy = policy
                 appliedMTU = mtu
                 tunOpenCount += 1
 
@@ -105,13 +102,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 lastLogFlushUptime = 0
                 TunnelSwitchCommandStore.shared.clearAll()
                 lastClearToken = SplitRuleLogStore.shared.readClearToken()
-                lastCompiledModDate = SplitRuleLogStore.shared.compiledModDate()
-                lastSettingsModDate = SplitRuleLogStore.shared.settingsModDate()
+                lastCompiledModDate = indexStamp
+                lastSettingsModDate = settingsStamp
                 isSleeping = false
-                lastAppliedDirectRouteVersion = 0
-                lastDirectRouteRefreshUptime = 0
                 let engine = NativeL3Tunnel(provider: self)
-                engine.reloadPacketFilter(splitMode: preferences.routing.mode == .split, preloadedCompiled: compiled)
+                engine.installFilter(engine.makeFilter(policy))
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
                 startTrafficFlushTimer()
@@ -140,9 +135,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 var state = ActiveTunnelState(sessionID: (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID(),
                     startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
-                state.routingRevision = preferences.routing.mode == .split
-                    ? (compiled?.revision ?? CompiledPacketFilter.defaultRevision)
-                    : nil
+                state.routingRevision = policy.revision
                 try runtimeStore.save(state)
                 runtimeState = state
                 runningCache = cache
@@ -200,17 +193,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             TunnelSwitchCommandStore.shared.writeReply(reply)
         }
 
-        // Scheme A: refresh kernel excludedRoutes whenever the data plane learns new domestic IPs
-        // (throttled to avoid hammering setTunnelNetworkSettings).
-        let directVersion = nativeL3.directRouteVersion()
-        if directVersion != lastAppliedDirectRouteVersion {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - lastDirectRouteRefreshUptime >= 3.0 {
-                refreshDirectRoutes()
-                lastAppliedDirectRouteVersion = directVersion
-                lastDirectRouteRefreshUptime = now
-            }
-        }
 
         // Run log flush & routing watcher at 1.5s / 3s cadence
         guard maintenanceTickCount % 3 == 0 else { return }
@@ -255,86 +237,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// Scheme A: hot-refresh kernel excludedRoutes with the currently learned domestic direct IPs.
-    private func refreshDirectRoutes() {
-        guard preferences.routing.mode == .split, let endpoint = selected, let nativeL3 else { return }
-        guard let account = try? KeychainAccountStore().load(endpoint.kind) else { return }
-        let dynamicIPs = nativeL3.directRouteIPs()
-        guard !dynamicIPs.isEmpty else { return }
-        let mtu = appliedMTU ?? preferences.effectiveMTU
+    private func checkAndApplyExternalRoutingChanges() {
+        guard !settingsOutcomeUnknown, let current = runtimeState else { return }
+        let compiledMod = SplitRuleLogStore.shared.compiledModDate()
+        let settingsMod = SplitRuleLogStore.shared.settingsModDate()
         do {
-            let settings = try TunnelNetworkSettings.makeNativeL3(
-                endpoint: endpoint,
-                account: account,
-                mtu: mtu,
-                preferences: preferences,
-                preloadedCompiled: cachedCompiled,
-                dynamicDirectIPv4s: dynamicIPs
-            )
-            try applyNetworkSettings(settings)
-            Diagnostics.record("dynamic direct routes refreshed count=\(dynamicIPs.count)", process: "tunnel")
+            // Atomic replacements may have identical mtimes. The 40-byte header is enough
+            // to detect a different revision; never materialize an index merely to poll it.
+            let headerChanged = preferences.routing.mode == .split && (try? SplitRuleStore.shared.currentRevision()) != activePolicy.revision
+            guard headerChanged || compiledMod != lastCompiledModDate || settingsMod != lastSettingsModDate else { return }
+            let latest = try UserSettings.load()
+            var desired = preferences
+            desired.routing = latest.routing
+            desired.trafficStatsEnabled = latest.trafficStatsEnabled
+            desired.trafficDisplayPeriod = latest.trafficDisplayPeriod
+            desired.trafficBillingDay = latest.trafficBillingDay
+            desired.trafficSplitNetworkType = latest.trafficSplitNetworkType
+            let policy = try headerChanged ? ProviderRoutingPolicy.load(mode: desired.routing.mode) : policyForUpdate(desired.routing, indexStamp: compiledMod)
+            if current.settings != desired || current.routingRevision != policy.revision {
+                let next = ActiveTunnelState(sessionID: current.sessionID, startedAt: current.startedAt,
+                    endpoint: current.endpoint, settings: desired, automatic: current.automatic,
+                    revision: current.revision + 1, lastRequestID: current.lastRequestID,
+                    tunOpenCount: current.tunOpenCount, routingRevision: policy.revision)
+                try commit(next, policy: policy)
+            }
+            // Only acknowledge the generation sampled BEFORE loading, and only after commit.
+            lastCompiledModDate = compiledMod
+            lastSettingsModDate = settingsMod
         } catch {
-            Diagnostics.record("dynamic direct route refresh failed: \(error.localizedDescription)", process: "tunnel")
+            if (error as? TunnelSwitchFailure)?.restored == false { cancelTunnelWithError(error) }
+            Diagnostics.record("auto-reload routing failed: \(error.localizedDescription)", process: "tunnel")
         }
     }
 
-    private func checkAndApplyExternalRoutingChanges() {
-        guard let current = runtimeState, let endpoint = selected, let nativeL3 else { return }
-        let compiledMod = SplitRuleLogStore.shared.compiledModDate()
-        let settingsMod = SplitRuleLogStore.shared.settingsModDate()
-        guard compiledMod != lastCompiledModDate || settingsMod != lastSettingsModDate else { return }
-        lastCompiledModDate = compiledMod
-        lastSettingsModDate = settingsMod
-
-        let latestSettings = try? UserSettings.load()
-        if let latestSettings {
-            preferences.trafficStatsEnabled = latestSettings.trafficStatsEnabled
-            preferences.trafficDisplayPeriod = latestSettings.trafficDisplayPeriod
-            preferences.trafficBillingDay = latestSettings.trafficBillingDay
-            preferences.trafficSplitNetworkType = latestSettings.trafficSplitNetworkType
+    private func policyForUpdate(_ desired: RoutingPreferences, indexStamp: Date?) throws -> ProviderRoutingPolicy {
+        if desired.mode == preferences.routing.mode && (desired.mode == .global || indexStamp == lastCompiledModDate) {
+            return activePolicy
         }
-        let desiredRouting = latestSettings?.routing ?? preferences.routing
-        let compiled = desiredRouting.mode == .split ? SplitRuleStore.shared.loadCompiled() : nil
-        cachedCompiled = compiled
-        let desiredRevision: String? = desiredRouting.mode == .split
-            ? (compiled?.revision ?? CompiledPacketFilter.defaultRevision)
-            : nil
-
-        guard desiredRouting != preferences.routing || desiredRevision != current.routingRevision else { return }
-        guard let account = try? KeychainAccountStore().load(endpoint.kind) else { return }
-
-        var updatedPreferences = preferences
-        updatedPreferences.routing = desiredRouting
-        let mtu = appliedMTU ?? updatedPreferences.effectiveMTU
-        do {
-            let newSettings = try TunnelNetworkSettings.makeNativeL3(
-                endpoint: endpoint,
-                account: account,
-                mtu: mtu,
-                preferences: updatedPreferences,
-                preloadedCompiled: compiled,
-                dynamicDirectIPv4s: nativeL3.directRouteIPs()
-            )
-            nativeL3.reloadPacketFilter(splitMode: desiredRouting.mode == .split, preloadedCompiled: compiled)
-            try applyNetworkSettings(newSettings)
-            let nextState = ActiveTunnelState(
-                sessionID: current.sessionID,
-                startedAt: current.startedAt,
-                endpoint: current.endpoint,
-                settings: updatedPreferences,
-                automatic: current.automatic,
-                revision: current.revision + 1,
-                lastRequestID: current.lastRequestID,
-                tunOpenCount: current.tunOpenCount,
-                routingRevision: desiredRevision
-            )
-            try? runtimeStore.save(nextState)
-            preferences = updatedPreferences
-            runtimeState = nextState
-            Diagnostics.record("auto-reloaded routing mode=\(desiredRouting.mode.rawValue) rev=\(desiredRevision?.prefix(8) ?? "global")", process: "tunnel")
-        } catch {
-            Diagnostics.record("auto-reload routing failed: \(error.localizedDescription)", process: "tunnel")
-        }
+        return try ProviderRoutingPolicy.load(mode: desired.mode)
     }
 
     private func syncTrafficResetToken(_ token: String?) {
@@ -373,6 +313,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings) throws {
+        guard !settingsOutcomeUnknown else { throw WARPError.message("上一次系统路由设置状态未知，须重新连接。") }
         let semaphore = DispatchSemaphore(value: 0)
         let resultBox = LockedBox<Error?>(nil)
         setTunnelNetworkSettings(settings) { error in
@@ -380,6 +321,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             semaphore.signal()
         }
         guard semaphore.wait(timeout: .now() + 10) == .success else {
+            settingsOutcomeUnknown = true // A late callback cannot be safely ordered with a rollback.
             throw WARPError.message("应用隧道网络设置超时。")
         }
         if let settingsError = resultBox.get() { throw settingsError }
@@ -420,6 +362,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let runtimeState {
             try? runtimeStore.remove(sessionID: runtimeState.sessionID)
         }
+        installedSettings = nil; activeAccount = nil; activePolicy = .global
         runtimeState = nil; runningCache = nil; tunOpenCount = 0; started = nil
     }
 
@@ -490,17 +433,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func switchNode(_ request: TunnelSwitchRequest) throws -> ActiveTunnelState {
-        guard let previous = runtimeState, let nativeL3 else { throw WARPError.message("隧道尚未就绪。") }
+        guard !settingsOutcomeUnknown, let previous = runtimeState, nativeL3 != nil else { throw WARPError.message("隧道尚未就绪。") }
         try request.validate(current: previous)
         if previous.lastRequestID == request.id { return previous }
         let target = request.endpoint
-        let previousPreferences = preferences
         var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
         if let routing = request.routing { nextPreferences.routing = routing.preferences }
         guard let account = try KeychainAccountStore().load(target.kind) else {
             throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
         }
-        let previousAccount = try KeychainAccountStore().load(previous.endpoint.kind) ?? account
         let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
         guard let cache,
               cache.canExport(for: account, family: nextPreferences.addressFamily)
@@ -511,87 +452,75 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
-        next.routingRevision = nextPreferences.routing.mode == .split
-            ? (SplitRuleStore.shared.loadCompiled()?.revision ?? CompiledPacketFilter.defaultRevision)
-            : nil
-
-        let endpointChanged = target != previous.endpoint
-        let routingChanged = request.routing != nil || nextPreferences.routing != previousPreferences.routing
-        if endpointChanged || routingChanged {
-            let nextMTU = nextPreferences.effectiveMTU
-            let prevMTU = appliedMTU ?? previousPreferences.effectiveMTU
-            let unionSettings: NEPacketTunnelNetworkSettings? = endpointChanged
-                ? try TunnelNetworkSettings.makeNativeL3(
-                    endpoint: previous.endpoint,
-                    account: account,
-                    mtu: nextMTU,
-                    preferences: nextPreferences,
-                    additionalEndpoints: [target],
-                    dynamicDirectIPv4s: nativeL3.directRouteIPs()
-                )
-                : nil
-            let finalSettings = try TunnelNetworkSettings.makeNativeL3(
-                endpoint: target,
-                account: account,
-                mtu: nextMTU,
-                preferences: nextPreferences,
-                dynamicDirectIPv4s: nativeL3.directRouteIPs()
-            )
-            let previousSettings = try TunnelNetworkSettings.makeNativeL3(
-                endpoint: previous.endpoint,
-                account: previousAccount,
-                mtu: prevMTU,
-                preferences: previousPreferences,
-                dynamicDirectIPv4s: nativeL3.directRouteIPs()
-            )
-
-            let transaction = TunnelSwitchTransaction(
-                installUnionRoutes: {
-                    if let unionSettings { try self.applyNetworkSettings(unionSettings) }
-                },
-                closeConnections: {},
-                reloadTarget: {
-                    if routingChanged {
-                        nativeL3.reloadPacketFilter(splitMode: nextPreferences.routing.mode == .split)
-                    }
-                    if endpointChanged {
-                        try nativeL3.switchEndpoint(to: target, account: account)
-                    }
-                },
-                installTargetRoutes: {
-                    try self.applyNetworkSettings(finalSettings)
-                },
-                saveTarget: {
-                    try self.runtimeStore.save(next)
-                },
-                reloadPrevious: {
-                    if routingChanged {
-                        nativeL3.reloadPacketFilter(splitMode: previousPreferences.routing.mode == .split)
-                    }
-                    if endpointChanged {
-                        try nativeL3.switchEndpoint(to: previous.endpoint, account: previousAccount)
-                    }
-                },
-                installPreviousRoutes: {
-                    try self.applyNetworkSettings(previousSettings)
-                },
-                savePrevious: {
-                    try self.runtimeStore.save(previous)
-                }
-            )
-            try transaction.perform()
-            appliedMTU = nextMTU
-        } else {
-            try runtimeStore.save(next)
-        }
-
-        selected = target; preferences = nextPreferences; runtimeState = next; runningCache = cache
-        if routingChanged {
-            lastCompiledModDate = SplitRuleLogStore.shared.compiledModDate()
-            lastSettingsModDate = SplitRuleLogStore.shared.settingsModDate()
-        }
+        let indexStamp = SplitRuleLogStore.shared.compiledModDate()
+        // A node-only switch is pinned to the live mapping even if another process has published a new file.
+        let policy: ProviderRoutingPolicy
+        if let routing = request.routing {
+            if routing.preferences.mode == .split && routing.revision != activePolicy.revision {
+                policy = try ProviderRoutingPolicy.load(mode: .split)
+            } else {
+                policy = try policyForUpdate(routing.preferences, indexStamp: indexStamp)
+            }
+            try policy.validate(requestedRevision: routing.revision)
+        } else { policy = activePolicy }
+        next.routingRevision = policy.revision
+        try commit(next, policy: policy, targetAccount: account)
+        runningCache = cache
+        if request.routing != nil { lastCompiledModDate = indexStamp }
         Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
         return next
+    }
+
+    // Coordinator is confined to the provider serial queue; packetFlow batches are independently
+    // gated while NE and the data plane change. Keep the actual installed NE object and runtime
+    // for rollback: rebuilding old rules from disk could accidentally install a newer generation.
+    private func commit(_ next: ActiveTunnelState, policy: ProviderRoutingPolicy, targetAccount: WARPAccount? = nil) throws {
+        guard !settingsOutcomeUnknown, let previous = runtimeState, let nativeL3,
+              let previousSettings = installedSettings, let previousFilter = nativeL3.currentFilter() else {
+            throw WARPError.message("隧道尚未就绪。")
+        }
+        let changeEndpoint = previous.endpoint != next.endpoint
+        let changePolicy = previous.routingRevision != next.routingRevision || previous.settings.routing != next.settings.routing
+        if changeEndpoint || changePolicy {
+            guard let oldAccount = activeAccount else { throw WARPError.message("隧道身份不可用。") }
+            let account = changeEndpoint ? (targetAccount ?? oldAccount) : oldAccount
+            let mtu = next.settings.effectiveMTU
+            let target = try TunnelNetworkSettings.makeNativeL3(endpoint: next.endpoint, account: account, mtu: mtu,
+                preferences: next.settings, policy: policy)
+            let union: NEPacketTunnelNetworkSettings? = changeEndpoint && next.settings.routing.mode == .global
+                ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
+                    preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint]) : nil
+            let targetFilter = changePolicy ? nativeL3.makeFilter(policy) : previousFilter
+            nativeL3.setPolicyTransition(true)
+            do {
+                try TunnelSwitchTransaction(installUnionRoutes: { if let union { try self.applyNetworkSettings(union) } },
+                    closeConnections: {}, reloadTarget: {
+                        if changeEndpoint { try nativeL3.switchEndpoint(to: next.endpoint, account: account) }
+                        if changePolicy { nativeL3.installFilter(targetFilter) }
+                    }, installTargetRoutes: { try self.applyNetworkSettings(target) },
+                    saveTarget: { try self.runtimeStore.save(next) }, reloadPrevious: {
+                        if changePolicy { nativeL3.installFilter(previousFilter) }
+                        if changeEndpoint { try nativeL3.switchEndpoint(to: previous.endpoint, account: oldAccount) }
+                    }, installPreviousRoutes: { try self.applyNetworkSettings(previousSettings) },
+                    savePrevious: { try self.runtimeStore.save(previous) }).perform()
+            } catch {
+                if (error as? TunnelSwitchFailure)?.restored != false { nativeL3.setPolicyTransition(false) }
+                else { settingsOutcomeUnknown = true }
+                throw error
+            }
+            if changePolicy {
+                lastFlushedLogVersion = 0
+                SplitRuleLogStore.shared.saveSnapshot(.empty)
+            }
+            nativeL3.setPolicyTransition(false)
+            activeAccount = account
+            installedSettings = target
+            appliedMTU = mtu
+        } else { try runtimeStore.save(next) }
+        selected = next.endpoint
+        preferences = next.settings
+        activePolicy = policy
+        runtimeState = next
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {

@@ -17,6 +17,21 @@ final class VPNModel {
     private(set) var routingDownloading = false
     private(set) var splitRuleConfig: SplitRuleConfig = SplitRuleStore.shared.loadConfig()
     private(set) var updatingSplitRules = false
+    private(set) var compilingSplitRules = false
+    private(set) var splitRuleIssue: String?
+    private(set) var publishedSplitRevision: String?
+    private var splitPublishTask: Task<String?, Never>?
+    @ObservationIgnored private var splitPublishID = UUID()
+    private static let pendingSplitKey = "split-index-needs-publication-v1"
+    var splitStatusText: String {
+        if compilingSplitRules || updatingSplitRules { return "正在同步规则…" }
+        if splitRuleIssue != nil { return "分流更新未完成" }
+        guard let revision = publishedSplitRevision else { return "规则尚未发布" }
+        if active && settings.routing.mode == .split {
+            return runtimeState?.routingRevision == revision ? "分流已生效" : "等待隧道确认"
+        }
+        return "分流索引已就绪"
+    }
     @ObservationIgnored private var routingJob: (region: RoutingRegion, id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var routingSyncPending = false
     @ObservationIgnored private var routingSyncTask: Task<Void, Never>?
@@ -2050,9 +2065,13 @@ extension VPNModel {
     private func applyRouting(snapshot: RoutingSnapshot? = nil) async throws {
         guard connected, !switching, !measuring, let current = runtimeState else { return }
         let desired = settings.routing
-        let desiredRevision: String? = desired.mode == .split
-            ? (SplitRuleStore.shared.loadCompiled()?.revision ?? CompiledPacketFilter.defaultRevision)
-            : nil
+        let desiredRevision: String?
+        if desired.mode == .split {
+            guard let revision = try? SplitRuleStore.shared.currentRevision() else {
+                throw WARPError.message("分流索引尚未发布或损坏，拒绝切换路由。")
+            }
+            desiredRevision = revision
+        } else { desiredRevision = nil }
         guard desired != current.settings.routing || desiredRevision != current.routingRevision else { return }
         switching = true
         defer { switching = false; refreshStatus() }
@@ -2084,16 +2103,11 @@ extension VPNModel {
     }
 
     func reloadSplitRules() {
-        let loaded = SplitRuleStore.shared.loadConfig()
-        splitRuleConfig = loaded
-        let compiled = SplitRuleStore.shared.loadCompiled()
-        // Scheme A migration: older builds persisted a budget-compacted directIPv4 (350 or 800 entries).
-        // The data plane now needs the FULL direct CIDR set, so recompile whenever the persisted set still
-        // looks compacted relative to the source rule count.
-        let compiledDirectCount = compiled?.directIPv4.count ?? 0
-        let needsFullRecompile = compiledDirectCount <= 800 && loaded.enabledRuleCount > 800
-        if compiled == nil || needsFullRecompile {
-            SplitRuleStore.shared.compileAndSave(config: loaded)
+        guard splitPublishTask == nil else { return }
+        splitRuleConfig = SplitRuleStore.shared.loadConfig()
+        publishedSplitRevision = try? SplitRuleStore.shared.currentRevision()
+        if publishedSplitRevision == nil || UserDefaults.standard.bool(forKey: Self.pendingSplitKey) {
+            _ = persistAndApplySplitRules()
         }
     }
 
@@ -2132,21 +2146,17 @@ extension VPNModel {
         if fetchNow {
             do {
                 let parsed = try await SplitRuleFetcher.fetchAndParse(urlString: sub.url)
-                SplitRuleStore.shared.saveParsed(parsed, id: sub.id)
+                try SplitRuleStore.shared.saveParsedChecked(parsed, id: sub.id)
                 sub.ipCount = parsed.ipv4CIDRs.count
                 sub.domainCount = parsed.domainCount
                 sub.lastUpdatedAt = Date()
                 sub.lastError = nil
             } catch {
-                sub.lastError = error.localizedDescription
-                upsertSplitSubscription(sub)
-                persistAndApplySplitRules()
                 return error.localizedDescription
             }
         }
         upsertSplitSubscription(sub)
-        persistAndApplySplitRules()
-        return nil
+        return await persistAndApplySplitRules().value
     }
 
     func refreshAllSplitRules(onlyDue: Bool) async -> String {
@@ -2163,7 +2173,7 @@ extension VPNModel {
             var updated = sub
             do {
                 let parsed = try await SplitRuleFetcher.fetchAndParse(urlString: sub.url)
-                SplitRuleStore.shared.saveParsed(parsed, id: sub.id)
+                try SplitRuleStore.shared.saveParsedChecked(parsed, id: sub.id)
                 updated.ipCount = parsed.ipv4CIDRs.count
                 updated.domainCount = parsed.domainCount
                 updated.lastUpdatedAt = Date()
@@ -2175,7 +2185,7 @@ extension VPNModel {
             }
             upsertSplitSubscription(updated)
         }
-        persistAndApplySplitRules()
+        if let issue = await persistAndApplySplitRules().value { return issue }
         if failed == 0 {
             return "已更新 \(succeeded) 组规则"
         }
@@ -2190,12 +2200,42 @@ extension VPNModel {
         }
     }
 
-    private func persistAndApplySplitRules() {
-        SplitRuleStore.shared.saveConfig(splitRuleConfig)
-        SplitRuleStore.shared.compileAndSave(config: splitRuleConfig)
-        if connected && settings.routing.mode == .split {
-            scheduleRoutingSync()
+    @discardableResult
+    private func persistAndApplySplitRules() -> Task<String?, Never> {
+        let snapshot = splitRuleConfig
+        splitPublishTask?.cancel()
+        let previous = splitPublishTask
+        let id = UUID()
+        splitPublishID = id
+        compilingSplitRules = true
+        splitRuleIssue = nil
+        UserDefaults.standard.set(true, forKey: Self.pendingSplitKey)
+        let task = Task<String?, Never> { [self] in
+            _ = await previous?.value
+            guard id == splitPublishID else { return "已由较新的规则更新替代" }
+            guard !Task.isCancelled else { return "规则发布已取消" }
+            defer { if id == splitPublishID { compilingSplitRules = false; splitPublishTask = nil } }
+            do {
+                let revision = try await Task.detached(priority: .utility) {
+                    let store = SplitRuleStore.shared
+                    try store.saveConfigChecked(snapshot)
+                    return try store.compileAndPublish(config: snapshot).revision
+                }.value
+                if id == splitPublishID {
+                    publishedSplitRevision = revision
+                    UserDefaults.standard.removeObject(forKey: Self.pendingSplitKey)
+                    if connected && settings.routing.mode == .split { scheduleRoutingSync() }
+                }
+                return nil
+            } catch {
+                let reason = "规则未发布：\(error.localizedDescription)"
+                if id == splitPublishID { splitRuleIssue = reason }
+                Diagnostics.record(reason, process: "app")
+                return reason
+            }
         }
+        splitPublishTask = task
+        return task
     }
 }
 
