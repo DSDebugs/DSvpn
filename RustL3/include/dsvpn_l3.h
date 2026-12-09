@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 typedef struct DSVPNL3Tunnel DSVPNL3Tunnel;
+typedef struct DSVPNL4Stack DSVPNL4Stack;
 
 typedef enum {
     DSVPN_L3_DONE = 0,
@@ -58,5 +59,33 @@ DSVPNL3Result dsvpn_l3_force_handshake(
     uint8_t * _Nullable dst,
     size_t dst_cap
 );
+
+// L4 Userspace TCP Stack (smoltcp IPv4/IPv6) + TLS/HTTP/QUIC SNI Sniffer + IPv4/IPv6 DNAT
+
+DSVPNL4Stack * _Nullable dsvpn_l4_new(uint16_t mtu);
+void dsvpn_l4_free(DSVPNL4Stack * _Nullable stack);
+
+uint64_t dsvpn_l4_open_tcp(DSVPNL4Stack * _Nullable stack, uint32_t dst_ip, uint16_t dst_port);
+uint64_t dsvpn_l4_open_tcp_v6(DSVPNL4Stack * _Nullable stack, const uint8_t * _Nullable dst_ip_16, uint16_t dst_port);
+uint64_t dsvpn_l4_connect_tcp(DSVPNL4Stack * _Nullable stack, uint32_t local_ip, uint16_t local_port, uint32_t remote_ip, uint16_t remote_port);
+
+int32_t dsvpn_l4_ingest_packet(DSVPNL4Stack * _Nullable stack, const uint8_t * _Nullable pkt, size_t pkt_len);
+int32_t dsvpn_l4_poll(DSVPNL4Stack * _Nullable stack, int64_t now_ms);
+ptrdiff_t dsvpn_l4_pop_packet(DSVPNL4Stack * _Nullable stack, uint8_t * _Nullable dst, size_t dst_cap);
+
+ptrdiff_t dsvpn_l4_tcp_recv(DSVPNL4Stack * _Nullable stack, uint64_t flow_id, uint8_t * _Nullable dst, size_t dst_cap);
+ptrdiff_t dsvpn_l4_tcp_send(DSVPNL4Stack * _Nullable stack, uint64_t flow_id, const uint8_t * _Nullable src, size_t src_len);
+int32_t dsvpn_l4_tcp_state(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
+void dsvpn_l4_tcp_close(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
+void dsvpn_l4_tcp_abort(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
+void dsvpn_l4_tcp_remove(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
+size_t dsvpn_l4_active_flow_count(const DSVPNL4Stack * _Nullable stack);
+size_t dsvpn_l4_purge_under_pressure(DSVPNL4Stack * _Nullable stack, size_t max_flows_keep);
+
+size_t dsvpn_l4_sniff_host(const uint8_t * _Nullable payload, size_t payload_len, uint8_t * _Nullable out_buf, size_t out_cap);
+size_t dsvpn_l4_sniff_quic_sni(const uint8_t * _Nullable udp_payload, size_t payload_len, uint8_t * _Nullable out_buf, size_t out_cap);
+int32_t dsvpn_l4_rewrite_ipv4(uint8_t * _Nullable pkt, size_t pkt_len, uint32_t new_src_ip, uint32_t new_dst_ip);
+int32_t dsvpn_l4_rewrite_ipv6(uint8_t * _Nullable pkt, size_t pkt_len, const uint8_t * _Nullable new_src_16, const uint8_t * _Nullable new_dst_16);
+size_t dsvpn_l4_build_tcp_rst(const uint8_t * _Nullable req, size_t req_len, uint8_t * _Nullable dst, size_t dst_cap);
 
 #endif

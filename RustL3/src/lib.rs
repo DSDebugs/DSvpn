@@ -1,3 +1,5 @@
+pub mod l4_stack;
+pub mod quic_sni;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::slice;
@@ -223,4 +225,30 @@ pub unsafe extern "C" fn dsvpn_l3_force_handshake(
     let dst_slice = slice::from_raw_parts_mut(dst, dst_cap);
     let res = state.tunn.format_handshake_initiation(dst_slice, true);
     state.map_result(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_l3_tunnel_null_safety_and_handshake() {
+        unsafe {
+            assert!(dsvpn_l3_new(std::ptr::null(), std::ptr::null(), 25, 1, 0, 0, 0).is_null());
+
+            let priv_key = [0x42u8; 32];
+            let peer_pub = [0x24u8; 32];
+            let tunn = dsvpn_l3_new(priv_key.as_ptr(), peer_pub.as_ptr(), 25, 1, 10, 20, 30);
+            assert!(!tunn.is_null());
+
+            let mut out = [0u8; 256];
+            let res = dsvpn_l3_force_handshake(tunn, out.as_mut_ptr(), out.len());
+            assert_eq!(res.action, DSVPNL3Action::WriteToNetwork);
+            assert_eq!(res.len, 148);
+            // Verify WireGuard reserved bytes injection (bytes 1..=3)
+            assert_eq!(&out[1..4], &[10, 20, 30]);
+
+            dsvpn_l3_free(tunn);
+        }
+    }
 }

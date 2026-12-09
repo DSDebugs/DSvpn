@@ -85,4 +85,31 @@ final class SplitRuleIndexTests: XCTestCase {
         for p in [query("unmatched.test"), Data()] { if case .drop = strict.evaluateOutbound(p) {} else { XCTFail("unexpected strict allow") } }
         XCTAssertTrue(runtime.currentDirectIPv4s().isEmpty)
     }
+
+    func testL4FakeIPAllocationAndRoutingDecisions() throws {
+        let gs = [group(.direct, suffix: ["cn-site.com"]), group(.proxy, suffix: ["ai.example"]), group(.reject, suffix: ["ads.example"])]
+        let runtime = L3PacketFilterRuntime(index: try index(policy(gs)), useFakeIP: true)
+        guard case .localReply(let dnsReply, _) = runtime.evaluateOutbound(query("www.cn-site.com")) else {
+            return XCTFail("expected FakeIP A reply")
+        }
+        let fakeIP = (UInt32(dnsReply[dnsReply.count - 4]) << 24) | (UInt32(dnsReply[dnsReply.count - 3]) << 16) | (UInt32(dnsReply[dnsReply.count - 2]) << 8) | UInt32(dnsReply[dnsReply.count - 1])
+        XCTAssertTrue(FakeIPPool.isFakeIP(fakeIP))
+
+        var syn = Data(repeating: 0, count: 40)
+        syn[0] = 0x45; syn[3] = 40; syn[9] = 6
+        syn[12] = 172; syn[13] = 16; syn[14] = 0; syn[15] = 2
+        syn[16] = dnsReply[dnsReply.count - 4]; syn[17] = dnsReply[dnsReply.count - 3]
+        syn[18] = dnsReply[dnsReply.count - 2]; syn[19] = dnsReply[dnsReply.count - 1]
+        syn[20] = 0xC0; syn[21] = 0x01; syn[22] = 0x01; syn[23] = 0xBB
+        syn[32] = 0x50; syn[33] = 0x02
+        if case .directTCP(let host, let targetIP, let port, _, _) = runtime.evaluateOutbound(syn) {
+            XCTAssertEqual(host, "www.cn-site.com")
+            XCTAssertEqual(targetIP, fakeIP)
+            XCTAssertEqual(port, 443)
+        } else { XCTFail("expected directTCP for cn-site.com") }
+
+        if case .localReply(let rejReply, _) = runtime.evaluateOutbound(query("tracker.ads.example")) {
+            XCTAssertEqual(rejReply[31] & 15, 3)
+        } else { XCTFail("expected NXDOMAIN for ads.example") }
+    }
 }

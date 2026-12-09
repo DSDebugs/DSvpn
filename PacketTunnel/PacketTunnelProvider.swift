@@ -74,7 +74,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 preferences.trafficBillingDay = latest.trafficBillingDay
                 preferences.trafficSplitNetworkType = latest.trafficSplitNetworkType
                 self.preferences = preferences
-                guard let account = try KeychainAccountStore().load(kind), account.isRegistered,
+                guard let account = try KeychainAccountStore.forSettings(preferences).load(kind), account.isRegistered,
                       let cache = try NodeCacheStore().load(for: preferences), cache.canExport(for: account, family: family),
                       cache.results.contains(where: { $0.endpoint == endpoint }) else {
                     throw WARPError.message("注册身份或节点缓存无效，请打开应用自动更新。")
@@ -86,7 +86,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let mtu = preferences.effectiveMTU
                 let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode)
                 let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu,
-                    preferences: preferences, policy: policy)
+                    preferences: preferences, policy: policy, useL4FakeIP: true)
                 try applyNetworkSettings(settings)
                 installedSettings = settings
                 activeAccount = account
@@ -108,7 +108,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 lastSettingsModDate = settingsStamp
                 isSleeping = false
                 let engine = NativeL3Tunnel(provider: self)
-                engine.installFilter(engine.makeFilter(policy))
+                engine.configurePrivacy(preferences: preferences)
+                engine.installFilter(engine.makeFilter(policy, preferences: preferences))
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
                 lastDirectRouteVersion = engine.directRouteVersion()
@@ -223,14 +224,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
-        // 2.2 Throttled kernel refresh for newly learned domestic IPs (3s cadence).
-        if case .split = activePolicy {
-            let version = nativeL3.directRouteVersion()
-            if version != lastDirectRouteVersion {
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - lastDirectRouteRefreshUptime >= 3.0 { refreshDirectRoutes(version: version) }
-            }
-        }
+
 
         // 2.5 Dual-rate traffic flush & reset-token sync (2s when app/stats viewer active; 30s timer handles background)
         let currentResetToken = TrafficStatsStore.shared.readResetToken()
@@ -282,6 +276,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let latest = try UserSettings.load()
             var desired = preferences
             desired.routing = latest.routing
+            desired.privacyMode = latest.privacyMode
+            desired.customDNS = latest.customDNS
+            desired.exitProxyEnabled = latest.exitProxyEnabled
+            desired.exitProxyHost = latest.exitProxyHost
+            desired.exitProxyPort = latest.exitProxyPort
+            desired.exitProxyUsername = latest.exitProxyUsername
+            desired.exitProxyPassword = latest.exitProxyPassword
+            desired.exitProxyBlockQuicUDP = latest.exitProxyBlockQuicUDP
             desired.trafficStatsEnabled = latest.trafficStatsEnabled
             desired.trafficDisplayPeriod = latest.trafficDisplayPeriod
             desired.trafficBillingDay = latest.trafficBillingDay
@@ -453,6 +455,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "mtu": appliedMTU ?? 0,
                 "dnsIssued": !preferences.doNotSetDNS,
                 "dnsLeakProtection": preferences.dnsLeakProtection,
+                "privacyMode": preferences.privacyMode.rawValue,
                 "packetsFromSystem": s?.packetsFromSystem ?? 0,
                 "packetsToSystem": s?.packetsToSystem ?? 0,
                 "memoryBytes": Self.processMemoryFootprint(),
@@ -472,7 +475,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let target = request.endpoint
         var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
         if let routing = request.routing { nextPreferences.routing = routing.preferences }
-        guard let account = try KeychainAccountStore().load(target.kind) else {
+        guard let account = try KeychainAccountStore.forSettings(nextPreferences).load(target.kind) else {
             throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
         }
         let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
@@ -513,27 +516,42 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             throw WARPError.message("隧道尚未就绪。")
         }
         let changeEndpoint = previous.endpoint != next.endpoint
-        let changePolicy = previous.routingRevision != next.routingRevision || previous.settings.routing != next.settings.routing
+        let changePolicy = previous.routingRevision != next.routingRevision
+            || previous.settings.routing != next.settings.routing
+            || previous.settings.privacyMode != next.settings.privacyMode
+            || previous.settings.customDNS != next.settings.customDNS
+            || previous.settings.exitProxyEnabled != next.settings.exitProxyEnabled
+            || previous.settings.exitProxyHost != next.settings.exitProxyHost
+            || previous.settings.exitProxyPort != next.settings.exitProxyPort
+            || previous.settings.exitProxyUsername != next.settings.exitProxyUsername
+            || previous.settings.exitProxyPassword != next.settings.exitProxyPassword
+            || previous.settings.exitProxyBlockQuicUDP != next.settings.exitProxyBlockQuicUDP
         if changeEndpoint || changePolicy {
             guard let oldAccount = activeAccount else { throw WARPError.message("隧道身份不可用。") }
             let account = changeEndpoint ? (targetAccount ?? oldAccount) : oldAccount
             let mtu = next.settings.effectiveMTU
             let learned = nativeL3.directRouteIPs()
             let target = try TunnelNetworkSettings.makeNativeL3(endpoint: next.endpoint, account: account, mtu: mtu,
-                preferences: next.settings, policy: policy, dynamicDirectIPv4s: learned)
+                preferences: next.settings, policy: policy, dynamicDirectIPv4s: learned, useL4FakeIP: true)
             let union: NEPacketTunnelNetworkSettings? = changeEndpoint && next.settings.routing.mode == .global
                 ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
-                    preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned) : nil
-            let targetFilter = changePolicy ? nativeL3.makeFilter(policy) : previousFilter
+                    preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned, useL4FakeIP: true) : nil
+            let targetFilter = changePolicy ? nativeL3.makeFilter(policy, preferences: next.settings) : previousFilter
             nativeL3.setPolicyTransition(true)
             do {
                 try TunnelSwitchTransaction(installUnionRoutes: { if let union { try self.applyNetworkSettings(union) } },
                     closeConnections: {}, reloadTarget: {
                         if changeEndpoint { try nativeL3.switchEndpoint(to: next.endpoint, account: account) }
-                        if changePolicy { nativeL3.installFilter(targetFilter) }
+                        if changePolicy {
+                            nativeL3.configurePrivacy(preferences: next.settings)
+                            nativeL3.installFilter(targetFilter)
+                        }
                     }, installTargetRoutes: { try self.applyNetworkSettings(target) },
                     saveTarget: { try self.runtimeStore.save(next) }, reloadPrevious: {
-                        if changePolicy { nativeL3.installFilter(previousFilter) }
+                        if changePolicy {
+                            nativeL3.configurePrivacy(preferences: previous.settings)
+                            nativeL3.installFilter(previousFilter)
+                        }
                         if changeEndpoint { try nativeL3.switchEndpoint(to: previous.endpoint, account: oldAccount) }
                     }, installPreviousRoutes: { try self.applyNetworkSettings(previousSettings) },
                     savePrevious: { try self.runtimeStore.save(previous) }).perform()

@@ -1,4 +1,3 @@
-import Clash
 import Foundation
 import NetworkExtension
 import XCTest
@@ -44,24 +43,6 @@ final class IPv6Tests: XCTestCase {
         }
     }
 
-    func testActualSDKAcceptsIPv6WGAndAWGAndMASQUEWithDualStackTraffic() throws {
-        try CoreRuntime.setup(isExtension: false, family: .ipv6)
-        for kind in WARPProtocol.singleHopCases {
-            let value = account(kind)
-            let nodes = Array(EndpointCatalog.candidates(account: value, family: .ipv6).prefix(2))
-            for tunnel in [false, true] {
-                let text = try WARPConfiguration.render(endpoints: nodes, selected: nodes[0], account: value, tunnel: tunnel, family: .ipv6)
-                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-                XCTAssertEqual(object["ipv6"] as? Bool, true)
-                XCTAssertEqual((object["tun"] as? [String: Any])?["enable"] as? Bool, tunnel)
-                let proxies = try XCTUnwrap(object["proxies"] as? [[String: Any]])
-                XCTAssertTrue((proxies[0]["ipv6"] as? String ?? "").contains(value.ipv6))
-                if kind != .masque { XCTAssertEqual(proxies[0]["allowed-ips"] as? [String], ["0.0.0.0/0", "::/0"]) }
-                var error: NSError?
-                XCTAssertTrue(ClashCheckConfig(text, &error), "\(kind): \(error?.localizedDescription ?? "")")
-            }
-        }
-    }
 
     func testMissingAssignedIPv6AndMixedFamiliesCannotStart() throws {
         var value = account(.wg); value.ipv6 = ""

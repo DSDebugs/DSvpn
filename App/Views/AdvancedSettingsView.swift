@@ -4,31 +4,14 @@ import UniformTypeIdentifiers
 
 struct AdvancedSettingsView: View {
     var model: VPNModel
-    private enum InputField: Hashable, CaseIterable { case mtu, dns }
 
     private enum HelpTopic: Hashable {
-        case dnsLeak, addressFamily, customDNS, mtu
+        case privacy
 
-        var title: LocalizedText {
-            switch self {
-            case .dnsLeak: return "DNS 防泄漏说明"
-            case .addressFamily: return "网络协议栈说明"
-            case .customDNS: return "自定义 DNS 说明"
-            case .mtu: return "MTU 说明"
-            }
-        }
+        var title: LocalizedText { "隐私保护说明" }
 
         var message: LocalizedText {
-            switch self {
-            case .dnsLeak:
-                return "作用：强制域名解析走加密隧道，防止本地运营商窥探或污染 DNS。\n\n建议：日常保持开启；仅在访问公司或家庭内网特殊域名受阻时关闭。"
-            case .addressFamily:
-                return "作用：选择连接 Cloudflare 节点使用的 IP 协议版本。\n\n建议：默认选 IPv4 兼容性最好；仅在纯 IPv6 环境或 IPv4 受限时切换为 IPv6。"
-            case .customDNS:
-                return "作用：指定隧道内使用的 DNS 服务器（每行一个，最多 8 个）。\n\n建议：留空自动使用 1.1.1.1 即可；有去广告或指定解析需求时再填写。"
-            case .mtu:
-                return "作用：控制隧道单个数据包的最大字节数，影响传输效率与网络兼容性。\n\n建议：留空或填 0（自动 1280）最稳妥；若蜂窝网络下网页图片加载不全，可尝试 1280–1400。"
-            }
+            "• 关闭：仅使用普通网址解析，适合公司或校园内网排查故障时临时使用。\n\n• 标准（推荐）：全程加密网址解析，隐藏访问记录，避免服务商与运营商窥探，不影响网速和局域网设备。\n\n• 强力：在标准保护基础上开启断线锁网，VPN 意外中断时自动阻断流量防偷跑，但可能影响隔空投送、投屏或局域网设备访问。"
         }
     }
 
@@ -58,132 +41,303 @@ struct AdvancedSettingsView: View {
         }
     }
 
-    @FocusState private var focusedField: InputField?
-    @State private var previousFocusedField: InputField?
-    @State private var customDNS: String
-    @State private var mtu: String
-    @State private var inputErrors: [InputField: String] = [:]
     @State private var activeAlert: ActiveAlert?
-    @State private var showingAddressFamilyPicker = false
-
-    init(model: VPNModel) {
-        self.model = model
-        _customDNS = State(initialValue: model.settings.customDNS)
-        _mtu = State(initialValue: model.settings.mtu == 0 ? "" : String(model.settings.mtu))
-    }
+    @Environment(\.colorScheme) private var colorScheme
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
-    var body: some View {
-        Form {
-            // Section 1: 网络与 DNS
-            Section {
-                Toggle(isOn: Binding(
-                    get: { model.settings.dnsLeakProtection },
-                    set: { enabled in
-                        var value = model.settings
-                        value.dnsLeakProtection = enabled
-                        value.doNotSetDNS = false
-                        apply(value)
-                    }
-                )) {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(systemName: "shield.fill", color: DSTheme.sapphire)
-                        HStack(spacing: 5) {
-                            Text(t("DNS 防泄漏"))
-                                .foregroundStyle(Color(.label))
-                            helpButton(.dnsLeak)
-                        }
-                    }
-                }
-                .tint(DSTheme.sapphire)
-                .accessibilityIdentifier("dnsLeakSwitch")
+    private var cardBackground: Color {
+        colorScheme == .dark ? Color(red: 0.095, green: 0.102, blue: 0.125) : Color(.secondarySystemGroupedBackground)
+    }
 
-                navRow(
-                    title: "网络协议栈",
-                    icon: "network",
-                    iconColor: .pink,
-                    topic: .addressFamily,
-                    valueText: t(LocalizedText(model.settings.addressFamily.label)),
-                    disabled: !model.canChangeProtocol
-                ) {
-                    showingAddressFamilyPicker = true
-                }
-                .accessibilityIdentifier("addressFamilyPicker")
+    private var cardBorder: Color {
+        colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
+    }
 
-                HStack(alignment: .top, spacing: 12) {
-                    SettingsIconBadge(systemName: "server.rack", color: .teal)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Text(t("自定义 DNS"))
-                                .foregroundStyle(Color(.label))
-                            helpButton(.customDNS)
-                        }
-                        TextField(t("留空默认 1.1.1.1"), text: $customDNS, axis: .vertical)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1...3)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .environment(\.layoutDirection, .leftToRight)
-                            .focused($focusedField, equals: .dns)
-                            .accessibilityIdentifier("customDNSField")
-                    }
-                }
-                .padding(.vertical, 2)
-                inputError(.dns)
+    private var dividerColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.07)
+    }
 
-                HStack(spacing: 12) {
-                    SettingsIconBadge(systemName: "slider.horizontal.3", color: .purple)
-                    HStack(spacing: 5) {
-                        Text(t("MTU"))
-                            .foregroundStyle(Color(.label))
-                        helpButton(.mtu)
-                    }
-                    Spacer()
-                    TextField(t("自动 (1280)"), text: $mtu)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 110)
-                        .foregroundStyle(Color(.secondaryLabel))
-                        .focused($focusedField, equals: .mtu)
-                        .accessibilityIdentifier("mtuField")
-                }
-                .contentShape(Rectangle())
-                .onTapGesture { focusedField = .mtu }
-                inputError(.mtu)
-            } header: {
-                Text(t("网络与 DNS"))
-            }
+    private func privacyTint(for mode: UserSettings.PrivacyProtectionMode) -> Color {
+        switch mode {
+        case .off: return Color(.systemGray)
+        case .standard: return DSTheme.sapphire
+        case .strict: return .orange
         }
+    }
+
+    private var resolverSubtitle: String {
+        let trimmed = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return t("自动无日志加密 (Quad9)") }
+        if trimmed.contains("adguard") { return "AdGuard 去广告加密" }
+        if trimmed.contains("dns.google") { return "Google 加密解析" }
+        if let first = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "," }).first {
+            let text = String(first)
+            if let host = URLComponents(string: text)?.host, !host.isEmpty { return host }
+            return text
+        }
+        return trimmed
+    }
+
+    private var isDefaultResolver: Bool {
+        model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                // Section 1: 账号与节点
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader("账号与节点")
+                    VStack(spacing: 0) {
+                    NavigationLink {
+                        NodeAccountView(model: model)
+                    } label: {
+                        HStack(spacing: 13) {
+                            RefinedIconBadge(
+                                systemName: "person.crop.circle.fill",
+                                topColor: Color(red: 0.28, green: 0.62, blue: 1.0),
+                                bottomColor: DSTheme.sapphire
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(t("节点账号"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Text(t(LocalizedText(model.activeAccountSummary)))
+                                    .font(.caption)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            softPill(
+                                text: t(LocalizedText(model.settings.accountMode.label)),
+                                tint: model.settings.accountMode == .personal ? DSTheme.sapphire : Color(red: 0.35, green: 0.62, blue: 1.0)
+                            )
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(.tertiaryLabel))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nodeAccountRow")
+
+                    Divider()
+                        .background(dividerColor)
+                        .padding(.leading, 62)
+
+                    NavigationLink {
+                        ExitProxySettingsView(model: model)
+                    } label: {
+                        HStack(spacing: 13) {
+                            RefinedIconBadge(
+                                systemName: "arrow.triangle.branch",
+                                topColor: Color(red: 0.62, green: 0.44, blue: 1.0),
+                                bottomColor: Color(red: 0.45, green: 0.28, blue: 0.88)
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(t("双跳出口"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Text(model.settings.hasActiveExitProxy ? model.settings.exitProxySummaryText : t("经 WARP 转发至自建落地节点"))
+                                    .font(.caption)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            softPill(
+                                text: model.settings.hasActiveExitProxy ? t("已启用") : t("关闭"),
+                                tint: model.settings.hasActiveExitProxy ? Color(red: 0.56, green: 0.38, blue: 0.96) : Color(.systemGray)
+                            )
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(.tertiaryLabel))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("exitProxyRow")
+                    }
+                    .background(cardSurface)
+                }
+
+                // Section 2: 隐私与网络
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionHeader("隐私与网络")
+                    VStack(spacing: 0) {
+                        // Row 1: 隐私保护 (Full-width 3-segment control)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 13) {
+                                RefinedIconBadge(
+                                    systemName: "shield.lefthalf.filled",
+                                    topColor: Color(red: 0.38, green: 0.44, blue: 0.98),
+                                    bottomColor: Color(red: 0.25, green: 0.32, blue: 0.88)
+                                )
+                                HStack(spacing: 5) {
+                                    Text(t("隐私保护"))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Button {
+                                        activeAlert = .help(.privacy)
+                                    } label: {
+                                        Image(systemName: "info.circle")
+                                            .font(.system(size: 14, weight: .regular))
+                                            .foregroundStyle(Color(.tertiaryLabel))
+                                            .frame(width: 24, height: 24)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(t("隐私保护说明"))
+                                }
+                                Spacer(minLength: 8)
+                                softPill(
+                                    text: t(LocalizedText(model.settings.privacyMode.badgeLabel)),
+                                    tint: privacyTint(for: model.settings.privacyMode)
+                                )
+                            }
+
+                            HStack(spacing: 4) {
+                                ForEach(UserSettings.PrivacyProtectionMode.allCases) { mode in
+                                    let selected = model.settings.privacyMode == mode
+                                    Button {
+                                        guard model.settings.privacyMode != mode else { return }
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        var value = model.settings
+                                        value.privacyMode = mode
+                                        value.doNotSetDNS = false
+                                        value.mtu = 0
+                                        apply(value)
+                                    } label: {
+                                        Text(t(LocalizedText(mode.label)))
+                                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                                            .foregroundStyle(selected ? Color.white : Color(.secondaryLabel))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .fill(selected ? privacyTint(for: mode) : Color.clear)
+                                            )
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("privacyMode_\(mode.rawValue)")
+                                }
+                            }
+                            .padding(3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(Color(.tertiarySystemFill))
+                            )
+                            .accessibilityIdentifier("privacyModePicker")
+
+                            Text(t(LocalizedText(model.settings.privacyMode.summaryText)))
+                                .font(.caption)
+                                .foregroundStyle(model.settings.privacyMode == .strict ? Color.orange : Color(.secondaryLabel))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 15)
+
+                        hairlineDivider
+
+                        // Row 2: 解析服务器 (Dedicated preset + custom sub-page)
+                        NavigationLink {
+                            ResolverSettingsView(model: model)
+                        } label: {
+                            HStack(spacing: 13) {
+                                RefinedIconBadge(
+                                    systemName: "server.rack",
+                                    topColor: Color(red: 0.22, green: 0.80, blue: 0.74),
+                                    bottomColor: Color(red: 0.12, green: 0.62, blue: 0.60)
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(t("解析服务器"))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Text(resolverSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(Color(.secondaryLabel))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                Text(t(isDefaultResolver ? "默认" : "自定义"))
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(.tertiaryLabel))
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("resolverRow")
+
+                        hairlineDivider
+
+                        // Row 3: 网络类型 (Inline 1-tap IPv4 | IPv6 toggle)
+                        HStack(spacing: 13) {
+                            RefinedIconBadge(
+                                systemName: "globe",
+                                topColor: Color(red: 0.98, green: 0.36, blue: 0.56),
+                                bottomColor: Color(red: 0.84, green: 0.22, blue: 0.44)
+                            )
+                            Text(t("网络类型"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Color(.label))
+                            Spacer(minLength: 8)
+                            HStack(spacing: 2) {
+                                ForEach(IPAddressFamily.allCases) { family in
+                                    let selected = model.settings.addressFamily == family
+                                    Button {
+                                        guard model.canChangeProtocol, model.settings.addressFamily != family else { return }
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        var value = model.settings
+                                        value.addressFamily = family
+                                        apply(value)
+                                    } label: {
+                                        Text(family.label)
+                                            .font(.caption.weight(selected ? .semibold : .regular))
+                                            .foregroundStyle(selected ? Color(.label) : Color(.secondaryLabel))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(selected ? Color(.secondarySystemFill) : Color.clear)
+                                            )
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!model.canChangeProtocol)
+                                }
+                            }
+                            .padding(3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(Color(.tertiarySystemFill))
+                            )
+                            .opacity(model.canChangeProtocol ? 1 : 0.45)
+                            .accessibilityIdentifier("addressFamilyPicker")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
+                    }
+                    .background(cardSurface)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 28)
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(t("高级选项"))
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(isPresented: $showingAddressFamilyPicker) {
-            SettingsSelectionList(
-                title: t("网络协议栈"),
-                choices: IPAddressFamily.allCases,
-                selection: setting(\.addressFamily)
-            ) { t(LocalizedText($0.label)) }
-        }
-        .task(id: [mtu, customDNS]) {
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            saveTextInputs()
-        }
-        .onChange(of: focusedField) { _, field in
-            let previous = previousFocusedField
-            previousFocusedField = field
-            if let previous { saveTextInput(previous) }
-        }
-        .onDisappear { saveTextInputs() }
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button(t("完成")) {
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                }
-                .accessibilityIdentifier("keyboardDone")
-            }
-        }
+        .onAppear { model.refreshPersonalAccount() }
         .alert(
             activeAlert?.title(t) ?? "",
             isPresented: Binding(
@@ -197,122 +351,60 @@ struct AdvancedSettingsView: View {
         }
     }
 
-    private func helpButton(_ topic: HelpTopic) -> some View {
-        Button {
-            focusedField = nil
-            activeAlert = .help(topic)
-        } label: {
-            Image(systemName: "info.circle")
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(Color(.tertiaryLabel))
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .accessibilityLabel(t(topic.title))
+    private func sectionHeader(_ title: LocalizedText) -> some View {
+        Text(t(title))
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Color(.secondaryLabel))
+            .padding(.leading, 14)
     }
 
-    private func navRow(
-        title: LocalizedText,
-        icon: String,
-        iconColor: Color,
-        topic: HelpTopic,
-        valueText: String?,
-        disabled: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 5) {
-            Button {
-                guard !disabled else { return }
-                action()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIconBadge(systemName: icon, color: iconColor)
-                    Text(t(title))
-                        .foregroundStyle(Color(.label))
-                }
-                .opacity(disabled ? 0.45 : 1)
-            }
-            .buttonStyle(.borderless)
-            .disabled(disabled)
-
-            helpButton(topic)
-
-            Button {
-                guard !disabled else { return }
-                action()
-            } label: {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 8)
-                    if let valueText {
-                        Text(valueText)
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .lineLimit(1)
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(.tertiaryLabel))
-                }
-                .opacity(disabled ? 0.45 : 1)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .disabled(disabled)
-        }
+    private var cardSurface: some View {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(cardBackground)
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(cardBorder, lineWidth: 0.6)
+            )
     }
 
-    private func setting<Value>(_ keyPath: WritableKeyPath<UserSettings, Value>) -> Binding<Value> {
-        Binding(
-            get: { model.settings[keyPath: keyPath] },
-            set: { newValue in
-                saveTextInputs()
-                var value = model.settings
-                value[keyPath: keyPath] = newValue
-                apply(value)
-            }
-        )
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(dividerColor)
+            .frame(height: 0.5)
+            .padding(.leading, 61)
+    }
+
+    private func softPill(text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(tint.opacity(0.16)))
     }
 
     private func apply(_ value: UserSettings) {
         guard value != model.settings else { return }
         do { try model.applySettings(value) } catch { activeAlert = .validation(error.localizedDescription) }
     }
+}
 
-    @ViewBuilder private func inputError(_ field: InputField) -> some View {
-        if let error = inputErrors[field] {
-            Text(error).font(.caption).foregroundStyle(.red).accessibilityIdentifier("settingsInputError")
+// MARK: - Refined Gradient Icon Badge
+
+struct RefinedIconBadge: View {
+    let systemName: String
+    let topColor: Color
+    let bottomColor: Color
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(LinearGradient(colors: [topColor, bottomColor], startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
         }
-    }
-
-    private func saveTextInputs() {
-        for field in InputField.allCases { saveTextInput(field) }
-    }
-
-    private func saveTextInput(_ field: InputField) {
-        var value = model.settings
-        do {
-            switch field {
-            case .mtu:
-                let trimmed = mtu.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
-                    value.mtu = 0
-                } else {
-                    guard let number = Int(trimmed), number == 0 || (1280...1500).contains(number) else {
-                        throw WARPError.message("MTU 请留空或填写 0（自动），或 1280–1500 的整数。")
-                    }
-                    value.mtu = number
-                }
-            case .dns:
-                guard customDNS != model.settings.customDNS else { inputErrors[field] = nil; return }
-                value.customDNS = customDNS
-                _ = try value.dnsServers()
-            }
-            inputErrors[field] = nil
-        } catch {
-            inputErrors[field] = error.localizedDescription
-            return
-        }
-        apply(value)
+        .frame(width: 32, height: 32)
     }
 }
 

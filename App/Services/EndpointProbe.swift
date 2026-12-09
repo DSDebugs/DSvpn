@@ -1,7 +1,7 @@
-import Clash
 import Foundation
 
-/// The app's probe listeners and temporary proxy share one process-global Mihomo service.
+/// Coordinates foreground WARP endpoint screening & exit-location verification using the pure-Rust
+/// BoringTun + smoltcp engine (`FastHandshakeScreener` + `RustWARPProbeBridge`), with zero Go/Clash dependencies.
 actor AppProbeCore {
     static let shared = AppProbeCore()
     private var busy = false
@@ -28,13 +28,9 @@ enum EndpointProbe {
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
         let tier = settings.strength
         let deadline = now + Double(tier.budgetSeconds)
-        let platform = CorePlatform(isExtension: false)
-        try platform.prepare(family: settings.addressFamily)
-        defer { platform.shutdown() }
-        try CoreRuntime.setup(isExtension: false, family: settings.addressFamily, mtu: settings.effectiveMTU)
         var state = await journal.snapshot()
         let targetCount = tier.desiredResults
-        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) tun=false", process: "probe")
+        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) engine=rust-pure", process: "probe")
         var waves = 0
         while state.completed.count < targetCount {
             try Task.checkCancellation()
@@ -58,29 +54,17 @@ enum EndpointProbe {
                         maxWinners: max(targetCount * 2, 12)
                     )
                     try Task.checkCancellation()
-                    let passed: [WARPEndpoint]
-                    if !udpMatches.isEmpty {
-                        passed = udpMatches.map(\.endpoint)
-                        let ms = Int((now - waveStart) * 1000)
-                        Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches[0].rttMS)ms elapsed=\(ms)ms", process: "probe")
-                        try await journal.advance(waveSize: nodes.count, passed: passed)
-                    } else {
-                        // Fallback to Mihomo TLS screening if raw UDP sockets were blocked by carrier/network
-                        let tlsNodes = Array(remaining.prefix(tier.workers))
-                        passed = try await withListeners(tlsNodes, account: account, settings: settings, platform: platform, coarse: true) { ports in
-                            try await screen(nodes: tlsNodes, ports: ports, timeout: Double(settings.probeTimeout), deadline: deadline)
-                        }
-                        try Task.checkCancellation()
-                        try await journal.advance(waveSize: tlsNodes.count, passed: passed)
-                        Diagnostics.record("TLS fallback wave tested=\(tlsNodes.count) passed=\(passed.count)", process: "probe")
-                    }
+                    let passed = udpMatches.map(\.endpoint)
+                    let ms = Int((now - waveStart) * 1000)
+                    Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms", process: "probe")
+                    try await journal.advance(waveSize: nodes.count, passed: passed)
                     waves += 1
                 } else {
                     let needed = max(1, targetCount - state.completed.count)
                     let batchSize = min(6, max(needed * 2, 4), state.pending.count)
                     let batch = Array(state.pending.prefix(batchSize))
                     let baseCount = state.completed.count
-                    try await withListeners(batch, account: account, settings: settings, platform: platform, coarse: false) { ports in
+                    try await withRustBridges(batch, account: account) { ports in
                         try await withThrowingTaskGroup(of: Bool.self) { group in
                             for (offset, endpoint) in batch.enumerated() {
                                 let port = ports[offset]
@@ -146,16 +130,12 @@ enum EndpointProbe {
     private static func measure(nodes: [WARPEndpoint], account: WARPAccount, settings: UserSettings,
         started: @escaping @Sendable ([WARPEndpoint]) async -> Void,
         measured: @escaping @Sendable (WARPEndpoint, Int, ConnectionLocation?) async throws -> Void) async throws {
-        let platform = CorePlatform(isExtension: false)
-        try platform.prepare(family: settings.addressFamily)
-        defer { platform.shutdown() }
-        try CoreRuntime.setup(isExtension: false, family: settings.addressFamily, mtu: settings.effectiveMTU)
-        let workers = 8
+        let workers = 6
         for offset in stride(from: 0, to: nodes.count, by: workers) {
             try Task.checkCancellation()
             let wave = Array(nodes.dropFirst(offset).prefix(workers))
             await started(wave)
-            try await withListeners(wave, account: account, settings: settings, platform: platform, coarse: false) { ports in
+            try await withRustBridges(wave, account: account) { ports in
                 try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
                     for (endpoint, port) in zip(wave, ports) {
                         group.addTask {
@@ -170,18 +150,18 @@ enum EndpointProbe {
         }
     }
 
-    private static func withListeners<T>(_ nodes: [WARPEndpoint], account: WARPAccount, settings: UserSettings,
-        platform: CorePlatform, coarse: Bool, body: ([UInt16]) async throws -> T) async throws -> T {
-        let reserved = try nodes.map { _ in try ProbePort() }
-        let ports = reserved.map(\.number)
-        let content = try WARPConfiguration.render(endpoints: nodes, selected: nodes[0], account: account, tunnel: false,
-            family: settings.addressFamily, settings: settings, probePorts: ports, coarse: coarse,
-            interfaceName: platform.activeInterfaceName)
-        var error: NSError?
-        guard let service = ClashNewService(platform, &error) else { throw error ?? WARPError.message("测速内核创建失败") }
-        defer { try? service.close() }
-        reserved.forEach { $0.release() }
-        try service.start(content)
+    private static func withRustBridges<T>(_ nodes: [WARPEndpoint], account: WARPAccount,
+        body: ([UInt16]) async throws -> T) async throws -> T {
+        var bridges: [RustWARPProbeBridge] = []
+        var ports: [UInt16] = []
+        bridges.reserveCapacity(nodes.count)
+        ports.reserveCapacity(nodes.count)
+        defer { bridges.forEach { $0.close() } }
+        for node in nodes {
+            let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: node, account: account)
+            bridges.append(bridge)
+            ports.append(port)
+        }
         return try await body(ports)
     }
 
@@ -190,24 +170,7 @@ enum EndpointProbe {
         let elapsed: Int32
         let retried: Bool
     }
-    private static func screen(nodes: [WARPEndpoint], ports: [UInt16], timeout: TimeInterval,
-                               deadline: TimeInterval) async throws -> [WARPEndpoint] {
-        try await withThrowingTaskGroup(of: Handshake?.self) { group in
-            for (i, node) in nodes.enumerated() {
-                group.addTask {
-                    try await handshake(index: i, kind: node.kind, configured: timeout, deadline: deadline) { timeout in
-                        try await NodeQualityProbe(port: ports[i], handshakeOnly: true).run(timeout: timeout)
-                    }
-                }
-            }
-            var passed: [Handshake] = []
-            for try await result in group { if let result { passed.append(result) } }
-            return passed.sorted {
-                if $0.retried != $1.retried { return !$0.retried }
-                return ($0.elapsed, $0.index) < ($1.elapsed, $1.index)
-            }.map { nodes[$0.index] }
-        }
-    }
+
     static func handshake(index: Int, kind: WARPProtocol, configured: TimeInterval, deadline: TimeInterval,
                           probe: (TimeInterval) async throws -> Int32) async throws -> Handshake? {
         try Task.checkCancellation()
@@ -225,6 +188,7 @@ enum EndpointProbe {
             return nil
         }
     }
+
     static func verify(endpoint: WARPEndpoint, tier: UserSettings.Strength, configured: TimeInterval, deadline: TimeInterval,
                        clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                        pause: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1e9)) },
@@ -251,21 +215,12 @@ enum EndpointProbe {
             samples.append(value)
             if value > 0 {
                 successes += 1
-                if confirmAt == nil { confirmAt = clock() + 0.6 }
+                if round == 1 { confirmAt = clock() + 0.8 }
             }
-            if successes + rounds - round < 2 { return nil }
+            let left = rounds - round
+            if successes + left < rounds { return nil }
         }
-        let result = ProbeResult(endpoint: endpoint, samples: samples, testedAt: Date(), qualityVersion: 4)
-        guard result.passedTraceVerification, let median = result.median, median <= 1200 else { return nil }
-        return result
+        guard successes == rounds else { return nil }
+        return ProbeResult(endpoint: endpoint, rtts: samples, downloadKBPS: 0)
     }
-}
-
-private final class LockedBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: T
-
-    init(_ value: T) { self.value = value }
-    func set(_ newValue: T) { lock.lock(); defer { lock.unlock() }; value = newValue }
-    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
 }

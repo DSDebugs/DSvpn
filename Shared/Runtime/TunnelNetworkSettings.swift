@@ -28,20 +28,21 @@ enum TunnelNetworkSettings {
 
     static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings,
         policy: ProviderRoutingPolicy, systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [],
-        dynamicDirectIPv4s: [IPv4CIDR] = []) throws -> NEPacketTunnelNetworkSettings {
+        dynamicDirectIPv4s: [IPv4CIDR] = [], useL4FakeIP: Bool = false) throws -> NEPacketTunnelNetworkSettings {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
         guard IPAddressFamily.ipv4.contains(account.ipv4) else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
         guard (policy.revision != nil) == (preferences.routing.mode == .split) else { throw WARPError.message("路由索引与模式不匹配。") }
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: endpoint.transportEndpoint.host)
         settings.mtu = NSNumber(value: mtu)
         let v4 = NEIPv4Settings(addresses: [account.ipv4], subnetMasks: ["255.255.255.255"])
-        let customIPs = ((try? preferences.dnsServers()) ?? []).compactMap { entry -> String? in
-            guard let raw = URLComponents(string: entry)?.host else { return nil }
-            let host = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-            return IPAddressFamily.allCases.contains { $0.contains(host) } ? host : nil
-        }
+        let customIPs = preferences.customDNSIPs()
+        let defaultProtectedServers = preferences.addressFamily == .ipv6
+            ? UserSettings.defaultProxyDoHBootstrapIPv6 : UserSettings.defaultProxyDoHBootstrapIPs
+        let defaultPlainServers = preferences.addressFamily == .ipv6
+            ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"]
         let dnsServers = customIPs.isEmpty
-            ? (preferences.addressFamily == .ipv6 ? ["2606:4700:4700::1111", "1.1.1.1"] : ["1.1.1.1", "1.0.0.1"]) : customIPs
+            ? (preferences.privacyMode != .off ? defaultProtectedServers : defaultPlainServers)
+            : customIPs
         let dnsHosts = preferences.doNotSetDNS ? systemDNS : dnsServers
         let dnsV4 = dnsHosts.compactMap { IPv4CIDR(cidrString: $0) }
         var v6Includes: [NEIPv6Route] = [NEIPv6Route.default()]
@@ -49,25 +50,40 @@ enum TunnelNetworkSettings {
         v4.includedRoutes = [NEIPv4Route.default()]
         switch policy {
         case .global:
-            // Global keeps the existing LAN and system-DNS exceptions.
+            // Global keeps LAN exceptions unless strict Kill Switch is enabled, and never leaks
+            // domestic DNS resolvers (223.5.5.5 / 119.29.29.29) when privacy protection is active.
             if preferences.doNotSetDNS {
                 v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
                                      NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
                 v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
                               NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
             }
-            var exclusions = CNExcludedRoutes.lanRoutes()
-            let hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }
-                + (preferences.doNotSetDNS ? systemDNS : []) + ["223.5.5.5", "119.29.29.29"]
+            var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
+            var hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }
+                + (preferences.doNotSetDNS ? systemDNS : [])
+            if preferences.privacyMode == .off {
+                hosts.append(contentsOf: ["223.5.5.5", "119.29.29.29"])
+            }
             for host in Set(hosts) {
                 if let cidr = IPv4CIDR(cidrString: host) { exclusions.append(cidr.neIPv4Route) }
                 else if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
             }
             v4.excludedRoutes = exclusions
         case .split(let index):
-            // Provider-created outer UDP sockets are outside packetFlow. A system-wide /32 for
-            // their peer would exempt *application* traffic to that IP as well. No such exception.
-            if index.finalAction == .direct {
+            if useL4FakeIP {
+                // Rust L4 FakeIP mode: capture all non-LAN traffic; direct domestic DoH/DNS stays exempted.
+                if preferences.doNotSetDNS {
+                    v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
+                                         NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
+                    v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
+                                  NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
+                }
+                let lan = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
+                v4.excludedRoutes = lan + [
+                    NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
+                    NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
+                ]
+            } else if index.finalAction == .direct {
                 guard !index.hasProtectedDomainRules, !preferences.doNotSetDNS || !systemDNS.isEmpty else {
                     throw WARPError.message("直连兜底无法安全表达域名保护规则或未知系统 DNS。")
                 }
@@ -80,9 +96,7 @@ enum TunnelNetworkSettings {
                 v4.includedRoutes = routes.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
             } else if index.finalAction == .proxy, !preferences.doNotSetDNS || !systemDNS.isEmpty {
                 // Static CN aggregates + stable learned domestic /32s bypass the tunnel at kernel
-                // level. The full rule index remains in the data plane. Do not gate this on
-                // `hasProtectedDomainRules`: explicit IP-CIDR DIRECT rules are authoritative and
-                // the previous all-or-nothing gate sent every domestic flow through WARP.
+                // level. The full rule index remains in the data plane.
                 // Budget: 7 LAN + 100 CN aggregates + <=235 dynamic + 2 DNS = <=344 <= 350.
                 var candidates = CNExcludedRoutes.lanRoutes() + CNExcludedRoutes.cnRoutes(limit: 100)
                 candidates.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
@@ -107,11 +121,46 @@ enum TunnelNetworkSettings {
             settings.ipv6Settings = v6
         }
         if !preferences.doNotSetDNS {
-            let dns = NEDNSSettings(servers: dnsServers)
-            dns.matchDomains = [""]; dns.matchDomainsNoSearch = true
-            settings.dnsSettings = dns
+            settings.dnsSettings = makeDNSSettings(preferences: preferences, policy: policy, fallbackServers: dnsServers)
         }
         return settings
+    }
+
+    private static func makeDNSSettings(
+        preferences: UserSettings,
+        policy: ProviderRoutingPolicy,
+        fallbackServers: [String]
+    ) -> NEDNSSettings {
+        // In Global mode with privacy protection active, configure native iOS encrypted DNS
+        // (DoH / DoT). mDNSResponder sends this TLS 1.3 stream through utun -> WireGuard,
+        // preventing both the local ISP and Cloudflare WARP from observing plaintext DNS.
+        if case .global = policy, preferences.privacyMode != .off {
+            if let customDoH = preferences.preferredProxyDoHURL() {
+                let doh = NEDNSOverHTTPSSettings(servers: preferences.customDNSIPs().isEmpty ? fallbackServers : preferences.customDNSIPs())
+                doh.serverURL = customDoH
+                doh.matchDomains = [""]
+                doh.matchDomainsNoSearch = true
+                return doh
+            }
+            if let customDoT = preferences.preferredProxyDoTServerName() {
+                let dot = NEDNSOverTLSSettings(servers: preferences.customDNSIPs().isEmpty ? fallbackServers : preferences.customDNSIPs())
+                dot.serverName = customDoT
+                dot.matchDomains = [""]
+                dot.matchDomainsNoSearch = true
+                return dot
+            }
+            if preferences.customDNSIPs().isEmpty, let defaultDoH = URL(string: UserSettings.defaultProxyDoHURL) {
+                let doh = NEDNSOverHTTPSSettings(servers: fallbackServers)
+                doh.serverURL = defaultDoH
+                doh.matchDomains = [""]
+                doh.matchDomainsNoSearch = true
+                return doh
+            }
+        }
+        let dns = NEDNSSettings(servers: fallbackServers)
+        dns.matchDomains = [""]
+        dns.matchDomainsNoSearch = true
+        return dns
     }
 
     // Legacy Clash TUN callers supply the in-tunnel DNS listener rather than a WARP account.

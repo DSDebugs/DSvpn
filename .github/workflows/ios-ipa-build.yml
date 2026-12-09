@@ -15,12 +15,6 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Cache Clash.xcframework download
-        uses: actions/cache@v4
-        with:
-          path: Downloads/Clash.xcframework.zip
-          key: clash-xcframework-v1.19.33-clash.4-914516ee009606cf
-
       - name: Cache RustL3 Cargo Dependencies
         uses: actions/cache@v4
         with:
@@ -29,23 +23,51 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             RustL3/target
-          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/src/lib.rs') }}
+          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/src/*.rs') }}
           restore-keys: |
             rust-l3-${{ runner.os }}-
 
-      - name: Build Native Rust L3 Core (BoringTun)
+      - name: Run Rust Core Unit Tests
         shell: bash
         run: |
           set -o pipefail
           mkdir -p build/logs
-          bash Scripts/build_rust_l3.sh aarch64-apple-ios 2>&1 | tee build/logs/rust-l3.log
+          cargo test --manifest-path RustL3/Cargo.toml -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
 
-      - name: Bootstrap SDK & Generate Xcode Project
+      - name: Build Native Rust L3/L4 Core (Device & Simulator)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios 2>&1 | tee build/logs/rust-l3-device.log
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios-sim 2>&1 | tee build/logs/rust-l3-sim.log
+
+      - name: Generate Xcode Project
         shell: bash
         run: |
           set -o pipefail
           mkdir -p build/logs
           bash Scripts/bootstrap.sh 2>&1 | tee build/logs/bootstrap.log
+
+      - name: Run Unit Tests (iOS Simulator)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          SIM_DEST="$(xcrun simctl list devices available | grep -m1 -E 'iPhone [0-9]+' | sed -E 's/.*\(([0-9A-F-]+)\).*/id=\1/' || true)"
+          if [ -z "$SIM_DEST" ]; then
+            SIM_DEST="generic/platform=iOS Simulator"
+          fi
+          echo "Running DSVPNTests on platform=iOS Simulator,$SIM_DEST"
+          xcodebuild \
+            -project DSVPN.xcodeproj \
+            -scheme DSVPN \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,$SIM_DEST" \
+            -derivedDataPath build/DerivedDataSim \
+            CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | tee build/logs/xcodebuild-test.log
 
       - name: Build Unsigned Release App
         shell: bash
@@ -93,18 +115,12 @@ jobs:
             echo "Ref: ${{ github.ref }}"
             echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             echo ""
-            if [ -f build/logs/xcodebuild.log ]; then
-              echo "--- Compiler / Xcodebuild Errors ---"
-              grep -n -C 3 -E "error:|fatal error:|\*\* BUILD FAILED \*\*|ld: |Undefined symbol" build/logs/xcodebuild.log || tail -n 120 build/logs/xcodebuild.log
-            elif [ -f build/logs/bootstrap.log ]; then
-              echo "--- Bootstrap Log Tail ---"
-              tail -n 120 build/logs/bootstrap.log
-            elif [ -f build/logs/rust-l3.log ]; then
-              echo "--- RustL3 Build Log Tail ---"
-              tail -n 120 build/logs/rust-l3.log
-            else
-              echo "No build logs were produced before failure."
-            fi
+            for lf in build/logs/xcodebuild.log build/logs/xcodebuild-test.log build/logs/bootstrap.log build/logs/rust-l3-test.log build/logs/rust-l3-device.log build/logs/rust-l3-sim.log; do
+              if [ -f "$lf" ]; then
+                echo "--- $lf ---"
+                grep -n -C 3 -E "error:|fatal error:|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*|ld: |Undefined symbol" "$lf" || tail -n 80 "$lf"
+              fi
+            done
           } > build/logs/error-summary.txt
 
       - name: Upload Build Error Logs Artifact

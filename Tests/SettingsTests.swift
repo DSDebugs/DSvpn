@@ -1,4 +1,3 @@
-import Clash
 import Foundation
 import NetworkExtension
 import XCTest
@@ -142,20 +141,6 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(unprotected["nameserver"] as? [String]).allSatisfy { !$0.contains("#") })
     }
 
-    func testActualSDKAcceptsCustomDNSAndMTUForAllProtocols() throws {
-        for family in IPAddressFamily.allCases {
-            try CoreRuntime.setup(isExtension: false, family: family)
-            for kind in WARPProtocol.singleHopCases {
-                var value = UserSettings(); value.addressFamily = family; value.mtu = 1400
-                value.customDNS = "https://dns.google/dns-query\ntls://1.1.1.1"
-                let object = try config(value, kind: kind)
-                XCTAssertEqual((object["tun"] as? [String: Any])?["mtu"] as? Int, 1400)
-                let text = String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self)
-                var error: NSError?
-                XCTAssertTrue(ClashCheckConfig(text, &error), "\(kind): \(error?.localizedDescription ?? "")")
-            }
-        }
-    }
 
     func testNoDNSIssuedPreservesSystemDNSRoutesAndDisablesHijack() throws {
         var value = UserSettings(); value.doNotSetDNS = true; value.dnsLeakProtection = false; value.customDNS = "ignored#DIRECT"
@@ -275,4 +260,104 @@ final class SettingsTests: XCTestCase {
         XCTAssertNotEqual(try JSONDecoder().decode(UserSettings.self, from: Data(contentsOf: url)).language, .system)
     }
 
+
+    func testPrivacyProtectionModeMigrationAndDefaults() throws {
+        let fresh = UserSettings()
+        XCTAssertEqual(fresh.privacyMode, .standard)
+        XCTAssertTrue(fresh.dnsLeakProtection)
+
+        let legacyOn = try JSONDecoder().decode(UserSettings.self, from: Data("{\"dnsLeakProtection\":true}".utf8))
+        XCTAssertEqual(legacyOn.privacyMode, .standard)
+        XCTAssertTrue(legacyOn.dnsLeakProtection)
+
+        let legacyOff = try JSONDecoder().decode(UserSettings.self, from: Data("{\"dnsLeakProtection\":false}".utf8))
+        XCTAssertEqual(legacyOff.privacyMode, .off)
+        XCTAssertFalse(legacyOff.dnsLeakProtection)
+
+        var strict = UserSettings()
+        strict.privacyMode = .strict
+        strict.customDNS = "https://dns.adguard-dns.com/dns-query"
+        let encoded = try JSONEncoder().encode(strict)
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: encoded)
+        XCTAssertEqual(decoded.privacyMode, .strict)
+        XCTAssertEqual(decoded.preferredProxyDoHURL()?.absoluteString, "https://dns.adguard-dns.com/dns-query")
+    }
+
+    func testPersonalAccountModeAndManualImportValidation() throws {
+        let fresh = UserSettings()
+        XCTAssertEqual(fresh.accountMode, .auto)
+        var personal = fresh
+        personal.accountMode = .personal
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: JSONEncoder().encode(personal))
+        XCTAssertEqual(decoded.accountMode, .personal)
+
+        let generated = WARPAccount.make(kind: .awg)
+        let imported = try WARPRegistration.importManualAccount(
+            privateKey: generated.privateKey,
+            ipv4: "172.16.0.2/32",
+            ipv6: "",
+            reservedText: "12, 34, 56",
+            peerPublicKey: "",
+            label: "My Team",
+            kind: .awg
+        )
+        XCTAssertTrue(imported.isRegistered)
+        XCTAssertEqual(imported.origin, .imported)
+        XCTAssertEqual(imported.reserved, [12, 34, 56])
+        XCTAssertEqual(imported.accountLabel, "My Team")
+        XCTAssertEqual(CloudflareAccessAuth.normalizedTeamName("https://My-Team.cloudflareaccess.com/warp"), "my-team")
+        XCTAssertTrue(CloudflareAccessAuth.isValidTeamName("my-team"))
+        XCTAssertEqual(
+            CloudflareAccessAuth.extractJWT(from: "com.cloudflare.warp://my-team.cloudflareaccess.com/auth?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwMTIzNDU2Nzg5MCJ9.signature1234567890"),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwMTIzNDU2Nzg5MCJ9.signature1234567890"
+        )
+    }
+
+    func testDoubleHopExitProxyCodableAndValidation() throws {
+        var settings = UserSettings()
+        settings.exitProxyEnabled = true
+        settings.exitProxyHost = "203.0.113.10"
+        settings.exitProxyPort = 1080
+        settings.exitProxyUsername = "user"
+        settings.exitProxyPassword = "secret"
+        let validated = try settings.validated()
+        XCTAssertTrue(validated.hasActiveExitProxy)
+        XCTAssertEqual(validated.exitProxySummaryText, "203.0.113.10:1080")
+        let data = try JSONEncoder().encode(validated)
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: data)
+        XCTAssertEqual(decoded.exitProxyHost, "203.0.113.10")
+        XCTAssertEqual(decoded.exitProxyPort, 1080)
+        XCTAssertEqual(decoded.exitProxyUsername, "user")
+    }
+
+    func testFakeIPv6PoolAllocationAndLookup() {
+        let pool = FakeIPv6Pool()
+        let addr = pool.allocate(domain: "example.com")
+        XCTAssertEqual(addr.count, 16)
+        XCTAssertTrue(FakeIPv6Pool.isFakeIPv6(addr))
+        XCTAssertEqual(pool.domain(for: addr), "example.com")
+        XCTAssertEqual(pool.allocate(domain: "EXAMPLE.COM."), addr)
+    }
+
+    func testInTunnelDoTEndpointMapping() {
+        var settings = UserSettings()
+        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().ip, "9.9.9.9")
+        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().port, 853)
+        settings.customDNS = "https://dns.google/dns-query"
+        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().ip, "8.8.8.8")
+        XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().sni, "dns.google")
+    }
+
+    func testDoubleHopExitProxyDomainValidation() throws {
+        XCTAssertTrue(UserSettings.isValidExitProxyHost("203.0.113.10"))
+        XCTAssertTrue(UserSettings.isValidExitProxyHost("vps.example.com"))
+        XCTAssertFalse(UserSettings.isValidExitProxyHost("http://vps.example.com"))
+        XCTAssertFalse(UserSettings.isValidExitProxyHost("bad host"))
+        var settings = UserSettings()
+        settings.exitProxyEnabled = true
+        settings.exitProxyHost = "exit.my-ddns.org"
+        settings.exitProxyPort = 10808
+        let validated = try settings.validated()
+        XCTAssertEqual(validated.exitProxySummaryText, "exit.my-ddns.org:10808")
+    }
 }

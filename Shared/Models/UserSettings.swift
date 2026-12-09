@@ -3,10 +3,53 @@ import Foundation
 import Network
 
 struct UserSettings: Codable, Equatable, Sendable {
+    enum AccountMode: String, Codable, CaseIterable, Identifiable, Sendable {
+        case auto, personal
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .auto: return "自动获取"
+            case .personal: return "我的账号"
+            }
+        }
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .auto
+        }
+    }
     enum Theme: String, Codable, CaseIterable, Identifiable, Sendable {
         case system, light, dark
         var id: String { rawValue }
         var label: String { switch self { case .system: return "跟随系统"; case .light: return "浅色"; case .dark: return "深色" } }
+    }
+    enum PrivacyProtectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+        case off, standard, strict
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .off: return "关闭"
+            case .standard: return "标准"
+            case .strict: return "强力"
+            }
+        }
+        var badgeLabel: String {
+            switch self {
+            case .off: return "已关闭"
+            case .standard: return "标准保护"
+            case .strict: return "强力保护"
+            }
+        }
+        var summaryText: String {
+            switch self {
+            case .off: return "仅使用普通网络解析，适合公司或校园内网排查故障时临时使用"
+            case .standard: return "全程加密网址解析，隐藏访问记录，不影响网速和局域网"
+            case .strict: return "断线时自动锁网防偷跑，更安全；可能影响隔空投送与局域网"
+            }
+        }
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .standard
+        }
     }
     enum ProtocolPreference: String, Codable, CaseIterable, Identifiable, Sendable {
         case auto, awg, wg
@@ -77,6 +120,11 @@ struct UserSettings: Codable, Equatable, Sendable {
     static let defaultCacheDays = 7
     static let validCacheDays = 1...36_500
     static let secondsPerDay: TimeInterval = 86_400
+    static let defaultProxyDoHURL = "https://dns.quad9.net/dns-query"
+    static let defaultProxyDoHBootstrapIPs = ["9.9.9.9", "149.112.112.112"]
+    static let defaultProxyDoHBootstrapIPv6 = ["2620:fe::fe", "9.9.9.9"]
+    static let defaultDirectDoHURL = "https://223.5.5.5/dns-query"
+
     var protocolPreference: ProtocolPreference = .auto
     var tunnelProtocol: WARPProtocol = .awg
     var autoFailover = true
@@ -86,7 +134,14 @@ struct UserSettings: Codable, Equatable, Sendable {
     var addressFamily: IPAddressFamily = .ipv4
     var mtu = 0
     var customDNS = ""
-    var dnsLeakProtection = true
+    var privacyMode: PrivacyProtectionMode = .standard
+    var accountMode: AccountMode = .auto
+    var exitProxyEnabled = false
+    var exitProxyHost = ""
+    var exitProxyPort = 1080
+    var exitProxyUsername = ""
+    var exitProxyPassword = ""
+    var exitProxyBlockQuicUDP = true
     var doNotSetDNS = false
     var strength: Strength = .medium
     var autoConnectAfterOptimization = false
@@ -97,16 +152,31 @@ struct UserSettings: Codable, Equatable, Sendable {
     var trafficDisplayPeriod: TrafficDisplayPeriod = .month
     var trafficBillingDay = 1
     var trafficSplitNetworkType = true
+
+    /// Backward-compatible view onto `privacyMode` (true for `.standard` and `.strict`, false for `.off`).
+    var dnsLeakProtection: Bool {
+        get { privacyMode != .off }
+        set {
+            if newValue {
+                if privacyMode == .off { privacyMode = .standard }
+            } else {
+                privacyMode = .off
+            }
+        }
+    }
+
     init() {}
     enum CodingKeys: String, CodingKey {
-        case protocolPreference, tunnelProtocol, autoFailover, theme, language, addressFamily, mtu, customDNS, dnsLeakProtection, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
+        case protocolPreference, tunnelProtocol, autoFailover, theme, language, addressFamily, mtu, customDNS, privacyMode, accountMode, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization, routing
+        case exitProxyEnabled, exitProxyHost, exitProxyPort, exitProxyUsername, exitProxyPassword, exitProxyBlockQuicUDP
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
     }
-    private enum LegacyCodingKeys: String, CodingKey { case cacheHours }
+    private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         protocolPreference = try c.decodeIfPresent(ProtocolPreference.self, forKey: .protocolPreference) ?? protocolPreference
         tunnelProtocol = try c.decodeIfPresent(WARPProtocol.self, forKey: .tunnelProtocol) ?? tunnelProtocol
         autoFailover = try c.decodeIfPresent(Bool.self, forKey: .autoFailover) ?? autoFailover
@@ -116,11 +186,22 @@ struct UserSettings: Codable, Equatable, Sendable {
         addressFamily = try c.decodeIfPresent(IPAddressFamily.self, forKey: .addressFamily) ?? addressFamily
         mtu = try c.decodeIfPresent(Int.self, forKey: .mtu) ?? mtu
         customDNS = try c.decodeIfPresent(String.self, forKey: .customDNS) ?? customDNS
-        dnsLeakProtection = try c.decodeIfPresent(Bool.self, forKey: .dnsLeakProtection) ?? dnsLeakProtection
+        if let decodedPrivacy = try c.decodeIfPresent(PrivacyProtectionMode.self, forKey: .privacyMode) {
+            privacyMode = decodedPrivacy
+        } else if let legacyLeak = try legacy.decodeIfPresent(Bool.self, forKey: .dnsLeakProtection) {
+            privacyMode = legacyLeak ? .standard : .off
+        }
+        accountMode = try c.decodeIfPresent(AccountMode.self, forKey: .accountMode) ?? accountMode
+        exitProxyEnabled = try c.decodeIfPresent(Bool.self, forKey: .exitProxyEnabled) ?? exitProxyEnabled
+        exitProxyHost = try c.decodeIfPresent(String.self, forKey: .exitProxyHost) ?? exitProxyHost
+        exitProxyPort = try c.decodeIfPresent(Int.self, forKey: .exitProxyPort) ?? exitProxyPort
+        exitProxyUsername = try c.decodeIfPresent(String.self, forKey: .exitProxyUsername) ?? exitProxyUsername
+        exitProxyPassword = try c.decodeIfPresent(String.self, forKey: .exitProxyPassword) ?? exitProxyPassword
+        exitProxyBlockQuicUDP = try c.decodeIfPresent(Bool.self, forKey: .exitProxyBlockQuicUDP) ?? exitProxyBlockQuicUDP
         doNotSetDNS = try c.decodeIfPresent(Bool.self, forKey: .doNotSetDNS) ?? doNotSetDNS
         strength = try c.decodeIfPresent(Strength.self, forKey: .strength) ?? strength
         autoConnectAfterOptimization = try c.decodeIfPresent(Bool.self, forKey: .autoConnectAfterOptimization) ?? autoConnectAfterOptimization
-        let legacyHours = try decoder.container(keyedBy: LegacyCodingKeys.self).decodeIfPresent(Int.self, forKey: .cacheHours)
+        let legacyHours = try legacy.decodeIfPresent(Int.self, forKey: .cacheHours)
         cacheDays = try c.decodeIfPresent(Int.self, forKey: .cacheDays) ?? Self.daysForLegacyCache(hours: legacyHours)
         cacheNeverExpires = try c.decodeIfPresent(Bool.self, forKey: .cacheNeverExpires) ?? (legacyHours == 0)
         probeTimeout = try c.decodeIfPresent(Int.self, forKey: .probeTimeout) ?? probeTimeout
@@ -160,7 +241,15 @@ struct UserSettings: Codable, Equatable, Sendable {
         guard (1...30).contains(probeTimeout) else { throw WARPError.message("探测超时应为 1–30 秒。") }
         guard !(doNotSetDNS && dnsLeakProtection) else { throw WARPError.message("保留系统 DNS 时无法同时启用 DNS 防泄漏。") }
         if !doNotSetDNS { _ = try dnsServers() }
+        let trimmedExitHost = exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if exitProxyEnabled {
+            guard Self.isValidExitProxyHost(trimmedExitHost), (1...65535).contains(exitProxyPort) else {
+                throw WARPError.message("启用双跳出口时请填写有效的服务器 IP 或域名，以及 1–65535 端口。")
+            }
+        }
         var value = self
+        value.exitProxyHost = trimmedExitHost
+        value.exitProxyPort = max(1, min(65535, exitProxyPort))
         value.trafficBillingDay = max(1, min(28, trafficBillingDay))
         value.language = language.resolved
         return value
@@ -191,6 +280,40 @@ struct UserSettings: Codable, Equatable, Sendable {
             if !result.contains(value) { result.append(value) }
         }
         return result
+    }
+
+    /// User-configured DoH (`https://...`) endpoint, if any.
+    func preferredProxyDoHURL() -> URL? {
+        guard let servers = try? dnsServers() else { return nil }
+        for entry in servers where entry.lowercased().hasPrefix("https://") {
+            if let url = URL(string: entry) { return url }
+        }
+        return nil
+    }
+
+    /// User-configured DoT (`tls://...`) server hostname, if any.
+    func preferredProxyDoTServerName() -> String? {
+        guard let servers = try? dnsServers() else { return nil }
+        for entry in servers where entry.lowercased().hasPrefix("tls://") {
+            if let host = URLComponents(string: entry)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), !host.isEmpty {
+                return host
+            }
+        }
+        return nil
+    }
+
+    /// All IPv4/IPv6 literal addresses extracted from `customDNS`.
+    func customDNSIPs() -> [String] {
+        ((try? dnsServers()) ?? []).compactMap { entry -> String? in
+            guard let raw = URLComponents(string: entry)?.host else { return nil }
+            let host = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            return IPAddressFamily.allCases.contains { $0.contains(host) } ? host : nil
+        }
+    }
+
+    /// All IPv4 literal addresses extracted from `customDNS`.
+    func customIPv4DNSServers() -> [String] {
+        customDNSIPs().filter { IPAddressFamily.ipv4.contains($0) }
     }
 
     var measurementFingerprint: String {
@@ -225,5 +348,52 @@ struct UserSettings: Codable, Equatable, Sendable {
         let directory = try root ?? WARPConfiguration.container()
         try JSONEncoder().encode(validated).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         if root == nil { validated.language.persistSelection() }
+    }
+
+    static func isValidExitProxyHost(_ raw: String) -> Bool {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, host.count <= 253, !host.contains("://"), !host.contains("/"), !host.contains(" "), !host.contains("%") else {
+            return false
+        }
+        if IPAddressFamily.ipv4.contains(host) { return true }
+        guard host.contains("."), !host.allSatisfy({ $0.isNumber || $0 == "." }) else { return false }
+        return host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+            !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-"
+            && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+    }
+
+    /// Whether a usable double-hop exit SOCKS5 proxy is enabled and configured.
+    var hasActiveExitProxy: Bool {
+        exitProxyEnabled && !exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (1...65535).contains(exitProxyPort)
+    }
+
+    var exitProxySummaryText: String {
+        let host = exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard exitProxyEnabled, !host.isEmpty else { return "关闭" }
+        return "\(host):\(exitProxyPort)"
+    }
+
+    /// Preferred in-tunnel DNS-over-TLS endpoint (IP, SNI host, port) for split-mode encrypted fallback.
+    func preferredInTunnelDoTEndpoint() -> (ip: String, sni: String, port: UInt16) {
+        if let custom = (try? dnsServers())?.first, let comp = URLComponents(string: custom), let host = comp.host {
+            let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let scheme = (comp.scheme ?? "").lowercased()
+            if scheme == "tls" {
+                let port = UInt16(comp.port ?? 853)
+                if IPAddressFamily.ipv4.contains(cleanHost) {
+                    return (cleanHost, cleanHost, port)
+                }
+                if cleanHost.contains("quad9") { return ("9.9.9.9", cleanHost, port) }
+                if cleanHost.contains("cloudflare") || cleanHost == "one.one.one.one" { return ("1.1.1.1", cleanHost, port) }
+                if cleanHost.contains("google") { return ("8.8.8.8", cleanHost, port) }
+                if cleanHost.contains("adguard") { return ("94.140.14.14", cleanHost, port) }
+            } else if scheme == "https" {
+                if cleanHost.contains("cloudflare") { return ("1.1.1.1", "cloudflare-dns.com", 853) }
+                if cleanHost.contains("google") { return ("8.8.8.8", "dns.google", 853) }
+                if cleanHost.contains("adguard") { return ("94.140.14.14", "dns.adguard-dns.com", 853) }
+            }
+        }
+        return ("9.9.9.9", "dns.quad9.net", 853)
     }
 }

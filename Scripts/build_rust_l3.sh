@@ -3,7 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TARGET="${1:-aarch64-apple-ios}"
-OUT_DIR="Vendor/RustL3"
+if [[ "$TARGET" == *"sim"* ]]; then
+  OUT_DIR="Vendor/RustL3/sim"
+  SDK_NAME="iphonesimulator"
+else
+  OUT_DIR="Vendor/RustL3/device"
+  SDK_NAME="iphoneos"
+fi
 mkdir -p "$OUT_DIR"
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -14,7 +20,7 @@ fi
 
 rustup target add "$TARGET"
 
-export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+export SDKROOT="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
 export IPHONEOS_DEPLOYMENT_TARGET="18.0"
 
 echo "Building RustL3 ($TARGET) with SDKROOT=$SDKROOT..."

@@ -1,0 +1,351 @@
+import Darwin
+import DSVPNL3
+import Foundation
+import Network
+
+/// Pure-Rust in-process WARP TCP bridge (BoringTun L3 + smoltcp L4 + BSD UDP) that exposes a
+/// local 127.0.0.1 TCP port forwarding directly to `1.1.1.1:443` inside the WARP tunnel.
+/// Completely replaces legacy Go/Mihomo for foreground node latency & exit-location probing.
+final class RustWARPProbeBridge: @unchecked Sendable {
+    // 1.1.1.1 serves www.cloudflare.com /cdn-cgi/trace over HTTPS (TLS SNI www.cloudflare.com).
+    private static let traceTargetIPv4: UInt32 = 0x0101_0101
+    private static let traceTargetPort: UInt16 = 443
+    private static let awgI1Suffix: [UInt8] = [
+        0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x06, 0x69, 0x63, 0x6c, 0x6f, 0x75,
+        0x64, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+        0x00, 0x00, 0x10, 0x5a, 0x00, 0x04, 0x4d, 0x58,
+        0x37, 0x37
+    ]
+
+    private let queue = DispatchQueue(label: "com.dsvpn.rust.probe.bridge")
+    private var l3Handle: OpaquePointer?
+    private var l4Stack: OpaquePointer?
+    private var udpFD: Int32 = -1
+    private var udpReadSource: DispatchSourceRead?
+    private var pollTimer: DispatchSourceTimer?
+    private var listener: NWListener?
+    private var localConn: NWConnection?
+    private var tcpFlowID: UInt64 = 0
+    private var pendingFromLocal = Data()
+    private var warpLocalIP: UInt32 = 0xAC10_0002
+    private var nextLocalPort: UInt16 = 52000
+    private var scratchL3 = [UInt8](repeating: 0, count: 4096)
+    private var scratchL4 = [UInt8](repeating: 0, count: 16_384)
+    private var closed = false
+    private let endpoint: WARPEndpoint
+
+    private init(endpoint: WARPEndpoint, l3: OpaquePointer, l4: OpaquePointer, udpFD: Int32, warpLocalIP: UInt32) {
+        self.endpoint = endpoint
+        self.l3Handle = l3
+        self.l4Stack = l4
+        self.udpFD = udpFD
+        self.warpLocalIP = warpLocalIP
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Starts a pure-Rust WARP probe bridge and returns the bound `127.0.0.1` listener port.
+    static func start(endpoint: WARPEndpoint, account: WARPAccount) async throws -> (bridge: RustWARPProbeBridge, port: UInt16) {
+        guard let privData = Data(base64Encoded: account.privateKey), privData.count == 32,
+              let pubData = Data(base64Encoded: account.peerPublicKey), pubData.count == 32 else {
+            throw WARPError.message("WARP 密钥格式无效，无法创建探测通道。")
+        }
+        let resBytes = account.reserved
+        let r0: UInt8 = resBytes.count > 0 ? resBytes[0] : 0
+        let r1: UInt8 = resBytes.count > 1 ? resBytes[1] : 0
+        let r2: UInt8 = resBytes.count > 2 ? resBytes[2] : 0
+        let l3 = privData.withUnsafeBytes { privBuf -> OpaquePointer? in
+            pubData.withUnsafeBytes { pubBuf in
+                guard let p1 = privBuf.bindMemory(to: UInt8.self).baseAddress,
+                      let p2 = pubBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+                return dsvpn_l3_new(p1, p2, 0, UInt32.random(in: 1...UInt32.max), r0, r1, r2)
+            }
+        }
+        guard let l3 else { throw WARPError.message("Rust BoringTun 实例创建失败。") }
+        guard let l4 = dsvpn_l4_new(1280) else {
+            dsvpn_l3_free(l3)
+            throw WARPError.message("Rust L4 协议栈创建失败。")
+        }
+        let fd: Int32
+        do {
+            fd = try Self.makeConnectedUDPSocket(host: endpoint.address, port: endpoint.port)
+        } catch {
+            dsvpn_l4_free(l4)
+            dsvpn_l3_free(l3)
+            throw error
+        }
+
+        let localIP = Self.parseIPv4(account.ipv4) ?? 0xAC10_0002
+        let bridge = RustWARPProbeBridge(endpoint: endpoint, l3: l3, l4: l4, udpFD: fd, warpLocalIP: localIP)
+        let port = try await bridge.startListenerAndTunnel()
+        return (bridge, port)
+    }
+
+    func close() {
+        queue.sync {
+            guard !closed else { return }
+            closed = true
+            pollTimer?.cancel(); pollTimer = nil
+            udpReadSource?.cancel(); udpReadSource = nil
+            localConn?.cancel(); localConn = nil
+            listener?.cancel(); listener = nil
+            if udpFD >= 0 { Darwin.close(udpFD); udpFD = -1 }
+            if let l4 = l4Stack { dsvpn_l4_free(l4); l4Stack = nil }
+            if let l3 = l3Handle { dsvpn_l3_free(l3); l3Handle = nil }
+        }
+    }
+
+    private func startListenerAndTunnel() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { cont in
+            queue.async {
+                guard !self.closed else {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                do {
+                    let listener = try NWListener(using: .tcp, on: .any)
+                    self.listener = listener
+                    var resumed = false
+                    listener.stateUpdateHandler = { [weak self] state in
+                        guard let self else { return }
+                        switch state {
+                        case .ready:
+                            if !resumed, let port = listener.port?.rawValue {
+                                resumed = true
+                                self.startUDPAndTimerLocked()
+                                self.initiateHandshakeLocked()
+                                cont.resume(returning: port)
+                            }
+                        case .failed(let err):
+                            if !resumed {
+                                resumed = true
+                                cont.resume(throwing: err)
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    listener.newConnectionHandler = { [weak self] conn in
+                        self?.acceptLocalConnectionLocked(conn)
+                    }
+                    listener.start(queue: self.queue)
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func acceptLocalConnectionLocked(_ conn: NWConnection) {
+        guard !closed, let l4 = l4Stack else { conn.cancel(); return }
+        localConn?.cancel()
+        if tcpFlowID != 0 {
+            dsvpn_l4_tcp_abort(l4, tcpFlowID)
+            tcpFlowID = 0
+        }
+        pendingFromLocal.removeAll(keepingCapacity: true)
+        localConn = conn
+        nextLocalPort = nextLocalPort >= 58000 ? 52000 : (nextLocalPort &+ 1)
+        tcpFlowID = dsvpn_l4_connect_tcp(l4, warpLocalIP, nextLocalPort, Self.traceTargetIPv4, Self.traceTargetPort)
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            if case .ready = state {
+                self.readFromLocalLocked(conn)
+                self.pumpLocked()
+            }
+        }
+        conn.start(queue: queue)
+        pumpLocked()
+    }
+
+    private func readFromLocalLocked(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+            guard let self, !self.closed, self.localConn === conn else { return }
+            if let data, !data.isEmpty {
+                self.pendingFromLocal.append(data)
+                self.pumpLocked()
+            }
+            if isComplete || error != nil {
+                if let l4 = self.l4Stack, self.tcpFlowID != 0 {
+                    dsvpn_l4_tcp_close(l4, self.tcpFlowID)
+                    self.pumpLocked()
+                }
+                return
+            }
+            self.readFromLocalLocked(conn)
+        }
+    }
+
+    private func startUDPAndTimerLocked() {
+        guard udpFD >= 0 else { return }
+        let src = DispatchSource.makeReadSource(fileDescriptor: udpFD, queue: queue)
+        src.setEventHandler { [weak self] in
+            self?.drainUDPLocked()
+        }
+        src.resume()
+        udpReadSource = src
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(15), repeating: .milliseconds(15))
+        timer.setEventHandler { [weak self] in
+            self?.tickLocked()
+        }
+        timer.resume()
+        pollTimer = timer
+    }
+
+    private func initiateHandshakeLocked() {
+        guard let l3 = l3Handle, udpFD >= 0 else { return }
+        if endpoint.kind == .awg {
+            var i1 = [UInt8](repeating: 0, count: 2 + Self.awgI1Suffix.count)
+            i1[0] = UInt8.random(in: 0...255)
+            i1[1] = UInt8.random(in: 0...255)
+            for idx in 0..<Self.awgI1Suffix.count { i1[2 + idx] = Self.awgI1Suffix[idx] }
+            _ = i1.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, i1.count, 0) }
+            for _ in 0..<6 {
+                let len = Int.random(in: 10...50)
+                let junk = (0..<len).map { _ in UInt8.random(in: 0...255) }
+                _ = junk.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, junk.count, 0) }
+            }
+        }
+        let cap = scratchL3.count
+        let res = scratchL3.withUnsafeMutableBufferPointer { dst in
+            dsvpn_l3_force_handshake(l3, dst.baseAddress, cap)
+        }
+        if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
+            _ = scratchL3.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, res.len, 0) }
+        }
+    }
+
+    private func drainUDPLocked() {
+        guard !closed, udpFD >= 0, let l3 = l3Handle, let l4 = l4Stack else { return }
+        var rxBuf = [UInt8](repeating: 0, count: 4096)
+        let cap = scratchL3.count
+        var ingested = false
+        for _ in 0..<32 {
+            let n = rxBuf.withUnsafeMutableBytes { Darwin.recv(udpFD, $0.baseAddress, 4096, 0) }
+            if n <= 0 { break }
+            var res = rxBuf.withUnsafeBufferPointer { src in
+                scratchL3.withUnsafeMutableBufferPointer { dst in
+                    dsvpn_l3_decapsulate(l3, src.baseAddress, n, dst.baseAddress, cap)
+                }
+            }
+            var guardCount = 0
+            while guardCount < 16 {
+                guardCount += 1
+                switch res.action {
+                case DSVPN_L3_WRITE_TO_NETWORK:
+                    if res.len > 0 {
+                        _ = scratchL3.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, res.len, 0) }
+                    }
+                    res = scratchL3.withUnsafeMutableBufferPointer { dst in
+                        dsvpn_l3_decapsulate(l3, nil, 0, dst.baseAddress, cap)
+                    }
+                case DSVPN_L3_WRITE_TO_TUNNEL_V4:
+                    if res.len > 0 {
+                        _ = scratchL3.withUnsafeBufferPointer { src in
+                            dsvpn_l4_ingest_packet(l4, src.baseAddress, res.len)
+                        }
+                        ingested = true
+                    }
+                    guardCount = 16
+                default:
+                    guardCount = 16
+                }
+            }
+        }
+        if ingested { pumpLocked() }
+    }
+
+    private func tickLocked() {
+        guard !closed, let l3 = l3Handle, udpFD >= 0 else { return }
+        let cap = scratchL3.count
+        let res = scratchL3.withUnsafeMutableBufferPointer { dst in
+            dsvpn_l3_tick(l3, dst.baseAddress, cap)
+        }
+        if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
+            _ = scratchL3.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, res.len, 0) }
+        }
+        pumpLocked()
+    }
+
+    private func pumpLocked() {
+        guard !closed, let l3 = l3Handle, let l4 = l4Stack, udpFD >= 0 else { return }
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        _ = dsvpn_l4_poll(l4, nowMs)
+
+        if tcpFlowID != 0 {
+            if !pendingFromLocal.isEmpty {
+                let sent = pendingFromLocal.withUnsafeBytes { buf -> Int in
+                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                    return dsvpn_l4_tcp_send(l4, tcpFlowID, base, buf.count)
+                }
+                if sent > 0 { pendingFromLocal.removeFirst(sent) }
+            }
+            let rcv = scratchL4.withUnsafeMutableBufferPointer { buf in
+                dsvpn_l4_tcp_recv(l4, tcpFlowID, buf.baseAddress, buf.count)
+            }
+            if rcv > 0, let conn = localConn {
+                let chunk = Data(scratchL4.prefix(rcv))
+                conn.send(content: chunk, completion: .contentProcessed { _ in })
+            } else if rcv == -2, let conn = localConn {
+                conn.send(content: nil, isComplete: true, completion: .contentProcessed { _ in })
+            }
+            _ = dsvpn_l4_poll(l4, nowMs)
+        }
+
+        let cap = scratchL3.count
+        while true {
+            let n = scratchL4.withUnsafeMutableBufferPointer { buf in
+                dsvpn_l4_pop_packet(l4, buf.baseAddress, buf.count)
+            }
+            guard n > 0 else { break }
+            let res = scratchL4.withUnsafeBufferPointer { src in
+                scratchL3.withUnsafeMutableBufferPointer { dst in
+                    dsvpn_l3_encapsulate(l3, src.baseAddress, n, dst.baseAddress, cap)
+                }
+            }
+            if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
+                _ = scratchL3.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, res.len, 0) }
+            }
+        }
+    }
+
+    private static func makeConnectedUDPSocket(host: String, port: UInt16) throws -> Int32 {
+        var hints = addrinfo(
+            ai_flags: AI_NUMERICHOST,
+            ai_family: AF_UNSPEC,
+            ai_socktype: SOCK_DGRAM,
+            ai_protocol: IPPROTO_UDP,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var res: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, String(port), &hints, &res)
+        guard status == 0, let info = res else {
+            throw WARPError.message("节点地址解析失败：\(host)")
+        }
+        defer { freeaddrinfo(res) }
+        let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+        guard fd >= 0 else { throw WARPError.message("无法创建探测 UDP 套接字。") }
+        var nonBlock: Int32 = 1
+        _ = ioctl(fd, FIONBIO, &nonBlock)
+        guard Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else {
+            Darwin.close(fd)
+            throw WARPError.message("探测 UDP 套接字连接失败。")
+        }
+        return fd
+    }
+
+    private static func parseIPv4(_ s: String) -> UInt32? {
+        let parts = s.split(separator: ".").compactMap { UInt8($0) }
+        guard parts.count == 4 else { return nil }
+        return (UInt32(parts[0]) << 24) | (UInt32(parts[1]) << 16) | (UInt32(parts[2]) << 8) | UInt32(parts[3])
+    }
+}

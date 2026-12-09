@@ -133,7 +133,7 @@ enum WARPConfiguration {
 
     static func render(endpoints: [WARPEndpoint], selected: WARPEndpoint, account: WARPAccount, tunnel: Bool,
         family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, probePorts: [UInt16] = [], coarse: Bool = false,
-        routing: RoutingSnapshot? = nil, routingDownloadPort: UInt16? = nil, interfaceName: String? = nil) throws -> String {
+        routingDownloadPort: UInt16? = nil, interfaceName: String? = nil) throws -> String {
         var configuration = try (settings ?? UserSettings()).validated()
         configuration.addressFamily = family
         configuration.tunnelProtocol = selected.kind
@@ -176,10 +176,6 @@ enum WARPConfiguration {
                     "udp-timeout": 15, "dns-hijack": configuration.doNotSetDNS ? [] : ["any:53"]],
             "proxies": proxies, "rules": ["MATCH,\(selected.name)"]
         ]
-        if tunnel, configuration.routing.mode == .split, let routing, routing.region == configuration.routing.region {
-            config["rule-providers"] = routing.ruleProviders()
-            config["rules"] = routing.rules(egress: selected.name)
-        }
         if let routingDownloadPort {
             guard !tunnel, routingDownloadPort != 0, probePorts.isEmpty, endpoints.count == 1 else {
                 throw WARPError.message("无效的规则下载代理配置。")

@@ -1,4 +1,3 @@
-import Clash
 import Foundation
 import XCTest
 @testable import DSVPN
@@ -48,25 +47,5 @@ final class NodeQualityTests: XCTestCase {
         let identity = account()
         let old = try NodeCache(account: identity, results: [ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [10, 10, 10], testedAt: now)], now: now)
         XCTAssertFalse(old.isValid(for: identity, now: now, settings: UserSettings()))
-    }
-    func testEachWaveHasIndependentFixedDestinationListenersAndNoVPN() throws {
-        try CoreRuntime.setup(isExtension: false)
-        for kind in WARPProtocol.singleHopCases {
-            var id = WARPAccount.make(kind: kind); id.id = "test"; id.token = "test"; id.ipv4 = "172.16.0.2"; id.state = .registered; id.peerPublicKey = WARPConfiguration.peerKey
-            if kind == .masque { id.peerPublicKey = WARPConfiguration.masquePeerPEM }
-            let nodes = Array(WARPEndpoint.fixtures(for: kind).prefix(2))
-            let ports = try nodes.map { _ in try ProbePort() }
-            let content = try WARPConfiguration.render(endpoints: nodes, selected: nodes[0], account: id, tunnel: false,
-                probePorts: ports.map(\.number), coarse: true)
-            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
-            let listeners = try XCTUnwrap(config["listeners"] as? [[String: Any]])
-            XCTAssertEqual(listeners.compactMap { $0["proxy"] as? String }, nodes.map(\.name))
-            XCTAssertTrue(listeners.allSatisfy { $0["listen"] as? String == "127.0.0.1" && $0["target"] as? String == "www.cloudflare.com:443" })
-            XCTAssertEqual(Set(ports.map(\.number)).count, nodes.count)
-            XCTAssertEqual(config["rules"] as? [String], ["MATCH,REJECT"])
-            XCTAssertEqual((config["tun"] as? [String: Any])?["enable"] as? Bool, false)
-            var error: NSError?
-            XCTAssertTrue(ClashCheckConfig(content, &error), error?.localizedDescription ?? "")
-        }
     }
 }

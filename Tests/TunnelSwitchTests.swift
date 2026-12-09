@@ -1,4 +1,3 @@
-import Clash
 import Darwin
 import Foundation
 import XCTest
@@ -178,36 +177,5 @@ final class TunnelSwitchTests: XCTestCase {
         XCTAssertEqual(response, expected)
         do { _ = try await ProviderMessageClient.send(Data(), timeout: 0.01) { _, _ in }; XCTFail("Expected timeout") } catch {}
         do { _ = try await ProviderMessageClient.send(Data(), timeout: 0.01) { _, callback in callback(nil) }; XCTFail("Expected missing reply") } catch {}
-    }
-    func testActualSDKReloadsAllThreeProtocolsWithoutOpeningAnotherTunBridge() throws {
-        #if targetEnvironment(simulator)
-        throw XCTSkip("SDK reload requires the physical-device process memory budget; verified on Richard.")
-        #else
-        // A socket pair is an isolated packet fixture; no NE network settings or system VPN are installed.
-        var fds: [Int32] = [-1, -1]
-        XCTAssertEqual(socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds), 0)
-        defer { close(fds[0]); close(fds[1]) }
-        let platform = CorePlatform(isExtension: true)
-        var opened = 0
-        platform.openTunnel = { _ in opened += 1; return fds[0] }
-        try platform.prepare()
-        defer { platform.shutdown() }
-        try CoreRuntime.setup(isExtension: false)
-        var error: NSError?
-        let service = try XCTUnwrap(ClashNewService(platform, &error), error?.localizedDescription ?? "")
-        defer { try? service.close() }
-        func content(_ kind: WARPProtocol) throws -> String {
-            let node = WARPEndpoint.fixtures(for: kind)[0]
-            return try WARPConfiguration.render(endpoints: [node], selected: node, account: account(kind), tunnel: true, settings: settings.forProtocol(kind))
-        }
-        try service.start(content(.wg))
-        XCTAssertEqual(opened, 1)
-        for kind in [WARPProtocol.awg, .masque, .wg] {
-            ClashCloseAllConnections()
-            let result = try XCTUnwrap(service.reloadClassified(content(kind)))
-            XCTAssertTrue(result.errorClass.isEmpty || result.errorClass == "committed", result.message)
-            XCTAssertEqual(opened, 1, "Reload must retain the original packet bridge")
-        }
-        #endif
     }
 }

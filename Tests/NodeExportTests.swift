@@ -1,4 +1,3 @@
-import Clash
 import Foundation
 import XCTest
 @testable import DSVPN
@@ -50,24 +49,6 @@ final class NodeExportTests: XCTestCase {
         }
     }
 
-    func testClashYAMLIsAcceptedByActualSDKForEveryProtocolAndFamily() throws {
-        for family in IPAddressFamily.allCases {
-            try CoreRuntime.setup(isExtension: false, family: family)
-            for kind in WARPProtocol.singleHopCases {
-                let (account, cache) = try fixture(kind, family: family)
-                let payload = try NodeExporter.render(cache: cache, account: account, format: .clash, mtu: 1280)
-                var error: NSError?
-                XCTAssertTrue(ClashCheckConfig(payload.text, &error), error?.localizedDescription ?? "Invalid exported YAML")
-                XCTAssertTrue(payload.text.hasPrefix("proxies:"))
-                XCTAssertEqual(payload.count, cache.results.count)
-                XCTAssertEqual(payload.text.contains("amnezia-wg-option:"), kind == .awg)
-                if kind == .awg { XCTAssertTrue(payload.text.contains("i1:")) }
-                if kind == .masque { XCTAssertTrue(payload.text.contains("consumer-masque.cloudflareclient.com")) }
-                XCTAssertFalse(payload.text.contains(account.token))
-                XCTAssertFalse(payload.text.contains(account.id))
-            }
-        }
-    }
 
     func testSingBoxUsesModernEndpointsAndPreservesPeerParameters() throws {
         for family in IPAddressFamily.allCases {

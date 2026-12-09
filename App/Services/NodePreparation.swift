@@ -128,10 +128,19 @@ struct NodePreparation: Sendable {
         if let pending { await progress(.progress(pending.progress)) }
         else { await progress(.progress(.init(stage: .checking, fraction: 0.02, title: "检查注册与缓存", detail: "\(kind.label) · \(family.label) · 缓存\(config.cacheDurationText)"))) }
         let store = accounts
-        let account = try await registration.ensureRegistered(kind: kind, existing: existing,
-            checkpoint: { account in try store.save(account) }, progress: { update in
-                if pending == nil { await progress(.progress(update)) }
-            })
+        let account: WARPAccount
+        if config.accountMode == .personal {
+            guard let bound = existing, bound.isRegistered else {
+                throw WARPError.message("当前已切换为「我的账号」模式，请先前往「高级选项 → 节点账号」登录或导入专属账号。")
+            }
+            await progress(.progress(.init(stage: .registered, fraction: PreparationProgress.registrationMilestone, title: "专属账号已就绪", detail: "使用 \(bound.displaySummary)")))
+            account = bound
+        } else {
+            account = try await registration.ensureRegistered(kind: kind, existing: existing,
+                checkpoint: { account in try store.save(account) }, progress: { update in
+                    if pending == nil { await progress(.progress(update)) }
+                })
+        }
         try Task.checkCancellation()
         let results = try await optimizer.optimize(account: account, previous: previous, steps: steps, progress: progress)
         try Task.checkCancellation()

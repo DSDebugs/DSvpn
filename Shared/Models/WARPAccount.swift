@@ -3,8 +3,37 @@ import Foundation
 import Network
 import Security
 
+enum AccountSlot: String, Codable, Equatable, Sendable {
+    case anonymous
+    case personal
+
+    static func forMode(_ mode: UserSettings.AccountMode) -> Self {
+        mode == .personal ? .personal : .anonymous
+    }
+}
+
 struct WARPAccount: Codable, Equatable, Sendable {
     enum State: String, Codable { case created, enrolling, registered }
+    enum Origin: String, Codable, Equatable, Sendable {
+        case anonymous
+        case zeroTrust
+        case warpPlus
+        case imported
+
+        var label: String {
+            switch self {
+            case .anonymous: return "自动免费"
+            case .zeroTrust: return "Zero Trust 专属"
+            case .warpPlus: return "WARP+ 专属"
+            case .imported: return "手动导入"
+            }
+        }
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .anonymous
+        }
+    }
 
     private(set) var kind: WARPProtocol
     var id: String
@@ -18,22 +47,94 @@ struct WARPAccount: Codable, Equatable, Sendable {
     var endpoints: [WARPEndpoint]
     var state: State
     let createdAt: Date
+    var origin: Origin = .anonymous
+    var accountLabel: String = ""
+    var teamName: String? = nil
+    var licenseKey: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case kind, id, token, privateKey, publicKey, peerPublicKey, ipv4, ipv6, reserved, endpoints, state, createdAt
+        case origin, accountLabel, teamName, licenseKey
+    }
+
+    init(
+        kind: WARPProtocol,
+        id: String,
+        token: String,
+        privateKey: String,
+        publicKey: String,
+        peerPublicKey: String,
+        ipv4: String,
+        ipv6: String,
+        reserved: [UInt8],
+        endpoints: [WARPEndpoint],
+        state: State,
+        createdAt: Date,
+        origin: Origin = .anonymous,
+        accountLabel: String = "",
+        teamName: String? = nil,
+        licenseKey: String? = nil
+    ) {
+        self.kind = kind
+        self.id = id
+        self.token = token
+        self.privateKey = privateKey
+        self.publicKey = publicKey
+        self.peerPublicKey = peerPublicKey
+        self.ipv4 = ipv4
+        self.ipv6 = ipv6
+        self.reserved = reserved
+        self.endpoints = endpoints
+        self.state = state
+        self.createdAt = createdAt
+        self.origin = origin
+        self.accountLabel = accountLabel
+        self.teamName = teamName
+        self.licenseKey = licenseKey
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(WARPProtocol.self, forKey: .kind)
+        id = try c.decode(String.self, forKey: .id)
+        token = try c.decode(String.self, forKey: .token)
+        privateKey = try c.decode(String.self, forKey: .privateKey)
+        publicKey = try c.decode(String.self, forKey: .publicKey)
+        peerPublicKey = try c.decode(String.self, forKey: .peerPublicKey)
+        ipv4 = try c.decode(String.self, forKey: .ipv4)
+        ipv6 = try c.decode(String.self, forKey: .ipv6)
+        reserved = try c.decode([UInt8].self, forKey: .reserved)
+        endpoints = try c.decode([WARPEndpoint].self, forKey: .endpoints)
+        state = try c.decode(State.self, forKey: .state)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        origin = try c.decodeIfPresent(Origin.self, forKey: .origin) ?? .anonymous
+        accountLabel = try c.decodeIfPresent(String.self, forKey: .accountLabel) ?? ""
+        teamName = try c.decodeIfPresent(String.self, forKey: .teamName)
+        licenseKey = try c.decodeIfPresent(String.self, forKey: .licenseKey)
+    }
 
     var fingerprint: String {
-        let value = "\(kind.rawValue):\(id):\(publicKey)"
+        let value = "\(kind.rawValue):\(origin.rawValue):\(id):\(publicKey)"
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     var hasDeviceRegistration: Bool {
-        state == .registered && !id.isEmpty && !token.isEmpty && !peerPublicKey.isEmpty && !ipv4.isEmpty
+        guard state == .registered, !peerPublicKey.isEmpty, !ipv4.isEmpty else { return false }
+        if origin == .imported { return !privateKey.isEmpty }
+        return !id.isEmpty && !token.isEmpty
     }
     var isRegistered: Bool { hasDeviceRegistration }
 
-    static func make(kind: WARPProtocol, now: Date = Date()) -> WARPAccount {
+    var displaySummary: String {
+        if !accountLabel.isEmpty { return "\(accountLabel) · \(origin.label)" }
+        return origin.label
+    }
+
+    static func make(kind: WARPProtocol, now: Date = Date(), origin: Origin = .anonymous) -> WARPAccount {
         let key = Curve25519.KeyAgreement.PrivateKey()
         return WARPAccount(kind: kind, id: "", token: "",
             privateKey: key.rawRepresentation.base64EncodedString(),
             publicKey: key.publicKey.rawRepresentation.base64EncodedString(),
-            peerPublicKey: "", ipv4: "", ipv6: "", reserved: [], endpoints: [], state: .created, createdAt: now)
+            peerPublicKey: "", ipv4: "", ipv6: "", reserved: [], endpoints: [], state: .created, createdAt: now, origin: origin)
     }
 
     /// Clones a registered Cloudflare WARP device identity for the sibling protocol (AWG <-> WG)
@@ -52,12 +153,30 @@ protocol AccountStoring: Sendable {
 }
 
 struct KeychainAccountStore: AccountStoring {
+    let slot: AccountSlot
+
+    init(slot: AccountSlot = .anonymous) {
+        self.slot = slot
+    }
+
+    static func forSettings(_ settings: UserSettings) -> Self {
+        Self(slot: AccountSlot.forMode(settings.accountMode))
+    }
+
+    private func storageKey(_ kind: WARPProtocol) -> String {
+        slot == .anonymous ? kind.rawValue : "personal.\(kind.rawValue)"
+    }
+
+    private func fallbackFilename(_ kind: WARPProtocol) -> String {
+        slot == .anonymous ? "\(kind.rawValue).json" : "personal-\(kind.rawValue).json"
+    }
+
     private func keychainQuery(_ kind: WARPProtocol) -> [String: Any]? {
         guard let group = AppIdentity.effectiveKeychainGroup else { return nil }
         return [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: AppIdentity.keychainService,
-            kSecAttrAccount as String: kind.rawValue,
+            kSecAttrAccount as String: storageKey(kind),
             kSecAttrAccessGroup as String: group
         ]
     }
@@ -73,7 +192,7 @@ struct KeychainAccountStore: AccountStoring {
     }
 
     private func fallbackURL(_ kind: WARPProtocol) throws -> URL {
-        try fallbackDirectory().appendingPathComponent("\(kind.rawValue).json")
+        try fallbackDirectory().appendingPathComponent(fallbackFilename(kind))
     }
 
     private func loadFromFallback(_ kind: WARPProtocol) throws -> WARPAccount? {
@@ -90,6 +209,10 @@ struct KeychainAccountStore: AccountStoring {
         let data = try JSONEncoder().encode(account)
         try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func loadSafe(_ kind: WARPProtocol) -> WARPAccount? {
+        try? load(kind)
     }
 
     func load(_ kind: WARPProtocol) throws -> WARPAccount? {
@@ -134,7 +257,7 @@ struct KeychainAccountStore: AccountStoring {
         try saveToFallback(account)
     }
 
-    func deleteAll() throws {
+    func deleteSlot() throws {
         for kind in WARPProtocol.allCases {
             if let request = keychainQuery(kind) {
                 let status = SecItemDelete(request as CFDictionary)
@@ -142,6 +265,15 @@ struct KeychainAccountStore: AccountStoring {
                     throw WARPError.message("无法清除注册身份（钥匙串 \(status)）。")
                 }
             }
+            if let url = try? fallbackURL(kind) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    func deleteAll() throws {
+        for s in [AccountSlot.anonymous, AccountSlot.personal] {
+            try KeychainAccountStore(slot: s).deleteSlot()
         }
         if let dir = try? WARPConfiguration.container().appendingPathComponent("warp-accounts", isDirectory: true) {
             try? FileManager.default.removeItem(at: dir)

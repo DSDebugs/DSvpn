@@ -1,0 +1,223 @@
+import Foundation
+import Network
+import NetworkExtension
+import Observation
+import SwiftUI
+import UIKit
+
+extension VPNModel {
+    func verify() async {
+        guard connected, !switching, !verifying else { return }
+        let ticket = UUID(); verificationID = ticket
+        verifying = true; trace = ""; defer { if verificationID == ticket { verifying = false } }
+        do {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 15
+            config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let session = URLSession(configuration: config, delegate: effectiveSettings.doNotSetDNS ? NoRedirectDelegate() : nil, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+            let target = effectiveSettings.doNotSetDNS
+                ? (addressFamily == .ipv6 ? "https://[2606:4700:4700::1111]/cdn-cgi/trace" : "https://1.1.1.1/cdn-cgi/trace")
+                : "https://www.cloudflare.com/cdn-cgi/trace"
+            var request = URLRequest(url: URL(string: target + "?dsvpn=\(UUID().uuidString)")!)
+            if effectiveSettings.doNotSetDNS { request.setValue("one.one.one.one", forHTTPHeaderField: "Host") }
+            var (data, response) = try await session.data(for: request)
+            if effectiveSettings.doNotSetDNS, (response as? HTTPURLResponse)?.statusCode != 200 {
+                (data, response) = try await session.data(from: URL(string: "https://one.one.one.one/cdn-cgi/trace?dsvpn=\(UUID().uuidString)")!)
+            }
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw WARPError.message("出口验证 HTTP 状态异常") }
+            let text = String(decoding: data, as: UTF8.self)
+            let fields = Dictionary(text.split(separator: "\n").compactMap { line -> (String, String)? in
+                let parts = line.split(separator: "=", maxSplits: 1); return parts.count == 2 ? (String(parts[0]), String(parts[1])) : nil
+            }, uniquingKeysWith: { _, new in new })
+            guard fields["warp"] == "on" || fields["warp"] == "plus" else { throw WARPError.message("HTTPS 可达，但出口未确认 WARP。") }
+            if addressFamily == .ipv6 {
+                guard IPAddressFamily.ipv6.contains(fields["ip"] ?? "") else {
+                    throw WARPError.message("WARP 已连通，但尚未验证到 IPv6 出口。请重试验证或切换节点。")
+                }
+                // IP literals exercise both packet families without DNS or redirects.
+                let literalSession = URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
+                defer { literalSession.invalidateAndCancel() }
+                for (label, url) in [("IPv4", "https://1.1.1.1/cdn-cgi/trace"),
+                                     ("IPv6", "https://[2606:4700:4700::1111]/cdn-cgi/trace")] {
+                    let (_, response) = try await literalSession.data(from: URL(string: url)!)
+                    guard let code = (response as? HTTPURLResponse)?.statusCode, (200..<400).contains(code) else {
+                        throw WARPError.message("IPv6 出口正常，但 \(label) HTTPS 验证失败。")
+                    }
+                }
+            }
+            guard verificationID == ticket else { return }
+            let tierTag = effectiveSettings.accountMode == .personal ? (personalAccount?.origin.label ?? "专属账号") : (fields["warp"] == "plus" ? "WARP+" : "自动免费")
+            trace = "WARP 已验证（\(tierTag)）· \(fields["loc"] ?? "")\n\(addressFamily == .ipv6 ? "IPv6 出口" : "出口 IP")：\(fields["ip"] ?? "")"
+                + (addressFamily == .ipv6 ? "\nIPv4 HTTPS 可达 · IPv6 HTTPS 可达" : "")
+            message = "\(selected.kind.detail) 数据链路验证成功"
+            Diagnostics.record("verification passed protocol=\(selected.kind.rawValue) family=\(addressFamily.rawValue) endpoint=\(selected.address) warp=\(fields["warp"] ?? "") exit=\(fields["ip"] ?? "")", process: "app")
+        } catch { if verificationID == ticket { trace = "验证失败"; fail(error) } }
+    }
+
+    var diagnosticsOverview: String {
+        let acctMode = effectiveSettings.accountMode == .personal ? (personalAccount?.displaySummary ?? "personal-unbound") : "auto-free"
+        var text = "MTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS)\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: BoringTun-L3 (Rust 0.6.0) · L4: smoltcp 0.12.0 (Rust-Pure)\nExit proxy: \(effectiveSettings.exitProxySummaryText)\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
+        if let connectionLocation { text += "Connection location: \(connectionLocation.country) \(connectionLocation.colo)\n" }
+        return text
+    }
+
+    func diagnosticsReport() async -> String {
+        if offlineSettingsRoot != nil { return diagnosticsOverview }
+        if let diagnosticsReportTask { return await diagnosticsReportTask.value }
+        let task = Task { await makeDiagnosticsReport() }
+        diagnosticsReportTask = task
+        let report = await task.value
+        diagnosticsReportTask = nil
+        return report
+    }
+
+    func makeDiagnosticsReport() async -> String {
+        let overview = diagnosticsOverview
+        let effectiveSettings = effectiveSettings
+        let cacheValidationSettings = cacheValidationSettings
+        let (kind, family, cache, scanning) = (selected.kind, addressFamily, cache, scanning)
+        let (accounts, caches, checkpoints) = (accounts, caches, checkpoints)
+        #if DEBUG
+        let settings = settings
+        let measurements = measurements
+        let measurementStatus = "Cached test: \(measuring ? "latency" : "none") nodes=\(testingNodeIDs.sorted().joined(separator: ","))\n"
+        #endif
+        let local = Task.detached(priority: .utility) {
+            let cacheStatus: String
+            if let cache, cache.kind == kind {
+                if let account = try? accounts.load(kind),
+                   cache.isValid(for: account, now: Date(), family: family, settings: cacheValidationSettings) {
+                    if cacheValidationSettings.cacheNeverExpires {
+                        cacheStatus = "节点缓存永不过期 · \(family.label)"
+                    } else {
+                        let expiry = cache.expiry(settings: cacheValidationSettings).formatted(date: .abbreviated, time: .shortened)
+                        cacheStatus = "缓存有效至 \(expiry) · \(family.label)"
+                    }
+                } else {
+                    cacheStatus = "节点缓存已过期"
+                }
+            } else {
+                cacheStatus = scanning ? "正在准备节点" : "暂无有效节点缓存"
+            }
+            var text = overview + "Cache: \(cacheStatus)\n"
+            #if DEBUG
+            if let data = try? JSONEncoder().encode(measurements) {
+                text += "Cached measurements: " + String(decoding: data, as: UTF8.self) + "\n"
+            }
+            text += measurementStatus
+            if let encoded = try? JSONEncoder().encode(settings) {
+                text += "Settings snapshot: " + String(decoding: encoded, as: UTF8.self) + "\n"
+            }
+            let counts = Dictionary(uniqueKeysWithValues: WARPProtocol.allCases.map { kind in
+                (kind.rawValue, (try? CachedTunnelTarget.load(kind: kind, running: effectiveSettings, latest: settings, accounts: accounts, caches: caches))?.results.count ?? 0)
+            })
+            if let data = try? JSONSerialization.data(withJSONObject: counts, options: [.sortedKeys]) {
+                text += "Local caches: " + String(decoding: data, as: UTF8.self) + "\n"
+            }
+            #endif
+            if let cache {
+                let quality: [String: Any] = ["schema": cache.schema, "nodes": cache.results.count,
+                    "latencyRounds": cache.results.map { $0.samples.count }]
+                if let data = try? JSONSerialization.data(withJSONObject: quality, options: [.sortedKeys]) {
+                    text += "Quality cache: " + String(decoding: data, as: UTF8.self) + "\n"
+                }
+            }
+            if let saved = try? Self.pendingCheckpoint(kind: kind, settings: effectiveSettings,
+                                                        accounts: accounts, caches: caches, checkpoints: checkpoints) {
+                let summary: [String: Any] = ["id": saved.id.uuidString, "screeningRounds": saved.cursor,
+                    "completedNodes": saved.completed.count, "pendingNodes": saved.pending.count, "fraction": saved.progress.fraction,
+                    "startedAt": saved.startedAt.timeIntervalSince1970]
+                if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]) {
+                    text += "Checkpoint: " + String(decoding: data, as: UTF8.self) + "\n"
+                }
+            }
+            let logs = ["app", "probe", "tunnel"].map(Diagnostics.read).joined(separator: "\n")
+            return (text, logs)
+        }
+        let provider = await providerDiagnostics()
+        let (report, logs) = await local.value
+        return report + provider + "\n" + logs
+    }
+
+    func providerDiagnostics() async -> String {
+        var text = ""
+        if connected, let session = manager?.connection as? NETunnelProviderSession {
+            let reply = try? await ProviderMessageClient.send(Data("status".utf8), timeout: 5) { try session.sendProviderMessage($0, responseHandler: $1) }
+            if let reply, let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] {
+                text += "Provider MTU: \(object["mtu"] ?? "") · DNS issued: \(object["dnsIssued"] ?? "")\n端点：\(object["endpoint"] ?? "")\n上行包：\(object["packetsFromSystem"] ?? 0) · 下行包：\(object["packetsToSystem"] ?? 0)\n内存：\((object["memoryBytes"] as? Int64 ?? 0) / 1024 / 1024) MB\n"
+                if let runtime = object["runtime"], let data = try? JSONSerialization.data(withJSONObject: runtime),
+                   let state = try? JSONDecoder().decode(ActiveTunnelState.self, from: data) {
+                    text += "Live tunnel: session=\(state.sessionID) revision=\(state.revision) tunOpens=\(state.tunOpenCount) endpoint=\(state.endpoint.id) started=\(state.startedAt.timeIntervalSince1970)\n"
+                    text += "Live snapshot: " + String(decoding: data, as: UTF8.self) + "\n"
+                }
+            }
+        }
+        return text
+    }
+    func nextAutoProtocol(after failed: WARPProtocol) -> WARPProtocol? {
+        let order: [WARPProtocol] = [.awg, .wg]
+        var tried = autoProtocolAttempted
+        tried.insert(failed)
+        return order.first { !tried.contains($0) }
+    }
+
+    func updateWatchdog() {
+        guard foreground, connected, settings.autoFailover, automaticSelection else {
+            watchdog.stop()
+            return
+        }
+        watchdog.start(
+            probe: { [weak self] in
+                guard let self, self.connected else { return true }
+                let currentSettings = self.effectiveSettings
+                return (try? await LiveNodeProbe.verify(settings: currentSettings, minimumTimeout: 10)) != nil
+            },
+            onFailoverNeeded: { [weak self] in
+                await self?.performAutoFailover()
+            }
+        )
+    }
+
+    func performAutoFailover() async {
+        guard connected, settings.autoFailover, automaticSelection, !switching, !measuring, let cache else { return }
+        let previous = runtimeState
+        let alternatives = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements)
+            .filter { $0 != selected }
+        guard !alternatives.isEmpty else { return }
+        Diagnostics.record("watchdog initiating seamless failover from \(selected.id)", process: "app")
+        switching = true
+        invalidateVerification()
+        defer { switching = false; refreshStatus(); updateWatchdog() }
+        do {
+            try await verifyCandidates(alternatives, automatic: true)
+            storeChoice(endpoint: selected, automatic: true)
+        } catch {
+            Diagnostics.record("watchdog failover failed: \(error.localizedDescription)", process: "app")
+            if let previous, systemConnected {
+                do {
+                    try await verifyCandidates([previous.endpoint], automatic: previous.automatic)
+                } catch {
+                    stopUnverifiedConnection()
+                    fail(WARPError.message("当前线路已断开，请重新连接。"))
+                }
+            } else {
+                stopUnverifiedConnection()
+            }
+        }
+    }
+
+    func fail(_ error: Error) {
+        errorMessage = error.localizedDescription; message = LocalizedText(error.localizedDescription)
+        if scanning { progress = progress.stopped(failed: true, detail: message) }
+        Diagnostics.record(error.localizedDescription, process: "app")
+    }
+}
+
+extension VPNModel {
+}
+
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
