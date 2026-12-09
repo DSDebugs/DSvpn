@@ -8,8 +8,8 @@ final class IPv6Tests: XCTestCase {
     private func account(_ kind: WARPProtocol) -> WARPAccount {
         var value = WARPAccount.make(kind: kind)
         value.id = "test-id"; value.token = "test-token"; value.state = .registered
-        value.peerPublicKey = kind == .masque ? WARPConfiguration.masquePeerPEM : WARPConfiguration.peerKey
-        value.ipv4 = "172.16.0.2"; value.ipv6 = WARPConfiguration.masqueIPv6
+        value.peerPublicKey = WARPConfiguration.peerKey
+        value.ipv4 = "172.16.0.2"; value.ipv6 = WARPConfiguration.defaultTunnelIPv6
         return value
     }
 
@@ -34,7 +34,7 @@ final class IPv6Tests: XCTestCase {
     func testIPv6CatalogFiltersCachedAndRegisteredIPv4ForAllProtocols() throws {
         for kind in WARPProtocol.singleHopCases {
             var value = account(kind)
-            value.endpoints = [WARPEndpoint(host: kind == .masque ? "2606:4700:103::9" : "2606:4700:d0::9", port: kind == .masque ? 443 : 2408, kind: kind)] + WARPEndpoint.fixtures(for: kind)
+            value.endpoints = [WARPEndpoint(host: "2606:4700:d0::9", port: 2408, kind: kind)] + WARPEndpoint.fixtures(for: kind)
             let candidates = EndpointCatalog.candidates(account: value, family: .ipv6)
             XCTAssertEqual(candidates.first, value.endpoints.first)
             XCTAssertTrue(candidates.count >= 20)
@@ -48,7 +48,7 @@ final class IPv6Tests: XCTestCase {
         var value = account(.wg); value.ipv6 = ""
         let node = WARPEndpoint(host: "2606:4700:d0::1", port: 2408)
         XCTAssertThrowsError(try WARPConfiguration.render(endpoints: [node], selected: node, account: value, tunnel: false, family: .ipv6))
-        value.ipv6 = WARPConfiguration.masqueIPv6
+        value.ipv6 = WARPConfiguration.defaultTunnelIPv6
         XCTAssertThrowsError(try WARPConfiguration.render(endpoints: [node] + WARPEndpoint.fixtures(for: .wg), selected: node, account: value, tunnel: true, family: .ipv6))
     }
 

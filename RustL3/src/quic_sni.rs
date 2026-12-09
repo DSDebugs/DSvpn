@@ -171,7 +171,7 @@ pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
         .ok()?;
 
     // Extract & reassemble CRYPTO frames (frame type 0x06)
-    let mut crypto_buf = [0u8; 2048];
+    let mut crypto_buf = [0u8; 4096];
     let mut crypto_max = 0usize;
     let mut fp = 0usize;
     while fp < plaintext.len() {
@@ -200,7 +200,10 @@ pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
                 let _ = read_varint(&plaintext, &mut fp)?;
                 let range_count = read_varint(&plaintext, &mut fp)?;
                 let _ = read_varint(&plaintext, &mut fp)?;
-                for _ in 0..range_count.min(16) {
+                for _ in 0..range_count {
+                    if fp >= plaintext.len() {
+                        break;
+                    }
                     let _ = read_varint(&plaintext, &mut fp)?;
                     let _ = read_varint(&plaintext, &mut fp)?;
                 }
@@ -217,7 +220,7 @@ pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
     if crypto_max < 40 {
         return None;
     }
-    crate::l4_stack::sniff_tls_handshake_sni(&crypto_buf[..crypto_max]).map(|s| s.to_string())
+    crate::sni::sniff_tls_handshake_sni(&crypto_buf[..crypto_max]).map(|s| s.to_string())
 }
 
 #[cfg(test)]

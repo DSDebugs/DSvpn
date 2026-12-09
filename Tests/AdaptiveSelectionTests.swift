@@ -11,11 +11,6 @@ final class AdaptiveSelectionTests: XCTestCase {
                     XCTAssertEqual(plan.count, tier.candidates)
                     XCTAssertEqual(Set(plan.map(\.id)).count, plan.count)
                     XCTAssertTrue(plan.allSatisfy { EndpointCatalog.allowed($0, kind: kind, family: family) })
-                    if kind == .masque && family == .ipv4 {
-                        XCTAssertEqual(plan.first?.address, "162.159.199.2:8443")
-                        XCTAssertTrue(plan.contains { $0.host.hasPrefix("162.159.198.") })
-                        XCTAssertTrue(Set(EndpointCatalog.masquePorts).isSubset(of: Set(plan.map(\.port))))
-                    }
                 }
             }
         }
@@ -92,12 +87,12 @@ final class AdaptiveSelectionTests: XCTestCase {
             let result = try await EndpointProbe.handshake(index: 0, kind: kind, configured: 15,
                 deadline: ProcessInfo.processInfo.systemUptime + 30) { timeout in
                 calls += 1
-                XCTAssertEqual(timeout, kind == .masque ? 5 : 15)
+                XCTAssertEqual(timeout, 15)
                 if calls == 1 { throw NodeQualityProbe.Failure.transport }
                 return 10
             }
-            XCTAssertEqual(calls, kind == .masque ? 2 : 1)
-            XCTAssertEqual(result?.retried, kind == .masque ? true : nil)
+            XCTAssertEqual(calls, 1)
+            XCTAssertNil(result?.retried)
         }
     }
     func testRankingPrefersReliabilityThenJitterBandThenTailLatency() {

@@ -21,7 +21,7 @@ fi
 rustup target add "$TARGET"
 
 export SDKROOT="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
-export IPHONEOS_DEPLOYMENT_TARGET="18.0"
+export IPHONEOS_DEPLOYMENT_TARGET="26.0"
 
 echo "Building RustL3 ($TARGET) with SDKROOT=$SDKROOT..."
 cargo build \

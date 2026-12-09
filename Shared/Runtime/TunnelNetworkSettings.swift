@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import os
 
 /// One immutable policy per provider generation. A split policy can never silently become global.
 enum ProviderRoutingPolicy {
@@ -71,18 +72,62 @@ enum TunnelNetworkSettings {
             v4.excludedRoutes = exclusions
         case .split(let index):
             if useL4FakeIP {
-                // Rust L4 FakeIP mode: capture all non-LAN traffic; direct domestic DoH/DNS stays exempted.
-                if preferences.doNotSetDNS {
-                    v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
-                                         NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
-                    v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
-                                  NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
+                let endpointExclusions: [NEIPv4Route] = Set(([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }).compactMap { host in
+                    if let cidr = IPv4CIDR(cidrString: host) { return cidr.neIPv4Route }
+                    if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
+                    return nil
                 }
-                let lan = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
-                v4.excludedRoutes = lan + [
-                    NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
-                    NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
-                ]
+                // Kernel-bypass whitelist fast path: when finalAction == .direct (and not strict Kill Switch),
+                // capture ONLY FakeIP (198.18.0.0/15), DNS resolvers, and explicit proxy/reject CIDRs so 100%
+                // of domestic traffic flows natively through iOS Wi-Fi/5G without touching utun or PacketTunnel.
+                var appliedKernelBypass = false
+                if index.finalAction == .direct, preferences.privacyMode != .strict, !preferences.doNotSetDNS {
+                    let fakeIPv4PoolCIDR = IPv4CIDR(network: 0xC612_0000, prefix: 15) // 198.18.0.0/15
+                    var includeCIDRs = Set<IPv4CIDR>([fakeIPv4PoolCIDR])
+                    includeCIDRs.formUnion(dnsV4)
+                    if let proxyCIDRs = try? index.cidrs(for: .proxy, limit: routeBudget),
+                       let rejectCIDRs = try? index.cidrs(for: .reject, limit: routeBudget) {
+                        includeCIDRs.formUnion(proxyCIDRs)
+                        includeCIDRs.formUnion(rejectCIDRs)
+                        var v6BypassIncludes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map {
+                            NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
+                        }
+                        if preferences.addressFamily == .ipv6 {
+                            v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
+                        }
+                        if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
+                            v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
+                            v4.excludedRoutes = [
+                                NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
+                                NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
+                            ] + endpointExclusions
+                            v6Includes = v6BypassIncludes
+                            appliedKernelBypass = true
+                        } else {
+                            Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "TunnelNetworkSettings")
+                                .warning("Kernel-bypass split routes exceeded budget (\(includeCIDRs.count + v6BypassIncludes.count)/\(routeBudget)); falling back to full-capture FakeIP mode.")
+                        }
+                    } else {
+                        Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "TunnelNetworkSettings")
+                            .warning("Split proxy/reject CIDR count exceeded routeBudget (\(routeBudget)); falling back to full-capture FakeIP mode.")
+                    }
+                }
+                if !appliedKernelBypass {
+                    // Full-capture FakeIP mode (for finalAction == .proxy/.reject or strict Kill Switch).
+                    if preferences.doNotSetDNS {
+                        v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
+                                             NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
+                        v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
+                                      NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
+                    }
+                    var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
+                    exclusions.append(contentsOf: [
+                        NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
+                        NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
+                    ])
+                    exclusions.append(contentsOf: endpointExclusions)
+                    v4.excludedRoutes = exclusions
+                }
             } else if index.finalAction == .direct {
                 guard !index.hasProtectedDomainRules, !preferences.doNotSetDNS || !systemDNS.isEmpty else {
                     throw WARPError.message("直连兜底无法安全表达域名保护规则或未知系统 DNS。")
@@ -99,6 +144,10 @@ enum TunnelNetworkSettings {
                 // level. The full rule index remains in the data plane.
                 // Budget: 7 LAN + 100 CN aggregates + <=235 dynamic + 2 DNS = <=344 <= 350.
                 var candidates = CNExcludedRoutes.lanRoutes() + CNExcludedRoutes.cnRoutes(limit: 100)
+                for host in Set(([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }) {
+                    if let cidr = IPv4CIDR(cidrString: host) { candidates.append(cidr.neIPv4Route) }
+                    else if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
+                }
                 candidates.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
                 var seen = Set<String>()
                 candidates = candidates.filter { route in

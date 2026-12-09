@@ -5,6 +5,10 @@ struct DSVPNApp: App {
     @State private var model = VPNModel.shared
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        BackgroundRefreshManager.shared.register(model: VPNModel.shared)
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView(model: model)
@@ -23,7 +27,10 @@ struct DSVPNApp: App {
                     }
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .background { model.enteredBackground() }
+                    if phase == .background {
+                        model.enteredBackground()
+                        BackgroundRefreshManager.shared.scheduleNextRefresh()
+                    }
                     if phase == .active { model.enteredForeground() }
                 }
         }

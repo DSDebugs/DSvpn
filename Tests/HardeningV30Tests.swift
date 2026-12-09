@@ -1,0 +1,282 @@
+import XCTest
+@testable import DSVPN
+
+final class HardeningV30Tests: XCTestCase {
+    func testSmartPathMTUAutoSelectionAndExplicitOverride() {
+        var settings = UserSettings()
+        settings.mtu = 0
+        // Backward-compatible property stays 1280
+        XCTAssertEqual(settings.effectiveMTU, 1280)
+        // Smart path MTU: 1380 on IPv4 Wi-Fi, 1280 on cellular or IPv6
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: true), 1380)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: false), 1280)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: true), 1280)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: false), 1280)
+
+        settings.mtu = 1420
+        XCTAssertEqual(settings.effectiveMTU, 1420)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: true), 1420)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: false), 1420)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: true), 1420)
+    }
+
+    func testOnDemandEnabledDefaultLegacyDecodeAndPersistence() throws {
+        let legacyJSON = #"{"autoFailover":true,"mtu":0}"#
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(decoded.onDemandEnabled)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-v30-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var settings = UserSettings()
+        settings.onDemandEnabled = true
+        try settings.save(root: dir)
+
+        let reloaded = try UserSettings.load(root: dir)
+        XCTAssertTrue(reloaded.onDemandEnabled)
+    }
+
+    @MainActor
+    func testBackgroundRefreshTaskIdentifierFallback() {
+        let id = BackgroundRefreshManager.resolvedTaskIdentifier(from: Bundle(for: HardeningV30Tests.self))
+        XCTAssertFalse(id.isEmpty)
+        XCTAssertTrue(id.hasSuffix(".refresh"))
+    }
+
+    func testReleasePeerKeyAndEndpointHostFormat() {
+        let keyData = Data(base64Encoded: WARPConfiguration.peerKey)
+        XCTAssertEqual(keyData?.count, 32)
+        let ep = WARPEndpoint(host: "162.159.192.1", port: 2408, kind: .awg)
+        XCTAssertEqual(ep.host, "162.159.192.1")
+        XCTAssertFalse(ep.host.contains(":"))
+    }
+
+    func testLiveNodeProbeDoubleHopTraceValidation() {
+        let doubleHopTrace = Data("fl=12f34\nh=www.cloudflare.com\nip=203.0.113.10\nloc=JP\nwarp=off\n".utf8)
+        XCTAssertFalse(LiveNodeProbe.confirmsWARP(doubleHopTrace))
+        XCTAssertTrue(LiveNodeProbe.confirmsReachableTrace(doubleHopTrace))
+
+        let warpTrace = Data("fl=12f34\nip=104.28.1.2\nloc=US\nwarp=on\n".utf8)
+        XCTAssertTrue(LiveNodeProbe.confirmsWARP(warpTrace))
+        XCTAssertTrue(LiveNodeProbe.confirmsReachableTrace(warpTrace))
+    }
+
+    func testFakeIPv6SliceWithNonZeroStartIndex() {
+        var raw = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        let fakeBytes: [UInt8] = [0xFD, 0x00, 0x01, 0x98, 0x00, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        raw.append(contentsOf: fakeBytes)
+        let slice = raw.dropFirst(4)
+        XCTAssertNotEqual(slice.startIndex, 0)
+        XCTAssertTrue(FakeIPv6Pool.isFakeIPv6(slice))
+    }
+
+    func testGlobalModeAllowsConfiguredPlainDNSIPsWhileBlockingOthers() {
+        let googleDNS: UInt32 = (8 << 24) | (8 << 16) | (8 << 8) | 8
+        let filter = L3PacketFilterRuntime(
+            compiled: .globalPassThrough(),
+            isGlobalMode: true,
+            useFakeIP: false,
+            blockExternalDNS: true,
+            allowedPlainDNSIPs: [googleDNS]
+        )
+
+        func makeUDPDNS(dst: [UInt8]) -> Data {
+            var pkt = [UInt8](repeating: 0, count: 40)
+            pkt[0] = 0x45
+            pkt[2] = 0; pkt[3] = 40
+            pkt[9] = 17
+            pkt[12] = 172; pkt[13] = 16; pkt[14] = 0; pkt[15] = 2
+            pkt[16] = dst[0]; pkt[17] = dst[1]; pkt[18] = dst[2]; pkt[19] = dst[3]
+            pkt[20] = 0xC0; pkt[21] = 0x01 // src port 49153
+            pkt[22] = 0x00; pkt[23] = 0x35 // dst port 53
+            pkt[24] = 0x00; pkt[25] = 20
+            return Data(pkt)
+        }
+
+        if case .allow = filter.evaluateOutbound(makeUDPDNS(dst: [8, 8, 8, 8])) {
+            // Expected: user-configured plain DNS IP is allowed
+        } else {
+            XCTFail("Configured plain DNS 8.8.8.8 should be allowed in global mode")
+        }
+
+        if case .allow = filter.evaluateOutbound(makeUDPDNS(dst: [1, 1, 1, 1])) {
+            XCTFail("Unconfigured external plain DNS 1.1.1.1 should still be blocked")
+        }
+    }
+
+    func testDirectDefaultSplitPresetsUseOverseasWhitelist() {
+        let cfg = SplitRuleConfig.default()
+        XCTAssertEqual(cfg.finalAction, .direct)
+        let ids = Set(cfg.subscriptions.map(\.id))
+        XCTAssertTrue(ids.contains(RuleSubscription.presetOverseasProxyID))
+        XCTAssertTrue(ids.contains(RuleSubscription.presetTelegramCIDRID))
+        XCTAssertTrue(ids.contains(RuleSubscription.presetAIRulesID))
+        XCTAssertTrue(ids.contains(RuleSubscription.presetAdBlockID))
+        XCTAssertFalse(ids.contains(RuleSubscription.presetCNDirectDomainID))
+        XCTAssertFalse(ids.contains(RuleSubscription.builtInGeoIPCNID))
+        let byID = Dictionary(uniqueKeysWithValues: cfg.subscriptions.map { ($0.id, $0.url) })
+        XCTAssertEqual(byID[RuleSubscription.presetAdBlockID], "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml")
+        XCTAssertEqual(byID[RuleSubscription.presetAIRulesID], "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt")
+        XCTAssertEqual(byID[RuleSubscription.presetOverseasProxyID], "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml")
+        XCTAssertEqual(byID[RuleSubscription.presetTelegramCIDRID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt")
+    }
+
+    func testKernelBypassSplitRoutesCaptureOnlyFakeIPDNSAndProxyCIDRs() throws {
+        let tg = IPv4CIDR(cidrString: "91.108.56.0/22")!
+        let compiled = CompiledPacketFilter(
+            revision: "",
+            finalAction: .direct,
+            directIPv4: [],
+            proxyIPv4: [tg],
+            rejectIPv4: [],
+            rejectExactDomains: [],
+            rejectDomainSuffixes: [],
+            rejectDomainKeywords: [],
+            proxyDomainSuffixes: ["google.com"]
+        )
+        let index = try SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
+        var prefs = UserSettings()
+        prefs.routing.mode = .split
+        prefs.addressFamily = .ipv4
+        prefs.privacyMode = .standard
+        var account = WARPAccount.make(kind: .wg)
+        account.ipv4 = "172.16.0.2"
+        account.ipv6 = "2001:db8::1"
+
+        let plan = try TunnelNetworkSettings.makeNativeL3(
+            endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
+            preferences: prefs, policy: .split(index), useL4FakeIP: true
+        )
+        let included = plan.ipv4Settings?.includedRoutes ?? []
+        let addrs = Set(included.map(\.destinationAddress))
+        XCTAssertTrue(addrs.contains("198.18.0.0"))
+        XCTAssertTrue(addrs.contains("91.108.56.0"))
+        XCTAssertFalse(included.contains { $0.destinationAddress == "0.0.0.0" && $0.destinationSubnetMask == "0.0.0.0" })
+    }
+
+    func testDirectDefaultDNSReturnsRealIPForDomesticAndFakeIPForProxy() throws {
+        let compiled = CompiledPacketFilter(
+            revision: "",
+            finalAction: .direct,
+            directIPv4: [],
+            proxyIPv4: [],
+            rejectIPv4: [],
+            rejectExactDomains: [],
+            rejectDomainSuffixes: [],
+            rejectDomainKeywords: [],
+            proxyDomainSuffixes: ["google.com"]
+        )
+        let index = try SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
+        let filter = L3PacketFilterRuntime(index: index, useFakeIP: true, blockExternalDNS: true)
+
+        func makeDNSQueryPacket(domain: String) -> Data {
+            var dns = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            for label in domain.split(separator: ".") {
+                dns.append(UInt8(label.utf8.count))
+                dns.append(contentsOf: label.utf8)
+            }
+            dns.append(contentsOf: [0x00, 0x00, 0x01, 0x00, 0x01]) // QTYPE=A, QCLASS=IN
+            let totalLen = 20 + 8 + dns.count
+            var pkt = [UInt8](repeating: 0, count: 28)
+            pkt[0] = 0x45
+            pkt[2] = UInt8((totalLen >> 8) & 0xFF); pkt[3] = UInt8(totalLen & 0xFF)
+            pkt[9] = 17
+            pkt[12] = 172; pkt[13] = 16; pkt[14] = 0; pkt[15] = 2
+            pkt[16] = 9; pkt[17] = 9; pkt[18] = 9; pkt[19] = 9
+            pkt[20] = 0xC0; pkt[21] = 0x02
+            pkt[22] = 0x00; pkt[23] = 0x35
+            let udpLen = 8 + dns.count
+            pkt[24] = UInt8((udpLen >> 8) & 0xFF); pkt[25] = UInt8(udpLen & 0xFF)
+            var out = Data(pkt)
+            out.append(dns)
+            return out
+        }
+
+        if case .directDNS(let qname, _, _) = filter.evaluateOutbound(makeDNSQueryPacket(domain: "www.taobao.com")) {
+            XCTAssertEqual(qname, "www.taobao.com")
+        } else {
+            XCTFail("Unmatched domestic domain should resolve via directDNS for kernel bypass")
+        }
+
+        if case .localReply(_, let af) = filter.evaluateOutbound(makeDNSQueryPacket(domain: "www.google.com")) {
+            XCTAssertEqual(af, AF_INET)
+        } else {
+            XCTFail("Proxy-matched overseas domain should receive FakeIP localReply")
+        }
+    }
+
+    func testIPv6DirectDefaultDNSBypassesFakeIPv6AndCachesProxyDecision() throws {
+        let compiled = CompiledPacketFilter(
+            revision: "",
+            finalAction: .direct,
+            directIPv4: [],
+            proxyIPv4: [],
+            rejectIPv4: [],
+            rejectExactDomains: [],
+            rejectDomainSuffixes: [],
+            rejectDomainKeywords: [],
+            proxyDomainSuffixes: ["google.com"]
+        )
+        let index = try SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
+        let filter = L3PacketFilterRuntime(index: index, useFakeIP: true, useIPv6FakeIP: true, blockExternalDNS: true)
+
+        func makeIPv6AAAAQuery(domain: String) -> Data {
+            var dns = Data([0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            for label in domain.split(separator: ".") {
+                dns.append(UInt8(label.utf8.count))
+                dns.append(contentsOf: label.utf8)
+            }
+            dns.append(contentsOf: [0x00, 0x00, 0x1C, 0x00, 0x01]) // QTYPE=AAAA, QCLASS=IN
+            let udpLen = 8 + dns.count
+            var pkt = [UInt8](repeating: 0, count: 48)
+            pkt[0] = 0x60
+            pkt[4] = UInt8((udpLen >> 8) & 0xFF); pkt[5] = UInt8(udpLen & 0xFF)
+            pkt[6] = 17; pkt[7] = 64
+            pkt[8] = 0x20; pkt[9] = 0x01; pkt[23] = 0x02
+            pkt[24] = 0x26; pkt[25] = 0x06; pkt[39] = 0x11
+            pkt[40] = 0xC0; pkt[41] = 0x05
+            pkt[42] = 0x00; pkt[43] = 0x35
+            pkt[44] = UInt8((udpLen >> 8) & 0xFF); pkt[45] = UInt8(udpLen & 0xFF)
+            var out = Data(pkt)
+            out.append(dns)
+            return out
+        }
+
+        // Domestic domain should receive NODATA (no FakeIPv6 allocated)
+        if case .localReply(_, let af) = filter.evaluateOutbound(makeIPv6AAAAQuery(domain: "www.taobao.com")) {
+            XCTAssertEqual(af, AF_INET6)
+        } else {
+            XCTFail("Direct IPv6 DNS query should return NODATA localReply")
+        }
+        XCTAssertEqual(filter.fakeIPv6Pool.count, 0)
+
+        // Overseas proxy domain should allocate FakeIPv6
+        if case .localReply(_, let af) = filter.evaluateOutbound(makeIPv6AAAAQuery(domain: "www.google.com")) {
+            XCTAssertEqual(af, AF_INET6)
+        } else {
+            XCTFail("Proxy IPv6 DNS query should return FakeIPv6 localReply")
+        }
+        XCTAssertEqual(filter.fakeIPv6Pool.count, 1)
+    }
+
+    func testRuleFetcherFallbackMirrors() {
+        let jsd = SplitRuleFetcher.fallbackURLs(for: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml")
+        XCTAssertEqual(jsd.count, 2)
+        XCTAssertTrue(jsd[0].hasPrefix("https://fastly.jsdelivr.net/gh/"))
+        XCTAssertTrue(jsd[1].hasPrefix("https://testingcf.jsdelivr.net/gh/"))
+
+        let skk = SplitRuleFetcher.fallbackURLs(for: "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt")
+        XCTAssertEqual(skk, ["https://ruleset.skk.moe/Clash/non_ip/ai.txt"])
+    }
+
+    func testEmptyDirectDefaultSplitConfigTriggersInitialSyncNeed() {
+        let cfg = SplitRuleConfig.default()
+        XCTAssertEqual(cfg.finalAction, .direct)
+        XCTAssertEqual(cfg.enabledRuleCount, 0)
+    }
+
+    func testVersion308Identity() {
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.8")
+    }
+}

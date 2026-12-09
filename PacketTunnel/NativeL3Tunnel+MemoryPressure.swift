@@ -8,7 +8,7 @@ import os
 
 extension NativeL3Tunnel {
     /// Monitors iOS Jetsam memory pressure events on the tunnel serial queue and proactively
-    /// shrinks Rust smoltcp TCP buffers, FakeIP pools, and DNS/NAT caches before OS termination.
+    /// shrinks Swift + Rust smoltcp TCP buffers, FakeIP pools, and DNS/NAT caches before OS termination.
     func startMemoryPressureMonitorLocked() {
         stopMemoryPressureMonitorLocked()
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
@@ -27,30 +27,52 @@ extension NativeL3Tunnel {
         memoryPressureSource = nil
     }
 
-    /// Reclaims Rust L4 buffers, Swift flow caches, and FakeIP pools according to pressure severity.
+    /// Reclaims Swift + Rust L4 flows in lockstep, preserving the persistent In-Tunnel DoT session
+    /// unless idle under critical pressure.
     func handleMemoryPressureLocked(isCritical: Bool) {
-        let maxL4Flows: Int = isCritical ? 16 : 64
+        let maxDirectTCP: Int = isCritical ? 16 : 64
+        let maxDoubleHop: Int = isCritical ? 8 : 32
         let maxFakeIPs: Int = isCritical ? 256 : 1024
         let maxLogs: Int = isCritical ? 20 : 60
         let maxDirectUDP: Int = isCritical ? 16 : 64
 
-        if let st = l4Stack {
-            _ = dsvpn_l4_purge_under_pressure(st, maxL4Flows)
+        // 0. Downshift Rust smoltcp TCP buffer size (64 KiB -> 16 KiB) for new connections under memory pressure.
+        if let appStack = l4Stack {
+            dsvpn_l4_set_low_memory(appStack, 1)
+            _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP + maxDoubleHop)
         }
-        if let st = inTunnelStack {
-            _ = dsvpn_l4_purge_under_pressure(st, maxL4Flows)
+        if let tunnelStack = inTunnelStack {
+            dsvpn_l4_set_low_memory(tunnelStack, 1)
+            _ = dsvpn_l4_purge_under_pressure(tunnelStack, maxDoubleHop + 1)
         }
 
-        // Trim Swift-side direct TCP wrappers whose underlying Rust flow was evicted or excess.
-        if directTCPFlows.count > maxL4Flows {
+        // 1. Evict oldest direct TCP flows in Swift+Rust lockstep so no NWTCPConnection/NWConnection leaks.
+        if directTCPFlows.count > maxDirectTCP {
             let sorted = directTCPFlows.values.sorted { $0.lastActive < $1.lastActive }
-            let excess = directTCPFlows.count - maxL4Flows
+            let excess = directTCPFlows.count - maxDirectTCP
             for flow in sorted.prefix(excess) {
                 closeDirectTCPFlowLocked(flowID: flow.flowID, abort: true)
             }
         }
 
-        // Trim excess direct UDP NAT sessions.
+        // 2. Evict oldest double-hop flows in Swift+Rust lockstep (releases inTunnelLocalPorts; never touches DoT flow).
+        if doubleHopFlows.count > maxDoubleHop {
+            let sorted = doubleHopFlows.values.sorted { $0.lastActive < $1.lastActive }
+            let excess = doubleHopFlows.count - maxDoubleHop
+            for flow in sorted.prefix(excess) {
+                doubleHopFlows.removeValue(forKey: flow.appFlowID)
+                doubleHopTuples.removeValue(forKey: flow.tupleKey)
+                if let appStack = l4Stack {
+                    dsvpn_l4_tcp_abort(appStack, flow.appFlowID)
+                }
+                if let tunnelStack = inTunnelStack {
+                    dsvpn_l4_tcp_abort(tunnelStack, flow.exitFlowID)
+                }
+                releaseInTunnelPortLocked(flow.localPort)
+            }
+        }
+
+        // 3. Evict excess direct UDP NAT sessions.
         while directUDPSessions.count > maxDirectUDP {
             if let oldestKey = directUDPMeta.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
                 directUDPSessions.removeValue(forKey: oldestKey)?.cancel()
@@ -60,7 +82,7 @@ extension NativeL3Tunnel {
             }
         }
 
-        // Shrink DNS / SNI / DNAT caches.
+        // 4. Shrink DNS / SNI / DNAT caches and tear down idle DoT session only when truly idle.
         if isCritical {
             directDNSCache.removeAll(keepingCapacity: false)
             proxyDNSCache.removeAll(keepingCapacity: false)
@@ -68,7 +90,8 @@ extension NativeL3Tunnel {
             sniCheckedFlows.removeAll(keepingCapacity: false)
             pendingProxyDNAT.removeAll(keepingCapacity: false)
             pendingProxyDNATv6.removeAll(keepingCapacity: false)
-            if let session = inTunnelDoTSession, session.pendingQueries.isEmpty {
+            if let session = inTunnelDoTSession,
+               session.queuedQueries.isEmpty && session.inFlightByTxID.isEmpty {
                 teardownPersistentDoTSessionLocked(fallbackPending: false)
             }
         } else {

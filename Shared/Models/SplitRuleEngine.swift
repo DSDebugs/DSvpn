@@ -247,6 +247,8 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
     static let presetWeChatID         = UUID(uuidString: "B101A003-7B22-4B39-A9D0-112233445566")!
     static let presetAppleID          = UUID(uuidString: "B101A004-7B22-4B39-A9D0-112233445566")!
     static let presetCNDirectDomainID = UUID(uuidString: "B101A005-7B22-4B39-A9D0-112233445566")!
+    static let presetOverseasProxyID  = UUID(uuidString: "B101A006-7B22-4B39-A9D0-112233445566")!
+    static let presetTelegramCIDRID   = UUID(uuidString: "B101A007-7B22-4B39-A9D0-112233445566")!
     static let builtInGeoIPCNID       = UUID(uuidString: "A54E2C11-7B22-4B39-A9D0-112233445566")!
 
     static let legacyGeoIPCNURL = "https://raw.githubusercontent.com/Hackl0us/GeoIP2-CN/release/CN-ip-cidr.txt"
@@ -274,7 +276,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
             RuleSubscription(
                 id: presetAdBlockID,
                 name: "广告过滤",
-                url: "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash.yaml",
+                url: "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml",
                 action: .reject,
                 enabled: true,
                 updateInterval: .daily,
@@ -288,7 +290,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
             RuleSubscription(
                 id: presetAIRulesID,
                 name: "AI 规则",
-                url: "https://cdn.jsdelivr.net/gh/DustinWin/ruleset_geodata@clash-ruleset/ai.list",
+                url: "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt",
                 action: .proxy,
                 enabled: true,
                 updateInterval: .weekly,
@@ -300,10 +302,10 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
                 lastError: nil
             ),
             RuleSubscription(
-                id: presetCNDirectDomainID,
-                name: "国内直连",
-                url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
-                action: .direct,
+                id: presetOverseasProxyID,
+                name: "海外代理",
+                url: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml",
+                action: .proxy,
                 enabled: true,
                 updateInterval: .days3,
                 customIntervalHours: 72,
@@ -314,10 +316,10 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
                 lastError: nil
             ),
             RuleSubscription(
-                id: presetAppleID,
-                name: "苹果直连",
-                url: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/QuantumultX/Apple/Apple.list",
-                action: .direct,
+                id: presetTelegramCIDRID,
+                name: "Telegram IP",
+                url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt",
+                action: .proxy,
                 enabled: true,
                 updateInterval: .weekly,
                 customIntervalHours: 168,
@@ -326,22 +328,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
                 ipCount: 0,
                 domainCount: 0,
                 lastError: nil
-            ),
-            RuleSubscription(
-                id: presetWeChatID,
-                name: "微信直连",
-                url: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/QuantumultX/WeChat/WeChat.list",
-                action: .direct,
-                enabled: true,
-                updateInterval: .weekly,
-                customIntervalHours: 168,
-                isBuiltIn: false,
-                lastUpdatedAt: nil,
-                ipCount: 0,
-                domainCount: 0,
-                lastError: nil
-            ),
-            defaultGeoIPCN()
+            )
         ]
     }
 }
@@ -357,7 +344,7 @@ struct ParsedRuleSet: Codable, Sendable {
 }
 
 struct SplitRuleConfig: Codable, Equatable, Sendable {
-    static let currentPresetSeedVersion = 3
+    static let currentPresetSeedVersion = 5
 
     var subscriptions: [RuleSubscription]
     var finalAction: RuleAction
@@ -366,7 +353,7 @@ struct SplitRuleConfig: Codable, Equatable, Sendable {
     static func `default`() -> SplitRuleConfig {
         SplitRuleConfig(
             subscriptions: RuleSubscription.defaultPresets(),
-            finalAction: .proxy,
+            finalAction: .direct,
             presetSeedVersion: currentPresetSeedVersion
         )
     }
@@ -614,12 +601,51 @@ final class SplitRuleStore: @unchecked Sendable {
                         config.subscriptions.append(contentsOf: missing)
                     }
                 }
-            } else if previousSeedVersion == 2 {
-                // Gently swap default v2.0.24 order (WeChat before CN Direct) if both presets are still present
-                if let weChatIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetWeChatID }),
-                   let cnDirectIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetCNDirectDomainID }),
-                   weChatIdx < cnDirectIdx {
-                    config.subscriptions.swapAt(weChatIdx, cnDirectIdx)
+            }
+            if previousSeedVersion < 4 {
+                // v3.0.3 whitelist migration: switch default CN-heavy blacklist to direct-default + overseas proxy rules
+                // while preserving any user-added custom subscriptions untouched.
+                let legacyDirectPresetIDs: Set<UUID> = [
+                    RuleSubscription.presetCNDirectDomainID,
+                    RuleSubscription.presetAppleID,
+                    RuleSubscription.presetWeChatID,
+                    RuleSubscription.builtInGeoIPCNID
+                ]
+                config.subscriptions.removeAll { legacyDirectPresetIDs.contains($0.id) }
+                let existingIDs = Set(config.subscriptions.map(\.id))
+                let existingURLs = Set(config.subscriptions.map { $0.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+                let missing = RuleSubscription.defaultPresets().filter { preset in
+                    !existingIDs.contains(preset.id) && !existingURLs.contains(preset.url.lowercased())
+                }
+                if !missing.isEmpty {
+                    config.subscriptions.append(contentsOf: missing)
+                }
+                if config.finalAction == .proxy {
+                    config.finalAction = .direct
+                }
+            }
+            if previousSeedVersion < 5 {
+                // v3.0.4 rule-source refinement: upgrade built-in preset URLs to zero-regex / low-false-positive sources
+                // only when they still match the previous built-in defaults (never overwriting user-edited URLs).
+                let urlUpgrades: [UUID: (old: String, new: String)] = [
+                    RuleSubscription.presetAdBlockID: (
+                        "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash.yaml",
+                        "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml"
+                    ),
+                    RuleSubscription.presetAIRulesID: (
+                        "https://cdn.jsdelivr.net/gh/DustinWin/ruleset_geodata@clash-ruleset/ai.list",
+                        "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt"
+                    ),
+                    RuleSubscription.presetOverseasProxyID: (
+                        "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt",
+                        "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml"
+                    )
+                ]
+                for i in config.subscriptions.indices {
+                    if let pair = urlUpgrades[config.subscriptions[i].id],
+                       config.subscriptions[i].url.trimmingCharacters(in: .whitespacesAndNewlines) == pair.old {
+                        config.subscriptions[i].url = pair.new
+                    }
                 }
             }
             config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion

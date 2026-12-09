@@ -136,6 +136,7 @@ struct TrafficStatsView: View {
             .padding(.bottom, 28)
         }
         .background(isDark ? Color.black : Color(.systemGroupedBackground))
+        .scrollIndicators(.hidden)
         .navigationTitle(t("流量统计"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -572,6 +573,7 @@ struct TrafficStatsSettingsView: View {
                 Text(t("数据清理"))
             }
         }
+        .scrollIndicators(.hidden)
         .navigationTitle(t("流量统计设置"))
         .navigationBarTitleDisplayMode(.inline)
         .alert(

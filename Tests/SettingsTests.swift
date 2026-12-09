@@ -10,8 +10,8 @@ final class SettingsTests: XCTestCase {
         if let stored = identities[kind] { return stored }
         var value = WARPAccount.make(kind: kind)
         value.id = "settings-test"; value.token = "test-token"; value.state = .registered
-        value.peerPublicKey = kind == .masque ? WARPConfiguration.masquePeerPEM : WARPConfiguration.peerKey
-        value.ipv4 = "172.16.0.2"; value.ipv6 = WARPConfiguration.masqueIPv6
+        value.peerPublicKey = WARPConfiguration.peerKey
+        value.ipv4 = "172.16.0.2"; value.ipv6 = WARPConfiguration.defaultTunnelIPv6
         identities[kind] = value
         return value
     }

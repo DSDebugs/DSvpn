@@ -91,9 +91,8 @@ enum WARPConfiguration {
     static var group: String { AppIdentity.effectiveAppGroup }
     static var providerID: String { AppIdentity.effectiveProviderID }
     static let testURL = "https://cp.cloudflare.com/generate_204"
-    #if DEBUG
+    static let defaultTunnelIPv6 = "fd01:5ca1:ab1e::2"
     static let peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    #endif
     static let awgOptions: [String: Any] = [
         "jc": 6, "jmin": 10, "jmax": 50, "s1": 0, "s2": 0,
         "h1": 1, "h2": 2, "h3": 3, "h4": 4,

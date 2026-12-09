@@ -124,6 +124,7 @@ struct NodePickerSheet: View {
                 .padding(.top, 10)
                 .padding(.bottom, 24)
             }
+            .scrollIndicators(.hidden)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(t("选择线路"))
             .navigationBarTitleDisplayMode(.inline)

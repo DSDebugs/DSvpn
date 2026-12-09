@@ -109,11 +109,11 @@ final class OptimizationResumeTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let files = OptimizationCheckpointStore(root: root.appendingPathComponent("checkpoints"))
         let caches = NodeCacheStore(root: root.appendingPathComponent("caches"))
-        var identity = account(.wwarp)
+        var identity = account(.awg)
         identity.id = "inner"
         let carrier = account()
         identity.outer = .carrier(carrier)
-        var first = settings.forProtocol(.wwarp)
+        var first = settings.forProtocol(.awg)
         first.addressFamily = .ipv6
         XCTAssertEqual(first.connectionSettings.addressFamily, .ipv4)
         XCTAssertEqual(first.forProtocol(.awg).connectionSettings.addressFamily, .ipv6)
@@ -141,11 +141,11 @@ final class OptimizationResumeTests: XCTestCase {
         XCTAssertEqual(try caches.load(for: second), cache)
         let accounts = MemoryAccounts()
         try accounts.save(identity)
-        XCTAssertEqual(try CachedTunnelTarget.load(kind: .wwarp, running: first, latest: second,
+        XCTAssertEqual(try CachedTunnelTarget.load(kind: .awg, running: first, latest: second,
             accounts: accounts, caches: caches, now: start), cache)
         var ipv6 = first.forProtocol(.wg)
         ipv6.addressFamily = .ipv6
-        XCTAssertNil(try CachedTunnelTarget.load(kind: .wwarp, running: ipv6, latest: second,
+        XCTAssertNil(try CachedTunnelTarget.load(kind: .awg, running: ipv6, latest: second,
             accounts: accounts, caches: caches, now: start))
         let hints = caches.optimizationHints(for: identity, family: .ipv4, strength: second.strength, previous: nil,
             now: start, layers: second.activeLayers)
@@ -157,7 +157,7 @@ final class OptimizationResumeTests: XCTestCase {
             XCTAssertEqual(Set(generated.map(\.id)).count, generated.count)
             XCTAssertEqual(generated.first, hint)
             XCTAssertEqual(Set(generated.compactMap { $0.route?.outerHost }), Set(gates.map(\.host)))
-            XCTAssertTrue(generated.allSatisfy { $0.matches(second) && EndpointCatalog.allowed($0, kind: .wwarp, family: .ipv4) })
+            XCTAssertTrue(generated.allSatisfy { $0.matches(second) && EndpointCatalog.allowed($0, kind: .awg, family: .ipv4) })
         }
         let chain = OptimizationCheckpoint(account: identity, settings: second, candidates: [hint], now: start)
         try files.save(chain)

@@ -7,9 +7,10 @@ use std::collections::{HashMap, VecDeque};
 use std::slice;
 
 const MAX_L4_PACKET: usize = 65_535;
-const MAX_TCP_FLOWS: usize = 256;
-const TCP_BUF_SIZE: usize = 32 * 1024;
-const MAX_TX_QUEUE: usize = 512;
+const MAX_TCP_FLOWS: usize = 96;
+const TCP_BUF_SIZE: usize = 64 * 1024;
+const TCP_BUF_SIZE_LOW_MEM: usize = 16 * 1024;
+const MAX_TX_QUEUE: usize = 1024;
 
 struct TunDevice {
     rx_queue: VecDeque<Vec<u8>>,
@@ -93,14 +94,26 @@ pub struct DSVPNL4Stack {
     sockets: SocketSet<'static>,
     flows: HashMap<u64, SocketHandle>,
     next_flow_id: u64,
+    low_memory_mode: bool,
+    last_poll_ms: i64,
 }
 
 impl DSVPNL4Stack {
+    #[inline]
+    fn tcp_buf_size(&self) -> usize {
+        if self.low_memory_mode { TCP_BUF_SIZE_LOW_MEM } else { TCP_BUF_SIZE }
+    }
+
     fn new(mtu: usize) -> Self {
         let clamped_mtu = mtu.clamp(576, 4096);
         let mut device = TunDevice::new(clamped_mtu);
         let mut config = Config::new(HardwareAddress::Ip);
-        config.random_seed = 0x4453_5650_4E5F_4C34; // "DSVPN_L4"
+        let time_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x4453_5650_4E5F_4C34);
+        let stack_addr = (&device as *const TunDevice) as u64;
+        config.random_seed = time_nanos ^ stack_addr.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
         let now = Instant::from_millis(0);
         let mut iface = Interface::new(config, &mut device, now);
         iface.update_ip_addrs(|ip_addrs| {
@@ -118,6 +131,8 @@ impl DSVPNL4Stack {
             sockets: SocketSet::new(vec![]),
             flows: HashMap::with_capacity(64),
             next_flow_id: 1,
+            low_memory_mode: false,
+            last_poll_ms: 0,
         }
     }
 }
@@ -147,8 +162,8 @@ pub unsafe extern "C" fn dsvpn_l4_open_tcp(
     if st.flows.len() >= MAX_TCP_FLOWS {
         return 0;
     }
-    let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-    let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+    let rx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
+    let tx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
     let ip = Ipv4Address::from_bits(dst_ip);
     if sock.listen((IpAddress::Ipv4(ip), dst_port)).is_err() {
@@ -177,8 +192,8 @@ pub unsafe extern "C" fn dsvpn_l4_open_tcp_v6(
     let mut octets = [0u8; 16];
     octets.copy_from_slice(slice::from_raw_parts(dst_ip_16, 16));
     let ip = Ipv6Address::from(octets);
-    let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-    let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+    let rx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
+    let tx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
     if sock.listen((IpAddress::Ipv6(ip), dst_port)).is_err() {
         return 0;
@@ -206,8 +221,8 @@ pub unsafe extern "C" fn dsvpn_l4_connect_tcp(
     if st.flows.len() >= MAX_TCP_FLOWS {
         return 0;
     }
-    let rx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
-    let tx_buf = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+    let rx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
+    let tx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
     let local = (IpAddress::Ipv4(Ipv4Address::from_bits(local_ip)), local_port);
     let remote = (IpAddress::Ipv4(Ipv4Address::from_bits(remote_ip)), remote_port);
@@ -245,7 +260,9 @@ pub unsafe extern "C" fn dsvpn_l4_poll(stack: *mut DSVPNL4Stack, now_ms: i64) ->
         return 0;
     }
     let st = &mut *stack;
-    let ts = Instant::from_millis(now_ms.max(0));
+    let clamped = now_ms.max(st.last_poll_ms);
+    st.last_poll_ms = clamped;
+    let ts = Instant::from_millis(clamped);
     let _ = st.iface.poll(ts, &mut st.device, &mut st.sockets);
     st.device.tx_queue.len() as i32
 }
@@ -260,12 +277,15 @@ pub unsafe extern "C" fn dsvpn_l4_pop_packet(
         return -1;
     }
     let st = &mut *stack;
+    let Some(front) = st.device.tx_queue.front() else {
+        return 0;
+    };
+    if front.len() > dst_cap {
+        return -1;
+    }
     let Some(pkt) = st.device.tx_queue.pop_front() else {
         return 0;
     };
-    if pkt.len() > dst_cap {
-        return -1;
-    }
     let out = slice::from_raw_parts_mut(dst, dst_cap);
     out[..pkt.len()].copy_from_slice(&pkt);
     pkt.len() as isize
@@ -380,8 +400,11 @@ pub unsafe extern "C" fn dsvpn_l4_tcp_abort(stack: *mut DSVPNL4Stack, flow_id: u
     }
     let st = &mut *stack;
     if let Some(handle) = st.flows.remove(&flow_id) {
-        let sock = st.sockets.get_mut::<tcp::Socket>(handle);
-        sock.abort();
+        {
+            let sock = st.sockets.get_mut::<tcp::Socket>(handle);
+            sock.abort();
+        }
+        let _ = st.iface.poll(Instant::from_millis(st.last_poll_ms), &mut st.device, &mut st.sockets);
         st.sockets.remove(handle);
     }
 }
@@ -395,393 +418,6 @@ pub unsafe extern "C" fn dsvpn_l4_tcp_remove(stack: *mut DSVPNL4Stack, flow_id: 
     if let Some(handle) = st.flows.remove(&flow_id) {
         st.sockets.remove(handle);
     }
-}
-
-// MARK: - Zero-panic TLS SNI, QUIC Initial SNI & HTTP Host Sniffer
-
-/// Parses a TLS ClientHello Handshake message starting at handshake type `0x01`
-/// (used directly by QUIC CRYPTO frames and after stripping the 5-byte TLS record header).
-pub(crate) fn sniff_tls_handshake_sni(hs: &[u8]) -> Option<&str> {
-    if hs.len() < 39 || hs[0] != 0x01 {
-        return None;
-    }
-    let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
-    let end = (4 + hs_len).min(hs.len());
-    let mut pos = 4;
-    if pos + 34 > end {
-        return None;
-    }
-    pos += 2 + 32; // client_version + random
-    let sid_len = *hs.get(pos)? as usize;
-    pos += 1 + sid_len;
-    if pos + 2 > end {
-        return None;
-    }
-    let cs_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-    pos += 2 + cs_len;
-    if pos + 1 > end {
-        return None;
-    }
-    let comp_len = *hs.get(pos)? as usize;
-    pos += 1 + comp_len;
-    if pos + 2 > end {
-        return None;
-    }
-    let ext_total = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-    pos += 2;
-    let ext_end = (pos + ext_total).min(end);
-
-    while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
-        let ext_len = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
-        pos += 4;
-        if pos + ext_len > ext_end {
-            break;
-        }
-        if ext_type == 0x0000 && ext_len >= 5 {
-            let list_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-            let mut sp = pos + 2;
-            let s_end = (sp + list_len).min(pos + ext_len);
-            while sp + 3 <= s_end {
-                let name_type = hs[sp];
-                let name_len = u16::from_be_bytes([hs[sp + 1], hs[sp + 2]]) as usize;
-                sp += 3;
-                if sp + name_len > s_end {
-                    break;
-                }
-                if name_type == 0x00 && name_len > 0 && name_len <= 253 {
-                    if let Ok(host) = std::str::from_utf8(&hs[sp..sp + name_len]) {
-                        return Some(host);
-                    }
-                }
-                sp += name_len;
-            }
-        }
-        pos += ext_len;
-    }
-    None
-}
-
-fn sniff_tls_sni(payload: &[u8]) -> Option<&str> {
-    if payload.len() < 44 || payload[0] != 0x16 || payload[1] != 0x03 {
-        return None;
-    }
-    let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    let end = (5 + record_len).min(payload.len());
-    sniff_tls_handshake_sni(&payload[5..end])
-}
-
-fn sniff_http_host(payload: &[u8]) -> Option<&str> {
-    const METHODS: [&[u8]; 8] = [
-        b"GET ",
-        b"POST ",
-        b"HEAD ",
-        b"PUT ",
-        b"DELETE ",
-        b"OPTIONS ",
-        b"CONNECT ",
-        b"PATCH ",
-    ];
-    if !METHODS.iter().any(|m| payload.starts_with(m)) {
-        return None;
-    }
-    let text = std::str::from_utf8(&payload[..payload.len().min(2048)]).ok()?;
-    for line in text.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if line.len() > 5 && line[..5].eq_ignore_ascii_case("host:") {
-            let mut val = line[5..].trim();
-            if let Some(colon) = val.rfind(':') {
-                if !val.starts_with('[') && val[colon + 1..].bytes().all(|b| b.is_ascii_digit()) {
-                    val = &val[..colon];
-                }
-            }
-            if !val.is_empty() && val.len() <= 253 {
-                return Some(val);
-            }
-            break;
-        }
-    }
-    None
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dsvpn_l4_sniff_host(
-    payload: *const u8,
-    payload_len: usize,
-    out_buf: *mut u8,
-    out_cap: usize,
-) -> usize {
-    if payload.is_null() || out_buf.is_null() || payload_len == 0 || out_cap == 0 {
-        return 0;
-    }
-    let data = slice::from_raw_parts(payload, payload_len.min(4096));
-    let host = sniff_tls_sni(data).or_else(|| sniff_http_host(data));
-    let Some(h) = host else {
-        return 0;
-    };
-    let bytes = h.as_bytes();
-    if bytes.len() > out_cap {
-        return 0;
-    }
-    let out = slice::from_raw_parts_mut(out_buf, out_cap);
-    out[..bytes.len()].copy_from_slice(bytes);
-    bytes.len()
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dsvpn_l4_sniff_quic_sni(
-    udp_payload: *const u8,
-    payload_len: usize,
-    out_buf: *mut u8,
-    out_cap: usize,
-) -> usize {
-    if udp_payload.is_null() || out_buf.is_null() || payload_len < 64 || out_cap == 0 {
-        return 0;
-    }
-    let data = slice::from_raw_parts(udp_payload, payload_len.min(4096));
-    let Some(host) = crate::quic_sni::sniff_quic_initial_sni(data) else {
-        return 0;
-    };
-    let bytes = host.as_bytes();
-    if bytes.len() > out_cap {
-        return 0;
-    }
-    let out = slice::from_raw_parts_mut(out_buf, out_cap);
-    out[..bytes.len()].copy_from_slice(bytes);
-    bytes.len()
-}
-
-// MARK: - RFC 1624 Incremental IPv4/IPv6 DNAT & TCP RST Builder
-
-#[inline]
-fn csum_update_u32(old_csum: u16, old_val: u32, new_val: u32) -> u16 {
-    let mut sum: u32 = (!old_csum) as u32;
-    let o_hi = (old_val >> 16) as u32;
-    let o_lo = (old_val & 0xFFFF) as u32;
-    let n_hi = (new_val >> 16) as u32;
-    let n_lo = (new_val & 0xFFFF) as u32;
-    sum = sum.wrapping_add((!o_hi) & 0xFFFF).wrapping_add((!o_lo) & 0xFFFF);
-    sum = sum.wrapping_add(n_hi).wrapping_add(n_lo);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dsvpn_l4_rewrite_ipv4(
-    pkt: *mut u8,
-    pkt_len: usize,
-    new_src_ip: u32,
-    new_dst_ip: u32,
-) -> i32 {
-    if pkt.is_null() || pkt_len < 20 || pkt_len > MAX_L4_PACKET {
-        return -1;
-    }
-    let b = slice::from_raw_parts_mut(pkt, pkt_len);
-    if (b[0] >> 4) != 4 {
-        return -1;
-    }
-    let ihl = ((b[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || pkt_len < ihl {
-        return -1;
-    }
-    let proto = b[9];
-    let is_frag = (b[6] & 0x3F) != 0 || b[7] != 0;
-
-    if new_src_ip != 0 {
-        let old_src = u32::from_be_bytes([b[12], b[13], b[14], b[15]]);
-        if old_src != new_src_ip {
-            b[12..16].copy_from_slice(&new_src_ip.to_be_bytes());
-            let ip_csum = u16::from_be_bytes([b[10], b[11]]);
-            b[10..12].copy_from_slice(&csum_update_u32(ip_csum, old_src, new_src_ip).to_be_bytes());
-            if !is_frag {
-                if proto == 6 && pkt_len >= ihl + 18 {
-                    let tcp_csum = u16::from_be_bytes([b[ihl + 16], b[ihl + 17]]);
-                    b[ihl + 16..ihl + 18]
-                        .copy_from_slice(&csum_update_u32(tcp_csum, old_src, new_src_ip).to_be_bytes());
-                } else if proto == 17 && pkt_len >= ihl + 8 {
-                    let udp_csum = u16::from_be_bytes([b[ihl + 6], b[ihl + 7]]);
-                    if udp_csum != 0 {
-                        let mut updated = csum_update_u32(udp_csum, old_src, new_src_ip);
-                        if updated == 0 {
-                            updated = 0xFFFF;
-                        }
-                        b[ihl + 6..ihl + 8].copy_from_slice(&updated.to_be_bytes());
-                    }
-                }
-            }
-        }
-    }
-
-    if new_dst_ip != 0 {
-        let old_dst = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
-        if old_dst != new_dst_ip {
-            b[16..20].copy_from_slice(&new_dst_ip.to_be_bytes());
-            let ip_csum = u16::from_be_bytes([b[10], b[11]]);
-            b[10..12].copy_from_slice(&csum_update_u32(ip_csum, old_dst, new_dst_ip).to_be_bytes());
-            if !is_frag {
-                if proto == 6 && pkt_len >= ihl + 18 {
-                    let tcp_csum = u16::from_be_bytes([b[ihl + 16], b[ihl + 17]]);
-                    b[ihl + 16..ihl + 18]
-                        .copy_from_slice(&csum_update_u32(tcp_csum, old_dst, new_dst_ip).to_be_bytes());
-                } else if proto == 17 && pkt_len >= ihl + 8 {
-                    let udp_csum = u16::from_be_bytes([b[ihl + 6], b[ihl + 7]]);
-                    if udp_csum != 0 {
-                        let mut updated = csum_update_u32(udp_csum, old_dst, new_dst_ip);
-                        if updated == 0 {
-                            updated = 0xFFFF;
-                        }
-                        b[ihl + 6..ihl + 8].copy_from_slice(&updated.to_be_bytes());
-                    }
-                }
-            }
-        }
-    }
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dsvpn_l4_rewrite_ipv6(
-    pkt: *mut u8,
-    pkt_len: usize,
-    new_src_16: *const u8,
-    new_dst_16: *const u8,
-) -> i32 {
-    if pkt.is_null() || pkt_len < 40 || pkt_len > MAX_L4_PACKET {
-        return -1;
-    }
-    let b = slice::from_raw_parts_mut(pkt, pkt_len);
-    if (b[0] >> 4) != 6 {
-        return -1;
-    }
-    let proto = b[6];
-    let update_l4 = |buf: &mut [u8], old_addr: &[u8; 16], new_addr: &[u8; 16]| {
-        if proto == 6 && buf.len() >= 58 {
-            let mut csum = u16::from_be_bytes([buf[56], buf[57]]);
-            for i in (0..16).step_by(4) {
-                let o = u32::from_be_bytes([old_addr[i], old_addr[i + 1], old_addr[i + 2], old_addr[i + 3]]);
-                let n = u32::from_be_bytes([new_addr[i], new_addr[i + 1], new_addr[i + 2], new_addr[i + 3]]);
-                csum = csum_update_u32(csum, o, n);
-            }
-            buf[56..58].copy_from_slice(&csum.to_be_bytes());
-        } else if proto == 17 && buf.len() >= 48 {
-            let mut csum = u16::from_be_bytes([buf[46], buf[47]]);
-            for i in (0..16).step_by(4) {
-                let o = u32::from_be_bytes([old_addr[i], old_addr[i + 1], old_addr[i + 2], old_addr[i + 3]]);
-                let n = u32::from_be_bytes([new_addr[i], new_addr[i + 1], new_addr[i + 2], new_addr[i + 3]]);
-                csum = csum_update_u32(csum, o, n);
-            }
-            if csum == 0 {
-                csum = 0xFFFF;
-            }
-            buf[46..48].copy_from_slice(&csum.to_be_bytes());
-        }
-    };
-
-    if !new_src_16.is_null() {
-        let mut old_src = [0u8; 16];
-        let mut new_src = [0u8; 16];
-        old_src.copy_from_slice(&b[8..24]);
-        new_src.copy_from_slice(slice::from_raw_parts(new_src_16, 16));
-        if old_src != new_src {
-            b[8..24].copy_from_slice(&new_src);
-            update_l4(b, &old_src, &new_src);
-        }
-    }
-
-    if !new_dst_16.is_null() {
-        let mut old_dst = [0u8; 16];
-        let mut new_dst = [0u8; 16];
-        old_dst.copy_from_slice(&b[24..40]);
-        new_dst.copy_from_slice(slice::from_raw_parts(new_dst_16, 16));
-        if old_dst != new_dst {
-            b[24..40].copy_from_slice(&new_dst);
-            update_l4(b, &old_dst, &new_dst);
-        }
-    }
-    0
-}
-
-fn internet_checksum(data: &[u8], initial: u32) -> u16 {
-    let mut sum = initial;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dsvpn_l4_build_tcp_rst(
-    req: *const u8,
-    req_len: usize,
-    dst: *mut u8,
-    dst_cap: usize,
-) -> usize {
-    if req.is_null() || dst.is_null() || req_len < 40 || dst_cap < 40 {
-        return 0;
-    }
-    let r = slice::from_raw_parts(req, req_len);
-    if (r[0] >> 4) != 4 || r[9] != 6 {
-        return 0;
-    }
-    let ihl = ((r[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || req_len < ihl + 20 {
-        return 0;
-    }
-    let flags = r[ihl + 13];
-    if (flags & 0x04) != 0 {
-        return 0; // Never RST a RST
-    }
-    let tcp_hdr_len = ((r[ihl + 12] >> 4) as usize) * 4;
-    let payload_len = req_len.saturating_sub(ihl + tcp_hdr_len);
-    let seq = u32::from_be_bytes([r[ihl + 4], r[ihl + 5], r[ihl + 6], r[ihl + 7]]);
-    let ack = u32::from_be_bytes([r[ihl + 8], r[ihl + 9], r[ihl + 10], r[ihl + 11]]);
-    let has_syn = (flags & 0x02) != 0;
-    let has_ack = (flags & 0x10) != 0;
-
-    let out = slice::from_raw_parts_mut(dst, 40);
-    out.fill(0);
-    out[0] = 0x45;
-    out[2..4].copy_from_slice(&40u16.to_be_bytes());
-    out[8] = 64;
-    out[9] = 6;
-    out[12..16].copy_from_slice(&r[16..20]); // swap src/dst IP
-    out[16..20].copy_from_slice(&r[12..16]);
-    let ip_csum = internet_checksum(&out[0..20], 0);
-    out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-
-    out[20..22].copy_from_slice(&r[ihl + 2..ihl + 4]); // swap src/dst port
-    out[22..24].copy_from_slice(&r[ihl..ihl + 2]);
-    let ack_num = seq.wrapping_add(payload_len as u32).wrapping_add(if has_syn { 1 } else { 0 });
-    if has_ack {
-        out[24..28].copy_from_slice(&ack.to_be_bytes());
-        out[33] = 0x04; // RST
-    } else {
-        out[24..28].copy_from_slice(&0u32.to_be_bytes());
-        out[28..32].copy_from_slice(&ack_num.to_be_bytes());
-        out[33] = 0x14; // RST | ACK
-    }
-    out[32] = 0x50; // data offset = 5 (20 bytes)
-    let mut pseudo: u32 = 0;
-    pseudo += u16::from_be_bytes([out[12], out[13]]) as u32;
-    pseudo += u16::from_be_bytes([out[14], out[15]]) as u32;
-    pseudo += u16::from_be_bytes([out[16], out[17]]) as u32;
-    pseudo += u16::from_be_bytes([out[18], out[19]]) as u32;
-    pseudo += 6u32 + 20u32;
-    let tcp_csum = internet_checksum(&out[20..40], pseudo);
-    out[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
-    40
 }
 
 /// Returns the current number of allocated smoltcp TCP flows.
@@ -854,9 +490,21 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
     reclaimed
 }
 
+
+/// Toggles dynamic low-memory mode (32 KiB per-flow buffers under iOS Jetsam pressure vs 128 KiB full-bandwidth).
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_l4_set_low_memory(stack: *mut DSVPNL4Stack, enabled: i32) {
+    if stack.is_null() {
+        return;
+    }
+    (&mut *stack).low_memory_mode = enabled != 0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dnat::*;
+    use crate::sni::*;
 
     #[test]
     fn test_l4_stack_lifecycle_and_memory_pressure_purge() {
@@ -903,11 +551,14 @@ mod tests {
         pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
         pkt[32] = 0x50;
         pkt[33] = 0x02; // SYN
+        // Seed valid initial IPv4 header checksum before incremental DNAT update
+        let init_csum = internet_checksum(&pkt[0..20], 0);
+        pkt[10..12].copy_from_slice(&init_csum.to_be_bytes());
 
         let new_dst = u32::from_be_bytes([1, 1, 1, 1]);
         unsafe {
             let rc = dsvpn_l4_rewrite_ipv4(pkt.as_mut_ptr(), pkt.len(), 0, new_dst);
-            assert_eq!(rc, 1);
+            assert_eq!(rc, 0);
         }
         assert_eq!(&pkt[12..16], &[172, 16, 0, 2]);
         assert_eq!(&pkt[16..20], &[1, 1, 1, 1]);
@@ -932,10 +583,11 @@ mod tests {
         pkt[42..44].copy_from_slice(&443u16.to_be_bytes());
         pkt[52] = 0x50;
         pkt[53] = 0x02;
+        pkt[56..58].copy_from_slice(&0x1234u16.to_be_bytes());
 
         unsafe {
             let rc = dsvpn_l4_rewrite_ipv6(pkt.as_mut_ptr(), pkt.len(), std::ptr::null(), real6.as_ptr());
-            assert_eq!(rc, 1);
+            assert_eq!(rc, 0);
         }
         assert_eq!(&pkt[8..24], &src6);
         assert_eq!(&pkt[24..40], &real6);
@@ -944,11 +596,7 @@ mod tests {
 
     #[test]
     fn test_sniff_http_host_and_build_tcp_rst() {
-        let http_req = b"GET / HTTP/1.1
-Host: example.org:8080
-User-Agent: test
-
-";
+        let http_req = b"GET / HTTP/1.1\r\nHost: example.org:8080\r\nUser-Agent: test\r\n\r\n";
         let mut out = [0u8; 128];
         unsafe {
             let n = dsvpn_l4_sniff_host(http_req.as_ptr(), http_req.len(), out.as_mut_ptr(), out.len());
@@ -979,5 +627,23 @@ User-Agent: test
         assert_eq!(u16::from_be_bytes([rst[22], rst[23]]), 40000);
         assert_eq!(u32::from_be_bytes([rst[28], rst[29], rst[30], rst[31]]), 1001);
         assert_eq!(rst[33], 0x14); // RST | ACK
+    }
+
+    #[test]
+    fn test_l4_low_memory_mode_toggle() {
+        unsafe {
+            dsvpn_l4_set_low_memory(std::ptr::null_mut(), 1);
+            let stack = dsvpn_l4_new(1380);
+            assert!(!stack.is_null());
+            assert_eq!((*stack).tcp_buf_size(), TCP_BUF_SIZE);
+            dsvpn_l4_set_low_memory(stack, 1);
+            assert_eq!((*stack).tcp_buf_size(), TCP_BUF_SIZE_LOW_MEM);
+            let dst_v4 = u32::from_be_bytes([198, 18, 0, 22]);
+            let fid = dsvpn_l4_open_tcp(stack, dst_v4, 443);
+            assert!(fid > 0);
+            dsvpn_l4_set_low_memory(stack, 0);
+            assert_eq!((*stack).tcp_buf_size(), TCP_BUF_SIZE);
+            dsvpn_l4_free(stack);
+        }
     }
 }

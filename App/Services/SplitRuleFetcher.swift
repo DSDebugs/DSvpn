@@ -10,20 +10,54 @@ enum SplitRuleFetcher {
     /// Safety circuit-breaker: reject any single MMDB rule subscription covering > 50% of the entire IPv4 space.
     private static let maxSafeIPv4Addresses: UInt64 = 1 << 31
 
-    static func fetchAndParse(urlString: String) async throws -> ParsedRuleSet {
+    /// Returns ordered fallback mirror URLs for well-known CDNs when the primary host fails to connect or returns non-2xx.
+    static func fallbackURLs(for urlString: String) -> [String] {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
-            throw WARPError.message("请输入有效的 http 或 https 规则链接。")
+        if trimmed.hasPrefix("https://cdn.jsdelivr.net/gh/") {
+            let suffix = String(trimmed.dropFirst("https://cdn.jsdelivr.net/gh/".count))
+            return [
+                "https://fastly.jsdelivr.net/gh/\(suffix)",
+                "https://testingcf.jsdelivr.net/gh/\(suffix)"
+            ]
         }
+        if trimmed.hasPrefix("https://ruleset-mirror.skk.moe/") {
+            let suffix = String(trimmed.dropFirst("https://ruleset-mirror.skk.moe/".count))
+            return ["https://ruleset.skk.moe/\(suffix)"]
+        }
+        return []
+    }
 
+    private static func downloadBounded(url: URL) async throws -> Data {
         var request = URLRequest(url: url)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         // Bounded streaming: the byte limit is enforced while the body arrives, so an
         // oversized or endless response can never be fully buffered first.
-        let data: Data = try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             BoundedRuleDownload(limit: maxBytes) { continuation.resume(with: $0) }.start(request: request)
+        }
+    }
+
+    static func fetchAndParse(urlString: String) async throws -> ParsedRuleSet {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let primaryURL = URL(string: trimmed),
+              let scheme = primaryURL.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            throw WARPError.message("请输入有效的 http 或 https 规则链接。")
+        }
+
+        let candidates = [primaryURL] + fallbackURLs(for: trimmed).compactMap { URL(string: $0) }
+        var downloaded: Data?
+        var lastError: Error?
+        for candidate in candidates {
+            do {
+                downloaded = try await downloadBounded(url: candidate)
+                break
+            } catch {
+                lastError = error
+            }
+        }
+        guard let data = downloaded else {
+            throw lastError ?? WARPError.message("规则下载失败。")
         }
 
         if hasMMDBMarker(data) {

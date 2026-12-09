@@ -236,6 +236,7 @@ struct SettingsView: View {
         }
         .id(model.settings.language)
         .disabled(model.switching || model.measuring || model.disconnectingForOptimization)
+        .scrollIndicators(.hidden)
         .navigationTitle(t("设置"))
         .navigationBarTitleDisplayMode(.inline)
         .task(id: exportKey) { exportCopied = false; refreshExportCount() }
@@ -385,6 +386,7 @@ struct SettingsSelectionList<Value: Hashable>: View {
                 .buttonStyle(.plain)
             }
         }
+        .scrollIndicators(.hidden)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }

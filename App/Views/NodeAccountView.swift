@@ -326,6 +326,7 @@ struct NodeAccountView: View {
             .padding(.bottom, 28)
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .scrollIndicators(.hidden)
         .navigationTitle(t("节点账号"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -477,6 +478,7 @@ private struct ManualCredentialSheet: View {
                     }
                 }
             }
+            .scrollIndicators(.hidden)
             .navigationTitle(t("手动导入凭证"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -585,6 +587,7 @@ struct ResolverSettingsView: View {
                 Text(t("每行填写一个，最多 8 个；规则分流与全局模式都会生效。"))
             }
         }
+        .scrollIndicators(.hidden)
         .navigationTitle(t("解析服务器"))
         .navigationBarTitleDisplayMode(.inline)
     }

@@ -1,6 +1,7 @@
 import Darwin
 import DSVPNL3
 import Foundation
+import Network
 import NetworkExtension
 import os
 
@@ -14,6 +15,20 @@ final class NativeL3Tunnel: @unchecked Sendable {
         let packetsToSystem: UInt64
     }
 
+    struct HealthSnapshot: Equatable {
+        let rxPackets: UInt64
+        let txPackets: UInt64
+        let lastRxUptime: TimeInterval
+        let lastTxUptime: TimeInterval
+        let isRecentlyActive: Bool
+    }
+
+    enum PowerState: String {
+        case active
+        case idle
+        case sleeping
+    }
+
     private struct RXQueueState {
         var batches: [[Data]] = []
         var scheduled = false
@@ -21,11 +36,14 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
     weak var provider: NEPacketTunnelProvider?
     let queue = DispatchQueue(label: "com.DSVPN.l3.engine", qos: .userInitiated)
-    let statsLock = OSAllocatedUnfairLock(initialState: (rx: UInt64(0), tx: UInt64(0), pIn: UInt64(0), pOut: UInt64(0)))
+    let statsLock = OSAllocatedUnfairLock(initialState: (rx: UInt64(0), tx: UInt64(0), pIn: UInt64(0), pOut: UInt64(0), lastRx: TimeInterval(0), lastTx: TimeInterval(0)))
 
     var handle: OpaquePointer?
     var udpSession: NWUDPSession?
     private var timer: DispatchSourceTimer?
+    private var powerState: PowerState = .active
+    private var lastPacketActivityUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    var currentMTU: UInt16 = 1280
     var running = false
     private var readingFromFlow = false
     private var currentKind: WARPProtocol = .wg
@@ -60,12 +78,19 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     final class DirectTCPFlow {
+        enum Transport {
+            case nwTCP(NWTCPConnection)
+            case nwConn(NWConnection)
+        }
+
         let flowID: UInt64
         let tupleKey: String
-        let connection: NWTCPConnection
+        let transport: Transport
         var pendingWrite = Data()
+        var pendingToApp = Data()
         var writing = false
         var reading = false
+        var isRemoteReady = false
         var eofFromApp = false
         var eofFromServer = false
         var lastActive: TimeInterval
@@ -73,22 +98,48 @@ final class NativeL3Tunnel: @unchecked Sendable {
         init(flowID: UInt64, tupleKey: String, connection: NWTCPConnection, now: TimeInterval) {
             self.flowID = flowID
             self.tupleKey = tupleKey
-            self.connection = connection
+            self.transport = .nwTCP(connection)
+            self.isRemoteReady = true
             self.lastActive = now
+        }
+
+        init(flowID: UInt64, tupleKey: String, transport: Transport, now: TimeInterval) {
+            self.flowID = flowID
+            self.tupleKey = tupleKey
+            self.transport = transport
+            self.isRemoteReady = {
+                if case .nwTCP = transport { return true }
+                return false
+            }()
+            self.lastActive = now
+        }
+
+        func cancel() {
+            switch transport {
+            case .nwTCP(let c): c.cancel()
+            case .nwConn(let c): c.cancel()
+            }
+        }
+
+        func writeClose() {
+            switch transport {
+            case .nwTCP(let c): c.writeClose()
+            case .nwConn(let c): c.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+            }
         }
     }
 
     var l4Stack: OpaquePointer?
     var directTCPFlows: [UInt64: DirectTCPFlow] = [:]
     var directTCPTuples: [String: UInt64] = [:]
-    var l4Scratch = [UInt8](repeating: 0, count: 16_384)
+    var l4Scratch = [UInt8](repeating: 0, count: 65_536)
     var directDNSSession: NWUDPSession?
     var pendingDirectDNS: [DirectDNSKey: (request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
     var directDNSCache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var proxyDNSCache: [String: (ip: UInt32, expiresAt: TimeInterval)] = [:]
     var inFlightProxyDNS: [UInt16: (qname: String, srcPort: UInt16, sentAt: TimeInterval)] = [:]
     var pendingProxyDNAT: [String: [PendingDNATPacket]] = [:]
-    var proxyRevDNAT: [ReverseDNATKey: UInt32] = [:]
+    var proxyRevDNAT: [ReverseDNATKey: (fakeIP: UInt32, lastUsed: TimeInterval)] = [:]
     var nextProxyDNSTxID: UInt16 = 1
     var nextProxyDNSPort: UInt16 = 45000
     var sniCheckedFlows = Set<String>()
@@ -123,21 +174,23 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var doubleHopTuples: [String: UInt64] = [:]
     var proxyDNSv6Cache: [String: (ip: Data, expiresAt: TimeInterval)] = [:]
     var pendingProxyDNATv6: [String: [PendingDNATv6Packet]] = [:]
-    var proxyRevDNATv6: [ReverseDNATv6Key: Data] = [:]
+    var proxyRevDNATv6: [ReverseDNATv6Key: (fakeIPv6: Data, lastUsed: TimeInterval)] = [:]
     var inFlightProxyDoHv6 = Set<String>()
     // Scheme B: user-space UDP NAT for domestic non-DNS UDP (QUIC/gaming/STUN).
     // All accesses happen on `queue`, so no extra lock is required.
     var directUDPSessions: [String: NWUDPSession] = [:]   // key: "srcIP:srcPort:dstIP:dstPort"
     var directUDPMeta: [String: (request: Data, ihl: Int, lastActive: TimeInterval)] = [:]
     let filterLock = OSAllocatedUnfairLock<L3PacketFilterRuntime?>(initialState: nil)
-    private let hadWriteErrors = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let rxQueueLock = OSAllocatedUnfairLock<RXQueueState>(initialState: RXQueueState())
-    private let inFlightWrites = OSAllocatedUnfairLock<Int>(initialState: 0)
+    private let writeStateLock = OSAllocatedUnfairLock<(generation: UInt64, inFlight: Int, hadErrors: Bool)>(initialState: (0, 0, false))
 
     private static let writeErrorReconnectThreshold = 5
-    private static let maxPendingRXBatches = 16
-    private static let maxRXBatchesPerSlice = 2
-    private static let maxInFlightWrites = 32
+    private static let maxPendingRXBatches = 64
+    private static let maxRXBatchesPerSlice = 8
+    private static let maxInFlightWrites = 64
+    private static let activeTickIntervalMs = 250
+    private static let idleTickIntervalMs = 5_000
+    private static let idleThresholdSeconds: TimeInterval = 3.0
     static let protoV4 = NSNumber(value: AF_INET)
     static let protoV6 = NSNumber(value: AF_INET6)
     static let maxDirectUDPFlows = 128
@@ -176,6 +229,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.udpSession = session
             self.consecutiveWriteErrors = 0
             self.sentReadyHandshake = false
+            self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
+            self.powerState = .active
             self.running = true
             self.attachSessionObserversLocked(session)
             self.attachUDPReadHandler(session)
@@ -215,6 +270,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.udpSession = nextSession
             self.consecutiveWriteErrors = 0
             self.sentReadyHandshake = false
+            self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
+            self.setPowerStateLocked(.active)
             self.running = true
             self.attachSessionObserversLocked(nextSession)
             self.attachUDPReadHandler(nextSession)
@@ -261,16 +318,23 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
     func makeFilter(_ policy: ProviderRoutingPolicy, preferences: UserSettings = UserSettings()) -> L3PacketFilterRuntime {
         let blockExternal = preferences.privacyMode != .off
+        let allowedDNS = Set(preferences.customIPv4DNSServers().compactMap { Self.parseIPv4($0) })
         switch policy {
         case .global:
-            return L3PacketFilterRuntime(compiled: .globalPassThrough(), isGlobalMode: true, useFakeIP: false, blockExternalDNS: blockExternal)
+            return L3PacketFilterRuntime(compiled: .globalPassThrough(), isGlobalMode: true, useFakeIP: false, blockExternalDNS: blockExternal, allowedPlainDNSIPs: allowedDNS)
         case .split(let index):
-            return L3PacketFilterRuntime(index: index, useFakeIP: true, useIPv6FakeIP: preferences.addressFamily == .ipv6, blockExternalDNS: blockExternal)
+            return L3PacketFilterRuntime(index: index, useFakeIP: true, useIPv6FakeIP: preferences.addressFamily == .ipv6, blockExternalDNS: blockExternal, allowedPlainDNSIPs: allowedDNS)
         }
     }
 
     // Drain packet batches on their own queue before changing generation. Do not inherit
     // DNS answers, policy decisions or outstanding direct sockets from the old ruleset.
+    func configureMTU(_ mtu: Int) {
+        queue.sync {
+            currentMTU = UInt16(max(1280, min(1500, mtu)))
+        }
+    }
+
     func installFilter(_ filter: L3PacketFilterRuntime) {
         queue.sync {
             resetDirectDNSSessionLocked()
@@ -278,7 +342,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             resetDirectTCPFlowsLocked()
             resetProxyDNATLocked()
             if filter.useFakeIP && l4Stack == nil {
-                l4Stack = dsvpn_l4_new(1280)
+                l4Stack = dsvpn_l4_new(currentMTU)
             } else if !filter.useFakeIP, let st = l4Stack {
                 dsvpn_l4_free(st)
                 l4Stack = nil
@@ -318,10 +382,39 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
 
+    /// Suspends periodic timers and tears down idle DoT session while the device is asleep.
+    func enterSleep() {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            self.setPowerStateLocked(.sleeping)
+            if let session = self.inTunnelDoTSession,
+               session.queuedQueries.isEmpty && session.inFlightByTxID.isEmpty {
+                self.teardownPersistentDoTSessionLocked(fallbackPending: false)
+            }
+        }
+    }
+
+    /// Resumes active timer cadence, clears low-memory downshift, and rebuilds UDP session on wake.
+    func exitSleepAndWake(reason: String = "wake") {
+        queue.async { [weak self] in
+            guard let self, self.running else { return }
+            if let st = self.l4Stack { dsvpn_l4_set_low_memory(st, 0) }
+            if let st = self.inTunnelStack { dsvpn_l4_set_low_memory(st, 0) }
+            self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
+            self.setPowerStateLocked(.active)
+            self.reconnectUDPLocked(reason: reason)
+        }
+    }
+
     /// Rebuilds the underlying NWUDPSession and BoringTun session after device sleep/wake or network path changes.
     func reconnectForWake(reason: String = "wake") {
         queue.async { [weak self] in
-            self?.reconnectUDPLocked(reason: reason)
+            guard let self else { return }
+            self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
+            if self.powerState != .active {
+                self.setPowerStateLocked(.active)
+            }
+            self.reconnectUDPLocked(reason: reason)
         }
     }
 
@@ -330,7 +423,11 @@ final class NativeL3Tunnel: @unchecked Sendable {
             $0.batches.removeAll(keepingCapacity: true)
             $0.scheduled = false
         }
-        inFlightWrites.withLock { $0 = 0 }
+        writeStateLock.withLock { st in
+            st.generation &+= 1
+            st.inFlight = 0
+            st.hadErrors = false
+        }
     }
 
     private func attachSessionObserversLocked(_ session: NWUDPSession) {
@@ -412,6 +509,20 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
     }
 
+    func healthSnapshot() -> HealthSnapshot {
+        let now = ProcessInfo.processInfo.systemUptime
+        return statsLock.withLock { st in
+            let lastAny = max(st.lastRx, st.lastTx)
+            return HealthSnapshot(
+                rxPackets: st.pOut,
+                txPackets: st.pIn,
+                lastRxUptime: st.lastRx,
+                lastTxUptime: st.lastTx,
+                isRecentlyActive: lastAny > 0 && (now - lastAny) < 10.0
+            )
+        }
+    }
+
     // MARK: - Construction
 
     private func makeHandle(account: WARPAccount) throws -> OpaquePointer {
@@ -472,13 +583,38 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
     }
 
+    private func markActivityLocked() {
+        lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
+        if powerState == .idle {
+            setPowerStateLocked(.active)
+        }
+    }
+
+    private func setPowerStateLocked(_ next: PowerState) {
+        if next == powerState && (next == .sleeping || timer != nil) { return }
+        powerState = next
+        if next == .sleeping {
+            timer?.cancel()
+            timer = nil
+            return
+        }
+        startTimerLocked()
+    }
+
     private func startTimerLocked() {
         timer?.cancel()
+        guard powerState != .sleeping else {
+            timer = nil
+            return
+        }
+        let intervalMs = powerState == .active ? Self.activeTickIntervalMs : Self.idleTickIntervalMs
+        let leewayMs = powerState == .active ? 50 : 1_000
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
+        t.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
         t.setEventHandler { [weak self] in
             autoreleasepool {
-                guard let self, self.running, let handle = self.handle, let session = self.udpSession else { return }
+                guard let self, self.running, self.powerState != .sleeping,
+                      let handle = self.handle, let session = self.udpSession else { return }
                 let cap = self.scratchOut.count
                 var controlPackets: [Data] = []
                 for _ in 0..<8 {
@@ -498,17 +634,30 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     self.flushExpiredDirectDNSLocked(handle: handle, session: session)
                 }
                 self.flushExpiredDirectUDPFlowsLocked()
-                if !self.directTCPFlows.isEmpty {
+                if !self.directTCPFlows.isEmpty || !self.doubleHopFlows.isEmpty {
                     self.pollL4AndPumpLocked()
                     self.flushExpiredDirectTCPFlowsLocked()
                 }
                 if !self.pendingProxyDNAT.isEmpty || !self.inFlightProxyDNS.isEmpty {
                     self.flushExpiredProxyDNATLocked()
-        if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
-            var toNet: [Data] = []
-            self.pumpInTunnelStackLocked(handle: handle, outgoing: &toNet)
-            if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
-        }
+                }
+                if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
+                    var toNet: [Data] = []
+                    self.pumpInTunnelStackLocked(handle: handle, outgoing: &toNet)
+                    if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
+                }
+                // Downshift to 5s idle cadence when no active L4/UDP/DNS flows and no recent packet I/O.
+                if self.powerState == .active,
+                   self.directTCPFlows.isEmpty,
+                   self.doubleHopFlows.isEmpty,
+                   self.directUDPSessions.isEmpty,
+                   self.pendingDirectDNS.isEmpty,
+                   self.pendingProxyDNAT.isEmpty,
+                   self.inFlightProxyDNS.isEmpty {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - self.lastPacketActivityUptime >= Self.idleThresholdSeconds {
+                        self.setPowerStateLocked(.idle)
+                    }
                 }
             }
         }
@@ -576,6 +725,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 if self.exitProxyEnabled, self.exitProxyBlockQuicUDP, self.isQuicUDP443Packet(packet) {
                                     continue
                                 }
+                                // Double-hop IPv6 anti-leak: block raw IPv6 TCP from bypassing the IPv4 SOCKS5 exit proxy.
+                                if self.exitProxyEnabled, packet.count >= 40, (packet[0] >> 4) == 6, packet[6] == 6 {
+                                    continue
+                                }
                                 if self.exitProxyEnabled, packet.count >= 40, (packet[0] >> 4) == 4, packet[9] == 6 {
                                     let ihl = Int(packet[0] & 0x0F) * 4
                                     if ihl >= 20, packet.count >= ihl + 20 {
@@ -623,6 +776,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 ) else { continue }
                                 wirePacket = rewritten
                             case .proxyFakeIPv6(let qname, let fakeIPv6, let proto, let srcPort, let dstPort, let origPacket):
+                                if self.exitProxyEnabled, proto == 6 {
+                                    continue
+                                }
                                 if proto == 17, dstPort == 443, self.exitProxyEnabled, self.exitProxyBlockQuicUDP {
                                     continue
                                 }
@@ -654,11 +810,16 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     if !localReplies.isEmpty, let provider = self.provider {
                         provider.packetFlow.writePackets(localReplies, withProtocols: localProtocols)
                     }
+                    if !packets.isEmpty {
+                        self.markActivityLocked()
+                    }
                     if txBytes > 0 {
                         let pktCount = UInt64(packets.count)
+                        let nowUptime = ProcessInfo.processInfo.systemUptime
                         self.statsLock.withLock {
                             $0.tx &+= txBytes
                             $0.pIn &+= pktCount
+                            $0.lastTx = nowUptime
                         }
                     }
                     if !outgoing.isEmpty {
@@ -804,10 +965,13 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 self.sendNetworkDatagrams(toNetwork, via: session)
             }
             if !toTunnelPackets.isEmpty {
+                self.markActivityLocked()
                 let pktCount = UInt64(toTunnelPackets.count)
+                let nowUptime = ProcessInfo.processInfo.systemUptime
                 self.statsLock.withLock {
                     $0.rx &+= rxBytes
                     $0.pOut &+= pktCount
+                    $0.lastRx = nowUptime
                 }
                 provider.packetFlow.writePackets(toTunnelPackets, withProtocols: toTunnelProtocols)
             }
@@ -829,14 +993,15 @@ final class NativeL3Tunnel: @unchecked Sendable {
             guard let first = pkt.first else { return false }
             return first == 1 || first == 2 || first == 3
         }
-        let allowed: Bool = inFlightWrites.withLock { count in
-            if !containsControl && count >= Self.maxInFlightWrites {
-                return false
+        let writeTicket: (allowed: Bool, generation: UInt64) = writeStateLock.withLock { st in
+            if !containsControl && st.inFlight >= Self.maxInFlightWrites {
+                return (false, st.generation)
             }
-            count += 1
-            return true
+            st.inFlight += 1
+            return (true, st.generation)
         }
-        guard allowed else { return }
+        guard writeTicket.allowed else { return }
+        let gen = writeTicket.generation
 
         let payload: [Data]
         if currentKind != .awg {
@@ -859,24 +1024,33 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
         session.writeMultipleDatagrams(payload) { [weak self] error in
             guard let self else { return }
-            self.inFlightWrites.withLock { count in
-                if count > 0 { count -= 1 }
+            let outcome: (isCurrent: Bool, shouldClearErrors: Bool) = self.writeStateLock.withLock { st in
+                guard st.generation == gen else { return (false, false) }
+                if st.inFlight > 0 { st.inFlight -= 1 }
+                if error != nil {
+                    st.hadErrors = true
+                    return (true, false)
+                }
+                if st.hadErrors {
+                    st.hadErrors = false
+                    return (true, true)
+                }
+                return (true, false)
             }
+            guard outcome.isCurrent else { return }
             if let error {
-                self.hadWriteErrors.withLock { $0 = true }
                 self.queue.async {
                     guard self.running, self.udpSession === session else { return }
                     self.consecutiveWriteErrors += 1
                     if self.consecutiveWriteErrors >= Self.writeErrorReconnectThreshold {
                         let count = self.consecutiveWriteErrors
                         self.consecutiveWriteErrors = 0
-                        self.hadWriteErrors.withLock { $0 = false }
+                        self.writeStateLock.withLock { if $0.generation == gen { $0.hadErrors = false } }
                         Diagnostics.record("native L3 UDP write failed \(count)x: \(error.localizedDescription), reconnecting", process: "tunnel")
                         self.reconnectUDPLocked(reason: "udp-write-error")
                     }
                 }
-            } else if self.hadWriteErrors.withLock({ $0 }) {
-                self.hadWriteErrors.withLock { $0 = false }
+            } else if outcome.shouldClearErrors {
                 self.queue.async {
                     guard self.running, self.udpSession === session else { return }
                     self.consecutiveWriteErrors = 0

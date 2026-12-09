@@ -20,8 +20,12 @@ final class VPNModel {
     var splitRuleIssue: String?
     var publishedSplitRevision: String?
     var splitPublishTask: Task<String?, Never>?
-    @ObservationIgnored private var splitPublishID = UUID()
+    @ObservationIgnored var splitRefreshTask: Task<String, Never>?
+    @ObservationIgnored var splitPublishID = UUID()
     static let pendingSplitKey = "split-index-needs-publication-v1"
+    var needsInitialSplitRuleSync: Bool {
+        settings.routing.mode == .split && splitRuleConfig.finalAction == .direct && splitRuleConfig.enabledRuleCount == 0
+    }
     var splitStatusText: String {
         if compilingSplitRules || updatingSplitRules { return "正在同步规则…" }
         if splitRuleIssue != nil { return "分流更新未完成" }
@@ -32,8 +36,8 @@ final class VPNModel {
         return "分流索引已就绪"
     }
     @ObservationIgnored private var routingJob: (region: RoutingRegion, id: UUID, task: Task<Void, Never>)?
-    @ObservationIgnored private var routingSyncPending = false
-    @ObservationIgnored private var routingSyncTask: Task<Void, Never>?
+    @ObservationIgnored var routingSyncPending = false
+    @ObservationIgnored var routingSyncTask: Task<Void, Never>?
     var progress = PreparationProgress.initial
     var optimizationCompletedAt: Date?
     var completedOptimizationStage: PreparationProgress?
@@ -45,8 +49,8 @@ final class VPNModel {
     var measuring = false
     var testingNodeIDs = Set<String>()
     var verifiedRuntime: ActiveTunnelState?
-    @ObservationIgnored private var connectionTask: Task<Void, Never>?
-    @ObservationIgnored private var stoppingConnection = false
+    @ObservationIgnored var connectionTask: Task<Void, Never>?
+    @ObservationIgnored var stoppingConnection = false
     var measurements: [String: NodeMeasurement] = [:]
     var connectionLocation: ConnectionLocation?
     var connectionLatency: Int?
@@ -72,18 +76,20 @@ final class VPNModel {
         let probeResult: ProbeResult?
         let measurement: NodeMeasurement?
     }
-    @ObservationIgnored private var pendingRefreshBenchmark: RefreshBenchmark?
+    @ObservationIgnored var pendingRefreshBenchmark: RefreshBenchmark?
     @ObservationIgnored private var trafficPollTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
-    @ObservationIgnored private var currentPhysicalInterface: String?
+    @ObservationIgnored var currentPhysicalInterface: String?
     var preparingApp = false
     var hasLoadedVPNStatus = false
     var authorizingVPN = false
+    var connectSuccessFeedbackCount = 0
+    @ObservationIgnored var userInitiatedConnectPending = false
     @ObservationIgnored private let networkAccessPrimer = NetworkAccessPrimer()
-    @ObservationIgnored private let watchdog = TunnelWatchdog()
-    @ObservationIgnored private var autoProtocolAttempted: Set<WARPProtocol> = []
-    @ObservationIgnored private var measurementTask: Task<Void, Never>?
-    @ObservationIgnored private var measurementOrigin: CachedNodeChoice?
+    @ObservationIgnored let watchdog = TunnelWatchdog()
+    @ObservationIgnored var autoProtocolAttempted: Set<WARPProtocol> = []
+    @ObservationIgnored var measurementTask: Task<Void, Never>?
+    @ObservationIgnored var measurementOrigin: CachedNodeChoice?
     var displaySelected: WARPEndpoint { measurementOrigin?.endpoint ?? selected }
     var displayAutomatic: Bool { measurementOrigin?.automatic ?? automaticSelection }
     var selectionUnavailable: Bool { switching || scanning || measuring || disconnectingForOptimization || active && !connected }
@@ -103,10 +109,10 @@ final class VPNModel {
         }
         return cache.isValid(for: account, now: Date(), family: addressFamily, settings: cacheValidationSettings)
     }
-    @ObservationIgnored private var runningSettings: UserSettings?
-    @ObservationIgnored private var runtimeState: ActiveTunnelState?
-    @ObservationIgnored private var switchingTask: Task<Void, Never>?
-    @ObservationIgnored private var verificationID = UUID()
+    @ObservationIgnored var runningSettings: UserSettings?
+    @ObservationIgnored var runtimeState: ActiveTunnelState?
+    @ObservationIgnored var switchingTask: Task<Void, Never>?
+    @ObservationIgnored var verificationID = UUID()
     var effectiveSettings: UserSettings { (active ? runningSettings ?? settings : settings).connectionSettings }
     var cacheValidationSettings: UserSettings { effectiveSettings.withCachePolicy(from: settings) }
     var addressFamily: IPAddressFamily { effectiveSettings.addressFamily }
@@ -121,22 +127,22 @@ final class VPNModel {
     var trace = ""
     var errorMessage: String?
     var cache: NodeCache?
-    @ObservationIgnored private var manager: NETunnelProviderManager?
+    @ObservationIgnored var manager: NETunnelProviderManager?
     var personalAccount: WARPAccount? = KeychainAccountStore(slot: .personal).loadSafe(.awg)
     var accounts: KeychainAccountStore { KeychainAccountStore.forSettings(effectiveSettings) }
-    @ObservationIgnored private let personalAccounts = KeychainAccountStore(slot: .personal)
-    @ObservationIgnored private let caches = NodeCacheStore()
-    @ObservationIgnored private let checkpoints = OptimizationCheckpointStore()
-    @ObservationIgnored private var preparationTask: Task<Void, Never>?
-    @ObservationIgnored private var restartOptimizationAfterDisconnect = false
-    @ObservationIgnored private var generation = UUID()
-    @ObservationIgnored private var pendingAutoConnect: UUID?
-    @ObservationIgnored private var taskKind: WARPProtocol?
-    @ObservationIgnored private var taskFamily: IPAddressFamily?
-    @ObservationIgnored private var taskPreference: UserSettings.ProtocolPreference?
+    @ObservationIgnored let personalAccounts = KeychainAccountStore(slot: .personal)
+    @ObservationIgnored let caches = NodeCacheStore()
+    @ObservationIgnored let checkpoints = OptimizationCheckpointStore()
+    @ObservationIgnored var preparationTask: Task<Void, Never>?
+    @ObservationIgnored var restartOptimizationAfterDisconnect = false
+    @ObservationIgnored var generation = UUID()
+    @ObservationIgnored var pendingAutoConnect: UUID?
+    @ObservationIgnored var taskKind: WARPProtocol?
+    @ObservationIgnored var taskFamily: IPAddressFamily?
+    @ObservationIgnored var taskPreference: UserSettings.ProtocolPreference?
     @ObservationIgnored private var observer: NSObjectProtocol?
-    @ObservationIgnored private var diagnosticsReportTask: Task<String, Never>?
-    @ObservationIgnored private let offlineSettingsRoot: URL? = {
+    @ObservationIgnored var diagnosticsReportTask: Task<String, Never>?
+    @ObservationIgnored let offlineSettingsRoot: URL? = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--test-offline-ui") {
             return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -149,10 +155,10 @@ final class VPNModel {
     #if DEBUG
     @ObservationIgnored private var testBackgroundDeadline: Task<Void, Never>?
     #endif
-    @ObservationIgnored private var initialized = false
-    @ObservationIgnored private var foreground = true
-    @ObservationIgnored private var taskFingerprint: String?
-    @ObservationIgnored private var taskCacheLifetime: TimeInterval?
+    @ObservationIgnored var initialized = false
+    @ObservationIgnored var foreground = true
+    @ObservationIgnored var taskFingerprint: String?
+    @ObservationIgnored var taskCacheLifetime: TimeInterval?
 
     var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
     var systemConnected: Bool { status == .connected }
@@ -190,6 +196,7 @@ final class VPNModel {
     }
     var statusLabel: String {
         if switching { return "正在切换" }
+        if systemConnected && !connected && !authorizingVPN { return "正在验证" }
         switch displayedVPNStatus {
         case .connected: return "已连接"
         case .connecting: return "正在连接"
@@ -318,13 +325,11 @@ final class VPNModel {
         let accountModeChanged = old.accountMode != value.accountMode
         guard !active || !accountModeChanged else { throw WARPError.message("请先断开 VPN 连接后再切换节点账号。") }
         guard !active || connected || !protocolChanged else { throw WARPError.message("连接状态正在变化，请稍后切换协议。") }
-        if regionChanged { try routingStore.retire(region: old.routing.region) }
         try value.save(root: offlineSettingsRoot)
         settings = value
         if old.routing != value.routing {
             if regionChanged {
                 routingJob?.task.cancel()
-                if offlineSettingsRoot == nil { UserDefaults.standard.removeObject(forKey: routingCheckKey(old.routing.region)) }
             }
             scheduleRoutingSync()
         }

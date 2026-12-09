@@ -1,3 +1,4 @@
+import DSVPNL3
 import Foundation
 import os
 
@@ -39,6 +40,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var directIPSet: [UInt32] = []
         var directIPCandidateHits: [UInt32: Int] = [:]
         var directIPVersion: UInt64 = 0
+        // O(1) per-FakeIP policy decision caches (safe because `index` is immutable per runtime instance).
+        var fakeIPv4DecisionCache: [UInt32: (action: RuleAction, detail: String)] = [:]
+        var fakeIPv6DecisionCache: [Data: (action: RuleAction, detail: String)] = [:]
     }
 
     let finalAction: RuleAction
@@ -46,6 +50,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     let useFakeIP: Bool
     let useIPv6FakeIP: Bool
     let blockExternalDNS: Bool
+    let allowedPlainDNSIPs: Set<UInt32>
     let fakeIPPool = FakeIPPool()
     let fakeIPv6Pool = FakeIPv6Pool()
     private let index: SplitRuleIndex?
@@ -55,17 +60,18 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let maxDirectIPSet = 235
     private let directIPEvictHits = 3
 
-    init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false) {
+    init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = []) {
         self.index = index
         self.finalAction = index.finalAction
         self.isGlobalMode = isGlobalMode
         self.useFakeIP = useFakeIP && !isGlobalMode
         self.useIPv6FakeIP = useIPv6FakeIP && useFakeIP && !isGlobalMode
         self.blockExternalDNS = blockExternalDNS
+        self.allowedPlainDNSIPs = allowedPlainDNSIPs
     }
 
     /// Compatibility for small in-memory callers. Production split mode opens the file mapping.
-    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false) {
+    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = []) {
         let loaded = isGlobalMode ? nil : (try? SplitRuleIndex(data: SplitRuleIndex.encode(compiled)))
         self.index = loaded
         self.finalAction = isGlobalMode ? .proxy : (loaded?.finalAction ?? .reject)
@@ -73,6 +79,45 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.useFakeIP = useFakeIP && !isGlobalMode
         self.useIPv6FakeIP = useIPv6FakeIP && useFakeIP && !isGlobalMode
         self.blockExternalDNS = blockExternalDNS
+        self.allowedPlainDNSIPs = allowedPlainDNSIPs
+    }
+
+    private func cacheFakeIPv4Decision(_ fakeIP: UInt32, action: RuleAction, detail: String) {
+        stateLock.withLock { st in
+            if st.fakeIPv4DecisionCache.count >= 4096 {
+                st.fakeIPv4DecisionCache.removeAll(keepingCapacity: true)
+            }
+            st.fakeIPv4DecisionCache[fakeIP] = (action, detail)
+        }
+    }
+
+    private func cachedOrEvaluateFakeIPv4(_ fakeIP: UInt32, qname: String, index: SplitRuleIndex) -> (action: RuleAction, detail: String) {
+        if let hit = stateLock.withLock({ $0.fakeIPv4DecisionCache[fakeIP] }) {
+            return hit
+        }
+        let match = index.domainMatch(qname) ?? ((qname == "cn" || qname.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+        let decision = (action: match?.action ?? finalAction, detail: match?.kind ?? "FINAL")
+        cacheFakeIPv4Decision(fakeIP, action: decision.action, detail: decision.detail)
+        return decision
+    }
+
+    private func cacheFakeIPv6Decision(_ fakeIPv6: Data, action: RuleAction, detail: String) {
+        stateLock.withLock { st in
+            if st.fakeIPv6DecisionCache.count >= 4096 {
+                st.fakeIPv6DecisionCache.removeAll(keepingCapacity: true)
+            }
+            st.fakeIPv6DecisionCache[fakeIPv6] = (action, detail)
+        }
+    }
+
+    private func cachedOrEvaluateFakeIPv6(_ fakeIPv6: Data, qname: String) -> (action: RuleAction, detail: String) {
+        if let hit = stateLock.withLock({ $0.fakeIPv6DecisionCache[fakeIPv6] }) {
+            return hit
+        }
+        let match = index?.domainMatch(qname) ?? ((qname == "cn" || qname.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+        let decision = (action: match?.action ?? finalAction, detail: match?.kind ?? "FINAL")
+        cacheFakeIPv6Decision(fakeIPv6, action: decision.action, detail: decision.detail)
+        return decision
     }
 
     func matchDomainForSNI(_ host: String) -> (action: RuleAction, kind: String)? {
@@ -182,6 +227,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 freed += st.recentDirectDNS.count
                 st.recentDirectDNS.removeAll(keepingCapacity: false)
             }
+            if !st.fakeIPv4DecisionCache.isEmpty {
+                freed += st.fakeIPv4DecisionCache.count
+                st.fakeIPv4DecisionCache.removeAll(keepingCapacity: false)
+            }
+            if !st.fakeIPv6DecisionCache.isEmpty {
+                freed += st.fakeIPv6DecisionCache.count
+                st.fakeIPv6DecisionCache.removeAll(keepingCapacity: false)
+            }
             return freed
         }
         return trimmedV4 + trimmedV6 + trimmedCaches
@@ -220,14 +273,24 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if !isGlobalMode, packet[6] == 17, packet.count >= 60,
                packet[42] == 0, packet[43] == 53,
                let (q, qtype) = Self.extractDNSQuery(packet: packet, dnsOffset: 48) {
-                if let match = index?.domainMatch(q), match.action == .reject {
-                    recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: match.kind, txDelta: UInt64(packet.count), note: "明文 DNS 已拦截 (IPv6)")
+                let match = index?.domainMatch(q) ?? ((q == "cn" || q.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+                let effective = match?.action ?? finalAction
+                let detail = match?.kind ?? "FINAL"
+                if effective == .reject {
+                    recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: detail, txDelta: UInt64(packet.count), note: "明文 DNS 已拦截 (IPv6)")
                     if let reply = Self.buildIPv6NXDomainResponse(request: packet) { return .localReply(reply, AF_INET6) }
                     return .drop
                 }
                 if useFakeIP {
+                    // Kernel-bypass fast path: never allocate FakeIPv6 for direct domestic domains when finalAction == .direct,
+                    // returning NODATA so iOS connects via real domestic IP over native NIC without touching utun.
+                    if finalAction == .direct && effective == .direct {
+                        if let reply = Self.buildIPv6NoDataResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                        return .drop
+                    }
                     if useIPv6FakeIP, qtype == 28, !FakeIPPool.shouldBypassFakeIP(q) {
                         let fakeV6 = fakeIPv6Pool.allocate(domain: q)
+                        cacheFakeIPv6Decision(fakeV6, action: effective, detail: detail)
                         if let reply = Self.buildIPv6AAAAFakeIPResponse(request: packet, fakeIPv6: fakeV6) {
                             return .localReply(reply, AF_INET6)
                         }
@@ -245,9 +308,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     let nextHdr = packet[6]
                     let v6SrcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
                     let v6DstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
-                    let match = index?.domainMatch(qname) ?? ((qname == "cn" || qname.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
-                    let effective = match?.action ?? finalAction
-                    let detail = match?.kind ?? "FINAL"
+                    let cached = cachedOrEvaluateFakeIPv6(dstV6, qname: qname)
+                    let effective = cached.action
+                    let detail = cached.detail
                     switch effective {
                     case .reject:
                         recordLog(proto: nextHdr == 6 ? "TCP6" : "UDP6", host: qname, port: v6DstPort, resolvedIP: "", action: .reject, ruleDetail: detail, txDelta: UInt64(packet.count), note: "FakeIPv6 已拦截")
@@ -256,6 +319,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                         if nextHdr == 6, v6DstPort != 0, packet.count >= 60 {
                             recordLog(proto: "TCP6", host: qname, port: v6DstPort, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: UInt64(packet.count), note: "L4 IPv6 直连")
                             return .directTCPv6(host: qname, targetIPv6: dstV6, targetPort: v6DstPort, originalPacket: packet)
+                        }
+                        if nextHdr == 17, v6DstPort != 0 {
+                            recordLog(proto: "UDP6", host: qname, port: v6DstPort, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: UInt64(packet.count), note: "FakeIPv6 UDP 直连回退")
+                            return .proxyFakeIPv6(qname: qname, fakeIPv6: dstV6, proto: nextHdr, srcPort: v6SrcPort, dstPort: v6DstPort, originalPacket: packet)
                         }
                         return .drop
                     case .proxy:
@@ -272,7 +339,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let ihl = Int(packet[0] & 15) * 4
         guard packet[0] >> 4 == 4, ihl >= 20, packet.count >= ihl else { return .drop }
         let proto = packet[9], ip = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
-        let whole = packet[6] & 0x3f == 0 && packet[7] == 0
+        let whole = packet[6] & 0x1f == 0 && packet[7] == 0
         let srcPort: UInt16 = whole && (proto == 6 || proto == 17) && packet.count >= ihl+4 ? UInt16(packet[ihl]) << 8 | UInt16(packet[ihl+1]) : 0
         let port: UInt16 = whole && (proto == 6 || proto == 17) && packet.count >= ihl+4 ? UInt16(packet[ihl+2]) << 8 | UInt16(packet[ihl+3]) : 0
         let size = UInt64(packet.count)
@@ -281,14 +348,15 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         }
         if isGlobalMode {
             if blockExternalDNS, whole {
-                if proto == 17 && (port == 53 || port == 853) {
+                let isAllowedUserDNS = port == 53 && allowedPlainDNSIPs.contains(ip)
+                if !isAllowedUserDNS && proto == 17 && (port == 53 || port == 853) {
                     log(.reject, "PRIVACY-DNS", "隐私保护已拦截明文 DNS")
                     if port == 53, packet.count >= ihl + 20, let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) {
                         return .localReply(reply, AF_INET)
                     }
                     return .drop
                 }
-                if proto == 6 && (port == 53 || port == 853) {
+                if !isAllowedUserDNS && proto == 6 && (port == 53 || port == 853) {
                     log(.reject, "PRIVACY-DNS", "隐私保护已拦截外置 DNS")
                     if let rst = Self.buildTCPRstResponse(request: packet) { return .localReply(rst, AF_INET) }
                     return .drop
@@ -312,18 +380,22 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     return .directDNS(qname: q, originalPacket: packet, ihl: ihl)
                 }
                 let match = index.domainMatch(q) ?? ((q == "cn" || q.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
-                if let match, match.action == .reject {
-                    recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: match.kind, txDelta: size, note: "DNS 已拦截")
+                let effective = match?.action ?? finalAction
+                let detail = match?.kind ?? "FINAL"
+                if effective == .reject {
+                    recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: detail, txDelta: size, note: "DNS 已拦截")
                     if let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) { return .localReply(reply, AF_INET) }
                     return .drop
                 }
-                if match == nil && finalAction == .reject {
-                    recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: "FINAL", txDelta: size, note: "FINAL 已拦截")
-                    if let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) { return .localReply(reply, AF_INET) }
-                    return .drop
+                // Kernel-bypass fast path: when finalAction == .direct, resolve direct domains via domestic DNS
+                // returning real IPs so all domestic flows bypass utun/PacketTunnel at the iOS kernel layer.
+                if finalAction == .direct && effective == .direct {
+                    recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: size, note: "直连真实 IP 解析")
+                    return .directDNS(qname: q, originalPacket: packet, ihl: ihl)
                 }
                 if qtype == 1 {
                     let fakeIP = fakeIPPool.allocate(domain: q)
+                    cacheFakeIPv4Decision(fakeIP, action: effective, detail: detail)
                     if let reply = Self.buildFakeIPAResponse(request: packet, ihl: ihl, fakeIP: fakeIP) {
                         return .localReply(reply, AF_INET)
                     }
@@ -331,6 +403,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 }
                 if qtype == 28, useIPv6FakeIP {
                     let fakeV6 = fakeIPv6Pool.allocate(domain: q)
+                    cacheFakeIPv6Decision(fakeV6, action: effective, detail: detail)
                     if let reply = Self.buildFakeIPv4AAAAResponse(request: packet, ihl: ihl, fakeIPv6: fakeV6) {
                         return .localReply(reply, AF_INET)
                     }
@@ -349,9 +422,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     }
                     return .drop
                 }
-                let match = index.domainMatch(qname) ?? ((qname == "cn" || qname.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
-                let effective = match?.action ?? finalAction
-                let detail = match?.kind ?? "FINAL"
+                let cached = cachedOrEvaluateFakeIPv4(ip, qname: qname, index: index)
+                let effective = cached.action
+                let detail = cached.detail
                 switch effective {
                 case .reject:
                     log(.reject, detail, "FakeIP 已拦截", hostOverride: qname)

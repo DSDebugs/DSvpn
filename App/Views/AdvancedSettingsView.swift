@@ -326,6 +326,40 @@ struct AdvancedSettingsView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
+
+                        hairlineDivider
+
+                        // Row 4: 断网自动重连 (iOS On-Demand)
+                        HStack(spacing: 13) {
+                            RefinedIconBadge(
+                                systemName: "bolt.shield.fill",
+                                topColor: Color(red: 0.20, green: 0.78, blue: 0.45),
+                                bottomColor: Color(red: 0.10, green: 0.60, blue: 0.36)
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(t("断网自动重连"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Text(t("切网或系统回收后自动重连，无需打开应用"))
+                                    .font(.caption)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(2)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle("", isOn: Binding(
+                                get: { model.settings.onDemandEnabled },
+                                set: { enabled in
+                                    var value = model.settings
+                                    value.onDemandEnabled = enabled
+                                    apply(value)
+                                }
+                            ))
+                            .labelsHidden()
+                            .tint(DSTheme.sapphire)
+                            .accessibilityIdentifier("onDemandToggle")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 13)
                     }
                     .background(cardSurface)
                 }
@@ -334,6 +368,7 @@ struct AdvancedSettingsView: View {
             .padding(.top, 14)
             .padding(.bottom, 28)
         }
+        .scrollIndicators(.hidden)
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(t("高级选项"))
         .navigationBarTitleDisplayMode(.inline)

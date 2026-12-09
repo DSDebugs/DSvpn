@@ -110,7 +110,8 @@ final class FakeIPv6Pool: @unchecked Sendable {
 
     static func isFakeIPv6(_ ip16: Data) -> Bool {
         guard ip16.count == 16 else { return false }
-        return ip16[0] == 0xFD && ip16[1] == 0x00 && ip16[2] == 0x01 && ip16[3] == 0x98 && ip16[4] == 0x00 && ip16[5] == 0x18
+        let b = ip16.startIndex
+        return ip16[b] == 0xFD && ip16[b + 1] == 0x00 && ip16[b + 2] == 0x01 && ip16[b + 3] == 0x98 && ip16[b + 4] == 0x00 && ip16[b + 5] == 0x18
     }
 
     func allocate(domain raw: String) -> Data {

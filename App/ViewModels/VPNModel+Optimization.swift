@@ -374,7 +374,7 @@ extension VPNModel {
             if let account = try? accounts.load(kind),
                let interim = try? NodeCache(account: account, results: ranked, now: Date(), family: addressFamily, settings: effectiveSettings) {
                 cache = interim
-                if automaticSelection, let best = endpoints.first { selected = best }
+                if !connected, automaticSelection, let best = endpoints.first { selected = best }
             }
         }
     }
@@ -412,7 +412,7 @@ extension VPNModel {
                     try? settings.save(root: offlineSettingsRoot)
                     if offlineSettingsRoot == nil { UserDefaults.standard.set(winner.rawValue, forKey: "selectedProtocol") }
                 }
-                if selected.kind != winner { selected = WARPEndpoint.placeholder(for: settings) }
+                if !connected, selected.kind != winner { selected = WARPEndpoint.placeholder(for: settings) }
                 cache = saved; apply(saved)
                 scanning = false; resumablePreparation = false
                 if allowOptimization {
@@ -618,7 +618,7 @@ extension VPNModel {
                 settings.tunnelProtocol = kind
                 try? settings.save(root: offlineSettingsRoot)
             }
-            if selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
+            if !connected, selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
             results[result.endpoint.id] = result
             endpoints = results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).map(\.endpoint)
             if let account = try? accounts.load(kind),

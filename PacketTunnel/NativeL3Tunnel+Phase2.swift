@@ -44,6 +44,7 @@ extension NativeL3Tunnel {
         var phase: Phase = .connecting
         var rxNegotiationBuf = Data()
         var pendingFromApp = Data()
+        var pendingToApp = Data()
         var lastActive: TimeInterval
 
         init(appFlowID: UInt64, exitFlowID: UInt64, localPort: UInt16, tupleKey: String,
@@ -77,6 +78,7 @@ extension NativeL3Tunnel {
         var tlsClient: NWConnection?
         var isTLSReady = false
         var pendingToTunnel = Data()
+        var pendingFromTunnel = Data()
         var queuedQueries: [(txID: UInt16, payload: Data)] = []
         var inFlightByTxID: [UInt16: PendingQuery] = [:]
         var rxTLSBuf = Data()
@@ -103,7 +105,7 @@ extension NativeL3Tunnel {
 
     func ensureInTunnelStackLocked() -> OpaquePointer? {
         if let st = inTunnelStack { return st }
-        let st = dsvpn_l4_new(1280)
+        let st = dsvpn_l4_new(currentMTU)
         inTunnelStack = st
         return st
     }
@@ -190,7 +192,9 @@ extension NativeL3Tunnel {
             return nil
         }
 
-        guard let listener = try? NWListener(using: .tcp, on: .any) else {
+        let listenerParams = NWParameters.tcp
+        listenerParams.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        guard let listener = try? NWListener(using: listenerParams) else {
             dsvpn_l4_tcp_abort(stack, flowID)
             releaseInTunnelPortLocked(localPort)
             return nil
@@ -206,6 +210,11 @@ extension NativeL3Tunnel {
             rawConn.stateUpdateHandler = { [weak self, weak session] state in
                 guard let self, let session else { return }
                 if case .ready = state {
+                    if !session.pendingFromTunnel.isEmpty {
+                        let buffered = session.pendingFromTunnel
+                        session.pendingFromTunnel.removeAll(keepingCapacity: true)
+                        rawConn.send(content: buffered, completion: .contentProcessed { _ in })
+                    }
                     self.readRawFromDoTSessionLoopback(session: session, rawConn: rawConn)
                 }
             }
@@ -287,14 +296,18 @@ extension NativeL3Tunnel {
     private func drainDoTResponseFramesLocked(session: InTunnelDoTSession) {
         var toNetwork: [Data] = []
         while session.rxTLSBuf.count >= 2 {
-            let expected = (Int(session.rxTLSBuf[0]) << 8) | Int(session.rxTLSBuf[1])
+            let base = session.rxTLSBuf.startIndex
+            let expected = (Int(session.rxTLSBuf[base]) << 8) | Int(session.rxTLSBuf[base + 1])
             guard expected >= 12 else {
                 teardownPersistentDoTSessionLocked(fallbackPending: true)
                 return
             }
             guard session.rxTLSBuf.count >= 2 + expected else { break }
-            let dnsPayload = Data(session.rxTLSBuf[2..<(2 + expected)])
+            let dnsPayload = Data(session.rxTLSBuf[(base + 2)..<(base + 2 + expected)])
             session.rxTLSBuf.removeFirst(2 + expected)
+            if !session.rxTLSBuf.isEmpty {
+                session.rxTLSBuf = Data(session.rxTLSBuf)
+            }
 
             let txID = (UInt16(dnsPayload[0]) << 8) | UInt16(dnsPayload[1])
             guard let pending = session.inFlightByTxID.removeValue(forKey: txID) else { continue }
@@ -359,36 +372,10 @@ extension NativeL3Tunnel {
         if let cached = resolvedExitProxyIPv4, now < exitProxyResolvedExpiresAt {
             return cached
         }
-        // Trigger background resolution (DoH first if available, else in-tunnel DoT)
+        // Resolve directly via in-tunnel DoT to avoid URLSession utun deadlock.
         if now - exitProxyLastResolveAttemptAt >= 3.0 {
             exitProxyLastResolveAttemptAt = now
-            let host = exitProxyHost
-            if let dohURL = proxyDoHURL, now >= proxyDoHCooldownUntil,
-               let queryPayload = buildDNSQueryPayload(qname: host, qtype: 1, txID: 0) {
-                var req = URLRequest(url: dohURL)
-                req.httpMethod = "POST"
-                req.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
-                req.setValue("application/dns-message", forHTTPHeaderField: "Accept")
-                req.httpBody = queryPayload
-                let session = ensureDoHSessionLocked()
-                session.dataTask(with: req) { [weak self] data, response, error in
-                    guard let self else { return }
-                    let ok = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
-                    let ip = ok ? data.flatMap { Self.firstARecordIPv4(from: $0) } : nil
-                    self.queue.async {
-                        if let ip {
-                            self.resolvedExitProxyIPv4 = ip
-                            self.exitProxyResolvedExpiresAt = ProcessInfo.processInfo.systemUptime + 300
-                        } else if let handle = self.handle, let udp = self.udpSession {
-                            var toNet: [Data] = []
-                            _ = self.startInTunnelDoTQueryLocked(qname: host, qtype: 1, isExitProxyResolve: true, handle: handle, outgoing: &toNet)
-                            if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
-                        }
-                    }
-                }.resume()
-            } else {
-                _ = startInTunnelDoTQueryLocked(qname: host, qtype: 1, isExitProxyResolve: true, handle: handle, outgoing: &outgoing)
-            }
+            _ = startInTunnelDoTQueryLocked(qname: exitProxyHost, qtype: 1, isExitProxyResolve: true, handle: handle, outgoing: &outgoing)
         }
         return resolvedExitProxyIPv4
     }

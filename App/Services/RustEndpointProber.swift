@@ -72,7 +72,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
         let fd: Int32
         do {
-            fd = try Self.makeConnectedUDPSocket(host: endpoint.address, port: endpoint.port)
+            fd = try Self.makeConnectedUDPSocket(host: endpoint.host, port: endpoint.port)
         } catch {
             dsvpn_l4_free(l4)
             dsvpn_l3_free(l3)
@@ -90,10 +90,16 @@ final class RustWARPProbeBridge: @unchecked Sendable {
             guard !closed else { return }
             closed = true
             pollTimer?.cancel(); pollTimer = nil
-            udpReadSource?.cancel(); udpReadSource = nil
+            if let src = udpReadSource {
+                udpReadSource = nil
+                udpFD = -1
+                src.cancel()
+            } else if udpFD >= 0 {
+                Darwin.close(udpFD)
+                udpFD = -1
+            }
             localConn?.cancel(); localConn = nil
             listener?.cancel(); listener = nil
-            if udpFD >= 0 { Darwin.close(udpFD); udpFD = -1 }
             if let l4 = l4Stack { dsvpn_l4_free(l4); l4Stack = nil }
             if let l3 = l3Handle { dsvpn_l3_free(l3); l3Handle = nil }
         }
@@ -107,7 +113,9 @@ final class RustWARPProbeBridge: @unchecked Sendable {
                     return
                 }
                 do {
-                    let listener = try NWListener(using: .tcp, on: .any)
+                    let tcpParams = NWParameters.tcp
+                    tcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+                    let listener = try NWListener(using: tcpParams, on: .any)
                     self.listener = listener
                     var resumed = false
                     listener.stateUpdateHandler = { [weak self] state in
@@ -182,9 +190,13 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
     private func startUDPAndTimerLocked() {
         guard udpFD >= 0 else { return }
-        let src = DispatchSource.makeReadSource(fileDescriptor: udpFD, queue: queue)
+        let fdToClose = udpFD
+        let src = DispatchSource.makeReadSource(fileDescriptor: fdToClose, queue: queue)
         src.setEventHandler { [weak self] in
             self?.drainUDPLocked()
+        }
+        src.setCancelHandler {
+            Darwin.close(fdToClose)
         }
         src.resume()
         udpReadSource = src

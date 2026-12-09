@@ -512,3 +512,13 @@
 "请输入有效的落地服务器 IP 或域名（例如 vps.example.com 或 203.0.113.10）。" = "Enter a valid exit server IP or domain (e.g., vps.example.com or 203.0.113.10).";
 "阻止代理 QUIC (UDP 443)" = "Block Proxy QUIC (UDP 443)";
 "强制浏览器与 App 回落 TCP 经落地机出口，避免双跳时 UDP 走 WARP 导致 IP 出口分裂" = "Force browsers & apps onto TCP via the exit proxy so UDP does not split through WARP";
+"断网自动重连" = "Auto-Reconnect (On-Demand)";
+"切网或系统回收后自动重连，无需打开应用" = "Reconnect automatically on network change or system restart without opening the app";
+"海外代理" = "Overseas Proxy";
+"Telegram IP" = "Telegram IP";
+"直连真实 IP 解析" = "Direct Real-IP DNS";
+"正在同步分流规则" = "Syncing split rules";
+"正在同步分流规则…" = "Syncing split rules…";
+"分流规则尚未下载，外网暂将直连" = "Split rules not downloaded yet; overseas traffic will go direct";
+"立即同步" = "Sync Now";
+"正在验证" = "Verifying";

@@ -21,6 +21,7 @@ struct SplitRulesView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
+        .scrollIndicators(.hidden)
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(t("分流规则"))
         .navigationBarTitleDisplayMode(.inline)
@@ -108,6 +109,13 @@ struct SplitRulesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.updatingSplitRules)
+            }
+
+            if model.needsInitialSplitRuleSync && !model.updatingSplitRules {
+                Label(t("分流规则尚未下载，外网暂将直连"), systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let issue = model.splitRuleIssue {
@@ -512,6 +520,7 @@ private struct RuleSubscriptionEditorSheet: View {
                     .disabled(saving || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            .scrollIndicators(.hidden)
             .navigationTitle(t(existing == nil ? "添加规则订阅" : "编辑规则订阅"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -149,7 +149,7 @@ extension VPNModel {
                 if let runtime = object["runtime"], let data = try? JSONSerialization.data(withJSONObject: runtime),
                    let state = try? JSONDecoder().decode(ActiveTunnelState.self, from: data) {
                     text += "Live tunnel: session=\(state.sessionID) revision=\(state.revision) tunOpens=\(state.tunOpenCount) endpoint=\(state.endpoint.id) started=\(state.startedAt.timeIntervalSince1970)\n"
-                    text += "Live snapshot: " + String(decoding: data, as: UTF8.self) + "\n"
+                    text += "Live snapshot: " + Self.redactSensitiveJSON(data) + "\n"
                 }
             }
         }
@@ -220,4 +220,42 @@ extension VPNModel {
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+    static func redactSensitiveJSON(_ data: Data) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return String(decoding: data, as: UTF8.self)
+        }
+        let cleaned = redactObject(obj)
+        guard let out = try? JSONSerialization.data(withJSONObject: cleaned, options: [.sortedKeys]) else {
+            return "{}"
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static let sensitiveDiagnosticKeys: Set<String> = [
+        "exitproxypassword", "password", "privatekey", "token", "licensekey", "jwt", "secret"
+    ]
+
+    private static func redactObject(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            var copy: [String: Any] = [:]
+            copy.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                if sensitiveDiagnosticKeys.contains(k.lowercased()) {
+                    if let s = v as? String, !s.isEmpty {
+                        copy[k] = "<redacted>"
+                    } else {
+                        copy[k] = ""
+                    }
+                } else {
+                    copy[k] = redactObject(v)
+                }
+            }
+            return copy
+        }
+        if let arr = value as? [Any] {
+            return arr.map { redactObject($0) }
+        }
+        return value
+    }
 }

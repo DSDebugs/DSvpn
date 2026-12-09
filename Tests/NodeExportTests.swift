@@ -7,10 +7,10 @@ final class NodeExportTests: XCTestCase {
     private func fixture(_ kind: WARPProtocol, family: IPAddressFamily = .ipv4) throws -> (WARPAccount, NodeCache) {
         var account = WARPAccount.make(kind: kind)
         account.id = "do-not-export-device-id"; account.token = "do-not-export-api-token"
-        account.peerPublicKey = kind == .masque ? WARPConfiguration.masquePeerPEM : WARPConfiguration.peerKey
-        account.ipv4 = "172.16.0.2"; account.ipv6 = WARPConfiguration.masqueIPv6; account.reserved = [11, 22, 33]; account.state = .registered
+        account.peerPublicKey = WARPConfiguration.peerKey
+        account.ipv4 = "172.16.0.2"; account.ipv6 = WARPConfiguration.defaultTunnelIPv6; account.reserved = [11, 22, 33]; account.state = .registered
         let nodes = family == .ipv4 ? Array(WARPEndpoint.fixtures(for: kind).prefix(2)) : [
-            WARPEndpoint(host: kind == .masque ? "2606:4700:103::1" : "2606:4700:d0::1", port: kind == .masque ? 443 : 2408, kind: kind)]
+            WARPEndpoint(host: "2606:4700:d0::1", port: 2408, kind: kind)]
         let results = nodes.map { ProbeResult(endpoint: $0, samples: Array(repeating: 100, count: 4), testedAt: date, qualityVersion: 4) }
         var settings = UserSettings(); settings.tunnelProtocol = kind; settings.addressFamily = family
         return (account, try NodeCache(account: account, results: results, now: date, family: family, settings: settings))
@@ -18,7 +18,7 @@ final class NodeExportTests: XCTestCase {
 
     func testFormatsAreFilteredWithoutLosingProtocolOptions() throws {
         XCTAssertEqual(NodeExportFormat.available(for: .wg), [.v2ray, .clash, .singBox])
-        for kind in [WARPProtocol.awg, .masque] {
+        for kind in [WARPProtocol.awg, .wg] {
             XCTAssertEqual(NodeExportFormat.available(for: kind), [.clash])
             let (account, cache) = try fixture(kind)
             for format in [NodeExportFormat.v2ray, .singBox] {
@@ -85,14 +85,14 @@ final class NodeExportTests: XCTestCase {
             let (account, cache) = try fixture(kind); try accounts.save(account); try caches.save(cache)
         }
         let service = NodeExportService(accounts: accounts, caches: caches)
-        let before = try XCTUnwrap(caches.load(.masque))
-        let payload = try service.export(kind: .masque, family: .ipv4, format: .clash, mtu: 1280)
+        let before = try XCTUnwrap(caches.load(.wg))
+        let payload = try service.export(kind: .wg, family: .ipv4, format: .clash, mtu: 1280)
         XCTAssertEqual(payload.count, before.results.count)
         XCTAssertTrue(payload.text.contains("type: \"masque\""))
         XCTAssertFalse(payload.text.contains("amnezia-wg-option"))
-        XCTAssertEqual(try caches.load(.masque), before)
-        XCTAssertEqual(try service.count(kind: .masque, family: .ipv6), 0)
-        XCTAssertThrowsError(try service.export(kind: .masque, family: .ipv6, format: .clash, mtu: 1280))
+        XCTAssertEqual(try caches.load(.wg), before)
+        XCTAssertEqual(try service.count(kind: .wg, family: .ipv6), 0)
+        XCTAssertThrowsError(try service.export(kind: .wg, family: .ipv6, format: .clash, mtu: 1280))
     }
 
     func testMissingOrMismatchedIdentityCannotExportAnotherDeviceKeys() throws {

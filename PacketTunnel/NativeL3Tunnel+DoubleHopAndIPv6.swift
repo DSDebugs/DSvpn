@@ -17,16 +17,19 @@ extension NativeL3Tunnel {
         handle: OpaquePointer,
         outgoing: inout [Data]
     ) -> Bool {
-        guard exitProxyEnabled, exitProxyPort > 0,
-              let exitIP = ensureExitProxyHostResolvedLocked(handle: handle, outgoing: &outgoing) else { return false }
+        guard exitProxyEnabled, exitProxyPort > 0 else { return false }
+        // Cold-start anti-leak: if exit proxy domain is still resolving via DoT, consume (drop) packet
+        // instead of returning false and leaking directly out WARP; TCP client retries SYN once resolved.
+        guard let exitIP = ensureExitProxyHostResolvedLocked(handle: handle, outgoing: &outgoing) else { return true }
         guard packet.count >= ihl + 20 else { return false }
-        if l4Stack == nil { l4Stack = dsvpn_l4_new(1280) }
+        if l4Stack == nil { l4Stack = dsvpn_l4_new(currentMTU) }
         guard let appStack = l4Stack, let tunnelStack = ensureInTunnelStackLocked() else { return false }
 
         let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
         let dstIP = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
         let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
         let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
+        if dstIP == exitIP && dstPort == exitProxyPort { return false }
         let tupleKey = "dh:\(srcIP):\(srcPort):\(dstIP):\(dstPort)"
 
         if let existingID = doubleHopTuples[tupleKey], let flow = doubleHopFlows[existingID] {
@@ -114,9 +117,13 @@ extension NativeL3Tunnel {
                 let n = l4Scratch.withUnsafeMutableBufferPointer { buf in
                     dsvpn_l4_tcp_recv(stack, session.exitFlowID, buf.baseAddress, buf.count)
                 }
-                if n > 0, let rawConn = session.acceptedRaw {
+                if n > 0 {
                     let chunk = Data(l4Scratch.prefix(n))
-                    rawConn.send(content: chunk, completion: .contentProcessed { _ in })
+                    if let rawConn = session.acceptedRaw {
+                        rawConn.send(content: chunk, completion: .contentProcessed { _ in })
+                    } else if session.pendingFromTunnel.count < 131_072 {
+                        session.pendingFromTunnel.append(chunk)
+                    }
                 } else if n == -2 || n == -1 {
                     teardownPersistentDoTSessionLocked(fallbackPending: true)
                 }
@@ -126,6 +133,9 @@ extension NativeL3Tunnel {
         // 2. Pump active Double-Hop SOCKS5 flows
         var deadDoubleHop: [UInt64] = []
         if let appStack = l4Stack {
+            if !doubleHopFlows.isEmpty {
+                _ = dsvpn_l4_poll(appStack, nowMs)
+            }
             for (appID, flow) in doubleHopFlows {
                 let exitState = dsvpn_l4_tcp_state(stack, flow.exitFlowID)
                 let appState = dsvpn_l4_tcp_state(appStack, appID)
@@ -146,9 +156,11 @@ extension NativeL3Tunnel {
                     if n > 0 {
                         flow.rxNegotiationBuf.append(contentsOf: l4Scratch.prefix(n))
                         if flow.rxNegotiationBuf.count >= 2 {
-                            let ver = flow.rxNegotiationBuf[0]
-                            let method = flow.rxNegotiationBuf[1]
+                            let base = flow.rxNegotiationBuf.startIndex
+                            let ver = flow.rxNegotiationBuf[base]
+                            let method = flow.rxNegotiationBuf[base + 1]
                             flow.rxNegotiationBuf.removeFirst(2)
+                            if !flow.rxNegotiationBuf.isEmpty { flow.rxNegotiationBuf = Data(flow.rxNegotiationBuf) }
                             if ver != 0x05 || method == 0xFF {
                                 deadDoubleHop.append(appID)
                             } else if method == 0x02 {
@@ -171,8 +183,10 @@ extension NativeL3Tunnel {
                     if n > 0 {
                         flow.rxNegotiationBuf.append(contentsOf: l4Scratch.prefix(n))
                         if flow.rxNegotiationBuf.count >= 2 {
-                            let ok = flow.rxNegotiationBuf[1] == 0x00
+                            let base = flow.rxNegotiationBuf.startIndex
+                            let ok = flow.rxNegotiationBuf[base + 1] == 0x00
                             flow.rxNegotiationBuf.removeFirst(2)
+                            if !flow.rxNegotiationBuf.isEmpty { flow.rxNegotiationBuf = Data(flow.rxNegotiationBuf) }
                             if ok { sendSOCKS5ConnectLocked(stack: stack, flow: flow) }
                             else { deadDoubleHop.append(appID) }
                             flow.lastActive = now
@@ -183,12 +197,13 @@ extension NativeL3Tunnel {
                     if n > 0 {
                         flow.rxNegotiationBuf.append(contentsOf: l4Scratch.prefix(n))
                         if flow.rxNegotiationBuf.count >= 4 {
-                            let rep = flow.rxNegotiationBuf[1]
-                            let atyp = flow.rxNegotiationBuf[3]
+                            let base = flow.rxNegotiationBuf.startIndex
+                            let rep = flow.rxNegotiationBuf[base + 1]
+                            let atyp = flow.rxNegotiationBuf[base + 3]
                             let needed: Int
                             if atyp == 0x01 { needed = 10 }
                             else if atyp == 0x04 { needed = 22 }
-                            else if atyp == 0x03 && flow.rxNegotiationBuf.count >= 5 { needed = 7 + Int(flow.rxNegotiationBuf[4]) }
+                            else if atyp == 0x03 && flow.rxNegotiationBuf.count >= 5 { needed = 7 + Int(flow.rxNegotiationBuf[base + 4]) }
                             else { needed = 9999 }
                             if rep != 0x00 {
                                 deadDoubleHop.append(appID)
@@ -197,18 +212,19 @@ extension NativeL3Tunnel {
                                 flow.phase = .established
                                 flow.lastActive = now
                                 if !flow.rxNegotiationBuf.isEmpty {
-                                    let leftover = flow.rxNegotiationBuf
+                                    flow.pendingToApp.append(Data(flow.rxNegotiationBuf))
                                     flow.rxNegotiationBuf.removeAll(keepingCapacity: true)
-                                    _ = leftover.withUnsafeBytes { buf in
-                                        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                                        return dsvpn_l4_tcp_send(appStack, appID, base, buf.count)
-                                    }
                                 }
                             }
                         }
                     } else if n == -2 || n == -1 { deadDoubleHop.append(appID) }
                 case .established:
-                    let fromApp = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(appStack, appID, $0.baseAddress, $0.count) }
+                    let fromApp: Int
+                    if flow.pendingFromApp.count < 524_288 {
+                        fromApp = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(appStack, appID, $0.baseAddress, $0.count) }
+                    } else {
+                        fromApp = 0
+                    }
                     if fromApp > 0 {
                         flow.pendingFromApp.append(contentsOf: l4Scratch.prefix(fromApp))
                         flow.lastActive = now
@@ -222,14 +238,26 @@ extension NativeL3Tunnel {
                         }
                         if sent > 0 { flow.pendingFromApp.removeFirst(sent) }
                     }
-                    let fromExit = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                    if fromExit > 0 {
-                        _ = l4Scratch.withUnsafeBufferPointer { buf in
-                            dsvpn_l4_tcp_send(appStack, appID, buf.baseAddress, fromExit)
+                    if !flow.pendingToApp.isEmpty {
+                        let sent = flow.pendingToApp.withUnsafeBytes { buf -> Int in
+                            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                            return Int(dsvpn_l4_tcp_send(appStack, appID, base, buf.count))
                         }
-                        flow.lastActive = now
-                    } else if fromExit == -2 {
-                        dsvpn_l4_tcp_close(appStack, appID)
+                        if sent > 0 { flow.pendingToApp.removeFirst(sent) }
+                    }
+                    if flow.pendingToApp.count < 262_144 {
+                        let fromExit = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
+                        if fromExit > 0 {
+                            flow.pendingToApp.append(contentsOf: l4Scratch.prefix(fromExit))
+                            let sent = flow.pendingToApp.withUnsafeBytes { buf -> Int in
+                                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                                return Int(dsvpn_l4_tcp_send(appStack, appID, base, buf.count))
+                            }
+                            if sent > 0 { flow.pendingToApp.removeFirst(sent) }
+                            flow.lastActive = now
+                        } else if fromExit == -2 && flow.pendingToApp.isEmpty {
+                            dsvpn_l4_tcp_close(appStack, appID)
+                        }
                     }
                 case .closed:
                     deadDoubleHop.append(appID)
@@ -344,7 +372,7 @@ extension NativeL3Tunnel {
         let params = NWParameters.tcp
         params.prohibitInterfaceTypes = [.other]
         let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
-        let flow = DirectTCPFlow(flowID: flowID, tupleKey: tupleKey, connection: conn, now: ProcessInfo.processInfo.systemUptime)
+        let flow = DirectTCPFlow(flowID: flowID, tupleKey: tupleKey, transport: .nwConn(conn), now: ProcessInfo.processInfo.systemUptime)
         directTCPFlows[flowID] = flow
         directTCPTuples[tupleKey] = flowID
 
@@ -355,7 +383,7 @@ extension NativeL3Tunnel {
                 switch state {
                 case .ready:
                     f.isRemoteReady = true
-                    self.startDirectTCPReadLocked(flowID: flowID, connection: conn)
+                    self.startDirectTCPReadLocked(flow: f)
                     self.pollL4AndPumpLocked()
                 case .failed, .cancelled:
                     self.closeDirectTCPFlowLocked(flowID: flowID, abort: true)
@@ -393,40 +421,7 @@ extension NativeL3Tunnel {
             pendingProxyDNATv6[qname] = list
         }
 
-        if privacyMode != .off, let dohURL = proxyDoHURL, now >= proxyDoHCooldownUntil {
-            if !inFlightProxyDoHv6.contains(qname), let queryPayload = buildDNSQueryPayload(qname: qname, qtype: 28, txID: 0) {
-                inFlightProxyDoHv6.insert(qname)
-                var req = URLRequest(url: dohURL)
-                req.httpMethod = "POST"
-                req.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
-                req.setValue("application/dns-message", forHTTPHeaderField: "Accept")
-                req.httpBody = queryPayload
-                let session = ensureDoHSessionLocked()
-                session.dataTask(with: req) { [weak self] data, response, error in
-                    guard let self else { return }
-                    let ok = error == nil && (response as? HTTPURLResponse)?.statusCode == 200
-                    let resolved = (ok ? data.flatMap { Self.firstAAAARecordIPv6(from: $0) } : nil)
-                    self.queue.async {
-                        self.inFlightProxyDoHv6.remove(qname)
-                        guard self.running, let handle = self.handle, let udp = self.udpSession else { return }
-                        if let realV6 = resolved {
-                            var toNet: [Data] = []
-                            self.completeProxyDNSv6ResolutionLocked(qname: qname, realIPv6: realV6, handle: handle, toNetwork: &toNet)
-                            if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
-                        } else if !ok {
-                            self.proxyDoHCooldownUntil = ProcessInfo.processInfo.systemUptime + 60
-                            var toNet: [Data] = []
-                            _ = self.startInTunnelDoTQueryLocked(qname: qname, qtype: 28, handle: handle, outgoing: &toNet)
-                            if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
-                        } else {
-                            self.pendingProxyDNATv6.removeValue(forKey: qname)
-                        }
-                    }
-                }.resume()
-            }
-            return nil
-        }
-
+        // Use in-tunnel DoT directly to avoid URLSession utun deadlock.
         _ = startInTunnelDoTQueryLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing)
         return nil
     }
@@ -449,8 +444,9 @@ extension NativeL3Tunnel {
             }
         }
         guard rc == 0 else { return nil }
-        if proxyRevDNATv6.count >= 2048 { proxyRevDNATv6.removeAll(keepingCapacity: true) }
-        proxyRevDNATv6[ReverseDNATv6Key(proto: proto, clientPort: srcPort, remoteIPv6: realIPv6, remotePort: dstPort)] = fakeIPv6
+        let now = ProcessInfo.processInfo.systemUptime
+        evictProxyRevDNATv6IfNeededLocked()
+        proxyRevDNATv6[ReverseDNATv6Key(proto: proto, clientPort: srcPort, remoteIPv6: realIPv6, remotePort: dstPort)] = (fakeIPv6: fakeIPv6, lastUsed: now)
         return copy
     }
 
@@ -461,7 +457,10 @@ extension NativeL3Tunnel {
         let srcV6 = Data(packet[8..<24])
         let srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
         let dstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
-        guard let fakeV6 = proxyRevDNATv6[ReverseDNATv6Key(proto: proto, clientPort: dstPort, remoteIPv6: srcV6, remotePort: srcPort)] else { return }
+        let revKey = ReverseDNATv6Key(proto: proto, clientPort: dstPort, remoteIPv6: srcV6, remotePort: srcPort)
+        guard let entry = proxyRevDNATv6[revKey] else { return }
+        let fakeV6 = entry.fakeIPv6
+        proxyRevDNATv6[revKey] = (fakeIPv6: fakeV6, lastUsed: ProcessInfo.processInfo.systemUptime)
         _ = packet.withUnsafeMutableBytes { buf in
             guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
             return fakeV6.withUnsafeBytes { srcBuf in
@@ -471,9 +470,27 @@ extension NativeL3Tunnel {
         }
     }
 
+    func evictProxyDNSv6CacheIfNeededLocked(now: TimeInterval) {
+        guard proxyDNSv6Cache.count >= 512 else { return }
+        proxyDNSv6Cache = proxyDNSv6Cache.filter { $0.value.expiresAt > now }
+        guard proxyDNSv6Cache.count >= 512 else { return }
+        let dropCount = max(1, proxyDNSv6Cache.count / 4)
+        for key in proxyDNSv6Cache.sorted(by: { $0.value.expiresAt < $1.value.expiresAt }).prefix(dropCount).map(\.key) {
+            proxyDNSv6Cache.removeValue(forKey: key)
+        }
+    }
+
+    func evictProxyRevDNATv6IfNeededLocked() {
+        guard proxyRevDNATv6.count >= 2048 else { return }
+        let dropCount = max(1, proxyRevDNATv6.count / 4)
+        for key in proxyRevDNATv6.sorted(by: { $0.value.lastUsed < $1.value.lastUsed }).prefix(dropCount).map(\.key) {
+            proxyRevDNATv6.removeValue(forKey: key)
+        }
+    }
+
     func completeProxyDNSv6ResolutionLocked(qname: String, realIPv6: Data, handle: OpaquePointer, toNetwork: inout [Data]) {
         let now = ProcessInfo.processInfo.systemUptime
-        if proxyDNSv6Cache.count >= 512 { proxyDNSv6Cache.removeAll(keepingCapacity: true) }
+        evictProxyDNSv6CacheIfNeededLocked(now: now)
         proxyDNSv6Cache[qname] = (realIPv6, now + 120)
         if let queued = pendingProxyDNATv6.removeValue(forKey: qname) {
             let cap = scratchOut.count

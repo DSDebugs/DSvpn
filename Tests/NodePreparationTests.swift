@@ -98,9 +98,9 @@ final class NodePreparationTests: XCTestCase {
     }
 
     func testMissingIdentityInvalidatesOtherwiseFreshCache() async throws {
-        let first = try await service(at: start).prepare(kind: .masque) { _ in }
-        accounts.remove(.masque)
-        let second = try await service(at: start.addingTimeInterval(1)).prepare(kind: .masque) { _ in }
+        let first = try await service(at: start).prepare(kind: .wg) { _ in }
+        accounts.remove(.wg)
+        let second = try await service(at: start.addingTimeInterval(1)).prepare(kind: .wg) { _ in }
         XCTAssertFalse(second.reusedCache)
         XCTAssertNotEqual(first.cache.accountFingerprint, second.cache.accountFingerprint)
         let registrations = await registration.registrations

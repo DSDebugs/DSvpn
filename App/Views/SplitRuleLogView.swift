@@ -99,6 +99,7 @@ struct SplitRuleLogView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 24)
                 }
+                .scrollIndicators(.hidden)
             }
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())

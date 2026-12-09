@@ -8,8 +8,8 @@ options:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 2.4.0
-    CURRENT_PROJECT_VERSION: 10089
+    MARKETING_VERSION: 3.0.8
+    CURRENT_PROJECT_VERSION: 10099
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -50,6 +50,8 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [com.DSVPN.app.refresh]
     settings:
       groups: [iOSPlatforms]
       base:

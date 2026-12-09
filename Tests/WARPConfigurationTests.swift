@@ -5,8 +5,8 @@ final class WARPConfigurationTests: XCTestCase {
     private func account(_ kind: WARPProtocol) -> WARPAccount {
         var value = WARPAccount.make(kind: kind)
         value.id = "test-id"; value.token = "test-token"; value.state = .registered
-        value.peerPublicKey = kind == .masque ? WARPConfiguration.masquePeerPEM : WARPConfiguration.peerKey
-        value.ipv4 = "172.16.0.2"; value.ipv6 = kind == .masque ? WARPConfiguration.masqueIPv6 : ""
+        value.peerPublicKey = WARPConfiguration.peerKey
+        value.ipv4 = "172.16.0.2"; value.ipv6 = WARPConfiguration.defaultTunnelIPv6
         return value
     }
 
@@ -28,8 +28,8 @@ final class WARPConfigurationTests: XCTestCase {
     }
 
     func testMASQUEUsesQUICAndNormalizedPinnedPublicKey() throws {
-        let endpoints = WARPEndpoint.fixtures(for: .masque)
-        let text = try WARPConfiguration.render(endpoints: endpoints, selected: endpoints[0], account: account(.masque), tunnel: true)
+        let endpoints = WARPEndpoint.fixtures(for: .awg)
+        let text = try WARPConfiguration.render(endpoints: endpoints, selected: endpoints[0], account: account(.awg), tunnel: true)
         let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
         let proxies = try XCTUnwrap(config["proxies"] as? [[String: Any]])
         let proxy = proxies[0]
@@ -37,7 +37,7 @@ final class WARPConfigurationTests: XCTestCase {
         XCTAssertEqual(proxy["type"] as? String, "masque")
         XCTAssertEqual(proxy["network"] as? String, "quic")
         XCTAssertEqual(proxy["sni"] as? String, "consumer-masque.cloudflareclient.com")
-        XCTAssertEqual(proxy["ipv6"] as? String, WARPConfiguration.masqueIPv6 + "/128")
+        XCTAssertEqual(proxy["ipv6"] as? String, WARPConfiguration.defaultTunnelIPv6 + "/128")
         XCTAssertEqual(proxy["skip-cert-verify"] as? Bool, false)
         let key = try XCTUnwrap(proxy["public-key"] as? String)
         XCTAssertEqual(Data(base64Encoded: key)?.count, 91)
@@ -56,7 +56,7 @@ final class WARPConfigurationTests: XCTestCase {
         let legacy = try JSONDecoder().decode(WARPEndpoint.self, from: Data(#"{"host":"8.39.125.159","port":2408}"#.utf8))
         XCTAssertEqual(legacy.kind, .wg)
         XCTAssertEqual(WARPEndpoint.lookup("8.39.125.159:2408"), legacy)
-        XCTAssertEqual(WARPProtocol.allCases, [.awg, .wg, .masque, .wwarp])
+        XCTAssertEqual(WARPProtocol.allCases, [.awg, .wg])
         XCTAssertEqual(UserSettings().tunnelProtocol, .awg)
         let saved = try? JSONDecoder().decode(UserSettings.self, from: Data(#"{"tunnelProtocol":"wg"}"#.utf8))
         XCTAssertEqual(saved?.tunnelProtocol, .wg)

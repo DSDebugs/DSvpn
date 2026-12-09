@@ -121,13 +121,16 @@ extension VPNModel {
     }
 
     func refreshAllSplitRules(onlyDue: Bool) async -> String {
-        guard !updatingSplitRules else { return "规则正在更新中" }
+        if let activeTask = splitRefreshTask {
+            return await activeTask.value
+        }
         let targets = splitRuleConfig.subscriptions.filter { sub in
             onlyDue ? sub.isDueForUpdate : sub.enabled
         }
         guard !targets.isEmpty else { return "所有规则均在有效期内" }
-        updatingSplitRules = true
-        defer { updatingSplitRules = false }
+        let task = Task<String, Never> { @MainActor [self] in
+            updatingSplitRules = true
+            defer { updatingSplitRules = false; splitRefreshTask = nil }
         var succeeded = 0
         var failed = 0
         for sub in targets {
@@ -147,10 +150,13 @@ extension VPNModel {
             upsertSplitSubscription(updated)
         }
         if let issue = await persistAndApplySplitRules().value { return issue }
-        if failed == 0 {
-            return "已更新 \(succeeded) 组规则"
+            if failed == 0 {
+                return "已更新 \(succeeded) 组规则"
+            }
+            return "已更新 \(succeeded) 组，\(failed) 组失败"
         }
-        return "已更新 \(succeeded) 组，\(failed) 组失败"
+        splitRefreshTask = task
+        return await task.value
     }
 
     func upsertSplitSubscription(_ sub: RuleSubscription) {

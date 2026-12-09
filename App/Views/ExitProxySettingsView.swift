@@ -188,6 +188,7 @@ struct ExitProxySettingsView: View {
             .padding(.bottom, 28)
         }
         .background(Color(.systemGroupedBackground))
+        .scrollIndicators(.hidden)
         .navigationTitle(t("双跳出口"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

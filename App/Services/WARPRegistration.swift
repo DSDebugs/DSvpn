@@ -17,14 +17,18 @@ extension WARPRegistering {
 struct WARPRegistration: WARPRegistering {
     private static let baseURL = URL(string: "https://api.cloudflareclient.com/v0a4005/reg")!
 
-    let session: URLSession
-    init(session: URLSession? = nil) {
+    private static let sharedSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 90
         configuration.waitsForConnectivity = true
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.session = session ?? URLSession(configuration: configuration)
+        return URLSession(configuration: configuration)
+    }()
+
+    let session: URLSession
+    init(session: URLSession? = nil) {
+        self.session = session ?? Self.sharedSession
     }
 
     func ensureRegistered(kind: WARPProtocol, existing: WARPAccount?,
@@ -136,7 +140,7 @@ struct WARPRegistration: WARPRegistering {
             throw WARPError.message("IPv4 地址格式无效（例如 172.16.0.2）。")
         }
         let cleanV6 = rawIPv6.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "/").first ?? ""
-        let ipv6 = cleanV6.isEmpty ? WARPConfiguration.masqueIPv6 : cleanV6
+        let ipv6 = cleanV6.isEmpty ? WARPConfiguration.defaultTunnelIPv6 : cleanV6
         guard IPv6Address(ipv6) != nil else {
             throw WARPError.message("IPv6 地址格式无效。")
         }

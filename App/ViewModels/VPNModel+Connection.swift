@@ -158,7 +158,8 @@ extension VPNModel {
             // A lost acknowledgement must not make the UI claim a node the provider is no longer using.
             if let state = try? await queryRuntime(session), state.sessionID == request.sessionID, systemConnected {
                 if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
-                acceptRuntime(state)
+                let sameLiveTunnel = runtimeState?.sessionID == state.sessionID && runtimeState?.endpoint.id == state.endpoint.id
+                acceptRuntime(state, preservingVerification: sameLiveTunnel)
             } else if routing == nil { await stopTunnelDisablingOnDemand() }
             throw error
         }
@@ -204,7 +205,7 @@ extension VPNModel {
 
     func verifyCurrentTunnel() async throws -> LiveNodeProbe.Trace {
         guard systemConnected, let runtime = runtimeState else { throw WARPError.message("无法读取隧道状态。") }
-        let trace = try await LiveNodeProbe.verify(settings: runtime.settings)
+        let trace = try await LiveNodeProbe.verify(settings: runtime.settings, expectWARP: !runtime.settings.hasActiveExitProxy)
         try Task.checkCancellation()
         guard manager?.connection.status == .connected, runtimeState == runtime, !stoppingConnection else {
             throw WARPError.message("VPN 已断开。")
@@ -213,6 +214,10 @@ extension VPNModel {
     }
 
     func markConnected(_ trace: LiveNodeProbe.Trace) {
+        if userInitiatedConnectPending {
+            userInitiatedConnectPending = false
+            connectSuccessFeedbackCount &+= 1
+        }
         verifiedRuntime = runtimeState
         connectionLocation = trace.location
         if let loc = trace.location { nodeLocations[selected.id] = loc }
@@ -277,6 +282,7 @@ extension VPNModel {
     }
 
     func stopUnverifiedConnection() {
+        userInitiatedConnectPending = false
         stoppingConnection = true
         watchdog.stop()
         connectionProgress = nil
@@ -403,9 +409,14 @@ extension VPNModel {
         hideOptimizationStatus = true
         completedOptimizationStage = nil
         connectionProgress = "正在连接"
+        userInitiatedConnectPending = true
         stoppingConnection = false
         authorizingVPN = true
         connectionTask = Task { [self] in
+            if needsInitialSplitRuleSync {
+                connectionProgress = "正在同步分流规则"
+                _ = await refreshAllSplitRules(onlyDue: true)
+            }
             defer {
                 authorizingVPN = false; connectionTask = nil; connectionProgress = nil
                 endBackgroundExecution()
@@ -432,12 +443,14 @@ extension VPNModel {
         trace = ""
         let preferences = settings.connectionSettings
         guard endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
+        var redactedPreferences = preferences
+        redactedPreferences.exitProxyPassword = ""
         let manager = self.manager ?? NETunnelProviderManager()
         let config = NETunnelProviderProtocol()
         config.providerBundleIdentifier = WARPConfiguration.providerID
         config.serverAddress = endpoint.transportEndpoint.address
         config.providerConfiguration = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
-            "family": preferences.addressFamily.rawValue, "settings": try JSONEncoder().encode(preferences), "endpoint": try JSONEncoder().encode(endpoint),
+            "family": preferences.addressFamily.rawValue, "settings": try JSONEncoder().encode(redactedPreferences), "endpoint": try JSONEncoder().encode(endpoint),
             "sessionID": UUID().uuidString, "automatic": automatic]
         config.disconnectOnSleep = false
         config.includeAllNetworks = preferences.privacyMode == .strict
@@ -445,8 +458,8 @@ extension VPNModel {
         manager.protocolConfiguration = config
         manager.localizedDescription = AppIdentity.vpnDisplayDescription
         manager.isEnabled = true
-        manager.isOnDemandEnabled = settings.autoFailover
-        manager.onDemandRules = settings.autoFailover ? [NEOnDemandRuleConnect()] : nil
+        manager.isOnDemandEnabled = settings.onDemandEnabled
+        manager.onDemandRules = settings.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
         try await VPNAuthorizationFlow.start(save: { try await manager.saveToPreferences() },
             reload: { try await manager.loadFromPreferences(); self.manager = manager },
             start: { try Task.checkCancellation(); try manager.connection.startVPNTunnel() })
@@ -455,6 +468,7 @@ extension VPNModel {
     }
 
     func disconnect() {
+        userInitiatedConnectPending = false
         pendingAutoConnect = nil; measurementTask?.cancel(); connectionTask?.cancel()
         invalidateVerification(); stopUnverifiedConnection()
         message = "正在断开隧道"

@@ -1,5 +1,7 @@
 pub mod l4_stack;
+pub mod dnat;
 pub mod quic_sni;
+pub mod sni;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::slice;

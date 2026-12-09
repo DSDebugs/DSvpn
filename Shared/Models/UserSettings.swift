@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 import Network
 
 struct UserSettings: Codable, Equatable, Sendable {
@@ -128,6 +129,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     var protocolPreference: ProtocolPreference = .auto
     var tunnelProtocol: WARPProtocol = .awg
     var autoFailover = true
+    var onDemandEnabled = false
     var routing = RoutingPreferences()
     var theme: Theme = .system
     var language: AppLanguage = AppLanguage.system.resolved
@@ -167,7 +169,7 @@ struct UserSettings: Codable, Equatable, Sendable {
 
     init() {}
     enum CodingKeys: String, CodingKey {
-        case protocolPreference, tunnelProtocol, autoFailover, theme, language, addressFamily, mtu, customDNS, privacyMode, accountMode, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
+        case protocolPreference, tunnelProtocol, autoFailover, onDemandEnabled, theme, language, addressFamily, mtu, customDNS, privacyMode, accountMode, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization, routing
         case exitProxyEnabled, exitProxyHost, exitProxyPort, exitProxyUsername, exitProxyPassword, exitProxyBlockQuicUDP
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
@@ -180,6 +182,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         protocolPreference = try c.decodeIfPresent(ProtocolPreference.self, forKey: .protocolPreference) ?? protocolPreference
         tunnelProtocol = try c.decodeIfPresent(WARPProtocol.self, forKey: .tunnelProtocol) ?? tunnelProtocol
         autoFailover = try c.decodeIfPresent(Bool.self, forKey: .autoFailover) ?? autoFailover
+        onDemandEnabled = try c.decodeIfPresent(Bool.self, forKey: .onDemandEnabled) ?? onDemandEnabled
         routing = try c.decodeIfPresent(RoutingPreferences.self, forKey: .routing) ?? routing
         theme = try c.decodeIfPresent(Theme.self, forKey: .theme) ?? theme
         language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
@@ -218,6 +221,12 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
     var effectiveMTU: Int { mtu == 0 ? 1280 : mtu }
+    /// Smart path MTU: uses 1380 on IPv4 Wi-Fi when set to auto (0) to reduce packet fragmentation overhead,
+    /// while keeping 1280 on cellular or IPv6 paths for maximum compatibility.
+    func effectiveMTU(for family: IPAddressFamily, isWiFi: Bool) -> Int {
+        guard mtu == 0 else { return mtu }
+        return (family == .ipv4 && isWiFi) ? 1380 : 1280
+    }
     var protocolKey: String { tunnelProtocol.rawValue }
     var connectionSettings: Self { self }
     var cacheDurationLabel: String { cacheDurationText.source }
@@ -330,8 +339,16 @@ struct UserSettings: Codable, Equatable, Sendable {
         let url = directory.appendingPathComponent("settings.json")
         if FileManager.default.fileExists(atPath: url.path) {
             let decoded = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-            let value = try decoded.validated()
-            if decoded.language == .system { try value.save(root: root) }
+            var value = try decoded.validated()
+            let hadLegacyPlaintextPassword = !value.exitProxyPassword.isEmpty
+            if hadLegacyPlaintextPassword {
+                ExitProxySecretStore.save(value.exitProxyPassword, root: root)
+            } else {
+                value.exitProxyPassword = ExitProxySecretStore.load(root: root)
+            }
+            if decoded.language == .system || hadLegacyPlaintextPassword {
+                try value.save(root: root)
+            }
             return value
         }
         var value = Self()
@@ -340,13 +357,18 @@ struct UserSettings: Codable, Equatable, Sendable {
             value.addressFamily = preferences.addressFamily
         }
         if let raw = UserDefaults.standard.string(forKey: "selectedProtocol"), let kind = WARPProtocol(rawValue: raw) { value.tunnelProtocol = kind }
+        value.exitProxyPassword = ExitProxySecretStore.load(root: root)
         try value.save(root: root)
         return value
     }
     func save(root: URL? = nil) throws {
         let validated = try validated()
+        ExitProxySecretStore.save(validated.exitProxyPassword, root: root)
+        var diskCopy = validated
+        // Never persist plaintext exitProxyPassword in settings.json; stored in Keychain/protected secret store.
+        diskCopy.exitProxyPassword = ""
         let directory = try root ?? WARPConfiguration.container()
-        try JSONEncoder().encode(validated).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try JSONEncoder().encode(diskCopy).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         if root == nil { validated.language.persistSelection() }
     }
 
@@ -395,5 +417,78 @@ struct UserSettings: Codable, Equatable, Sendable {
             }
         }
         return ("9.9.9.9", "dns.quad9.net", 853)
+    }
+}
+
+/// Stores the double-hop SOCKS5 exit proxy password outside `settings.json`,
+/// using the shared Keychain Access Group with a 0o600 protected fallback for self-signed builds or offline test roots.
+enum ExitProxySecretStore {
+    private static let service = AppIdentity.bundleID + ".exit-proxy"
+    private static let account = "socks5-password"
+
+    private static func keychainQuery() -> [String: Any]? {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let group = AppIdentity.effectiveKeychainGroup, !group.isEmpty {
+            q[kSecAttrAccessGroup as String] = group
+        }
+        return q
+    }
+
+    private static func fallbackURL(root: URL?) -> URL? {
+        let dir = root ?? (try? WARPConfiguration.container())
+        return dir?.appendingPathComponent(".exit-proxy-secret")
+    }
+
+    static func load(root: URL? = nil) -> String {
+        if root == nil, var query = keychainQuery() {
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            if status == errSecSuccess, let data = item as? Data, let value = String(data: data, encoding: .utf8) {
+                return value
+            }
+        }
+        if let url = fallbackURL(root: root),
+           let data = try? Data(contentsOf: url),
+           let value = String(data: data, encoding: .utf8) {
+            return value
+        }
+        return ""
+    }
+
+    static func save(_ password: String, root: URL? = nil) {
+        if password.isEmpty {
+            if root == nil, let query = keychainQuery() {
+                SecItemDelete(query as CFDictionary)
+            }
+            if let url = fallbackURL(root: root) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return
+        }
+        let data = Data(password.utf8)
+        if root == nil, let query = keychainQuery() {
+            let attrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            var status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(query.merging(attrs, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+            }
+            if status == errSecSuccess {
+                if let url = fallbackURL(root: nil) { try? FileManager.default.removeItem(at: url) }
+                return
+            }
+        }
+        if let url = fallbackURL(root: root) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
 }

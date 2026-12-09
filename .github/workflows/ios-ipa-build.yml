@@ -54,17 +54,19 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/logs
-          SIM_DEST="$(xcrun simctl list devices available | grep -m1 -E 'iPhone [0-9]+' | sed -E 's/.*\(([0-9A-F-]+)\).*/id=\1/' || true)"
-          if [ -z "$SIM_DEST" ]; then
+          SIM_ID="$(xcrun simctl list devices available | grep -m1 -E 'iPhone [0-9]+' | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/' || true)"
+          if [ -n "$SIM_ID" ]; then
+            SIM_DEST="platform=iOS Simulator,id=$SIM_ID"
+          else
             SIM_DEST="generic/platform=iOS Simulator"
           fi
-          echo "Running DSVPNTests on platform=iOS Simulator,$SIM_DEST"
+          echo "Running DSVPNTests on $SIM_DEST"
           xcodebuild \
             -project DSVPN.xcodeproj \
             -scheme DSVPN \
             -configuration Debug \
             -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,$SIM_DEST" \
+            -destination "$SIM_DEST" \
             -derivedDataPath build/DerivedDataSim \
             CODE_SIGNING_ALLOWED=NO \
             test 2>&1 | tee build/logs/xcodebuild-test.log

@@ -25,8 +25,8 @@ final class WARPRegistrationTests: XCTestCase {
         return WARPRegistration(session: URLSession(configuration: configuration))
     }
     private func response(kind: WARPProtocol, identity: Bool = true) throws -> Data {
-        var value: [String: Any] = ["config": ["peers": [["public_key": kind == .masque ? WARPConfiguration.masquePeerPEM : WARPConfiguration.peerKey,
-            "endpoint": ["v4": kind == .masque ? "162.159.198.2:443" : "162.159.192.1:2408"]]],
+        var value: [String: Any] = ["config": ["peers": [["public_key": WARPConfiguration.peerKey,
+            "endpoint": ["v4": "162.159.192.1:2408"]]],
             "interface": ["addresses": ["v4": "172.16.0.2", "v6": "2606:4700:110::1234"]]]]
         if identity { value["id"] = "mock-device"; value["token"] = "mock-token"; value["client_id"] = Data([1, 2, 3]).base64EncodedString() }
         return try JSONSerialization.data(withJSONObject: value)
@@ -75,9 +75,9 @@ final class WARPRegistrationTests: XCTestCase {
             methods.append(request.httpMethod!)
             XCTAssertEqual(request.value(forHTTPHeaderField: "CF-Client-Version"), "a-6.35-4471")
             if request.httpMethod == "POST" { return (200, try response(kind: .wg)) }
-            return (200, try response(kind: .masque, identity: false))
+            return (200, try response(kind: .wg, identity: false))
         }
-        let account = try await registrar().ensureRegistered(kind: .masque, existing: nil) { try store.save($0) }
+        let account = try await registrar().ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
         XCTAssertEqual(methods, ["POST", "PATCH"])
         XCTAssertTrue(account.isRegistered)
         XCTAssertEqual(Data(base64Encoded: account.privateKey)?.prefix(2), Data([0x30, 0x77]))
@@ -106,21 +106,21 @@ final class WARPRegistrationTests: XCTestCase {
         }
         let registration = registrar()
         do {
-            _ = try await registration.ensureRegistered(kind: .wwarp, existing: nil,
+            _ = try await registration.ensureRegistered(kind: .awg, existing: nil,
                 checkpoint: { try store.save($0) }, progress: { await progress.append($0) })
             XCTFail("inner enrollment should have failed")
         } catch {}
-        let pending = try XCTUnwrap(store.load(.wwarp))
+        let pending = try XCTUnwrap(store.load(.awg))
         XCTAssertEqual(pending.id, "inner")
         XCTAssertEqual(pending.state, .enrolling)
         XCTAssertTrue(pending.outer?.identity.isRegistered == true)
         XCTAssertFalse(pending.isRegistered)
-        let completed = try await registration.ensureRegistered(kind: .wwarp, existing: pending) { try store.save($0) }
+        let completed = try await registration.ensureRegistered(kind: .awg, existing: pending) { try store.save($0) }
         XCTAssertTrue(completed.isRegistered)
         XCTAssertEqual(completed.privateKey, pending.privateKey)
         XCTAssertNotEqual(completed.privateKey, completed.outer?.identity.privateKey)
         XCTAssertEqual(completed.outer, pending.outer)
-        let reused = try await registration.ensureRegistered(kind: .wwarp, existing: completed) { try store.save($0) }
+        let reused = try await registration.ensureRegistered(kind: .awg, existing: completed) { try store.save($0) }
         XCTAssertEqual(reused, completed)
         XCTAssertEqual(requests, ["outer", "patch-outer", "inner", "patch-inner", "patch-inner"])
         XCTAssertNil(try store.load(.wg))
@@ -143,10 +143,10 @@ final class WARPRegistrationTests: XCTestCase {
         let store = MemoryAccounts()
         RegistrationURLProtocol.handler = { [self] _ in (200, try response(kind: .wg)) }
         do {
-            _ = try await registrar().ensureRegistered(kind: .masque, existing: nil) { try store.save($0) }
+            _ = try await registrar().ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
             XCTFail("a WireGuard peer must not complete MASQUE enrollment")
         } catch {}
-        let pending = try XCTUnwrap(store.load(.masque))
+        let pending = try XCTUnwrap(store.load(.wg))
         XCTAssertEqual(pending.state, .enrolling)
         XCTAssertFalse(pending.isRegistered)
         XCTAssertEqual(pending.id, "mock-device")

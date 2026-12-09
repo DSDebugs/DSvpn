@@ -9,8 +9,8 @@ final class TunnelSwitchTests: XCTestCase {
     private func account(_ kind: WARPProtocol = .wg) -> WARPAccount {
         var account = WARPAccount.make(kind: kind)
         account.id = "switch-test"; account.token = "mock"; account.ipv4 = "172.16.0.2"
-        account.ipv6 = WARPConfiguration.masqueIPv6
-        account.peerPublicKey = kind == .masque ? WARPConfiguration.masquePeerPEM : WARPConfiguration.peerKey
+        account.ipv6 = WARPConfiguration.defaultTunnelIPv6
+        account.peerPublicKey = WARPConfiguration.peerKey
         account.state = .registered
         return account
     }
