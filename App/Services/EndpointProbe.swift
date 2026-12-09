@@ -139,7 +139,12 @@ enum EndpointProbe {
                 try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
                     for (endpoint, port) in zip(wave, ports) {
                         group.addTask {
-                            let outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
+                            var outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
+                            if outcome == nil {
+                                try Task.checkCancellation()
+                                try? await Task.sleep(nanoseconds: 150_000_000)
+                                outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
+                            }
                             try Task.checkCancellation()
                             return (endpoint, outcome.map { Int($0.latencyMS) } ?? -1, outcome?.location)
                         }

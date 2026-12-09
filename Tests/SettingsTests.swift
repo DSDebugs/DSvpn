@@ -313,22 +313,6 @@ final class SettingsTests: XCTestCase {
         )
     }
 
-    func testDoubleHopExitProxyCodableAndValidation() throws {
-        var settings = UserSettings()
-        settings.exitProxyEnabled = true
-        settings.exitProxyHost = "203.0.113.10"
-        settings.exitProxyPort = 1080
-        settings.exitProxyUsername = "user"
-        settings.exitProxyPassword = "secret"
-        let validated = try settings.validated()
-        XCTAssertTrue(validated.hasActiveExitProxy)
-        XCTAssertEqual(validated.exitProxySummaryText, "203.0.113.10:1080")
-        let data = try JSONEncoder().encode(validated)
-        let decoded = try JSONDecoder().decode(UserSettings.self, from: data)
-        XCTAssertEqual(decoded.exitProxyHost, "203.0.113.10")
-        XCTAssertEqual(decoded.exitProxyPort, 1080)
-        XCTAssertEqual(decoded.exitProxyUsername, "user")
-    }
 
     func testFakeIPv6PoolAllocationAndLookup() {
         let pool = FakeIPv6Pool()
@@ -348,16 +332,4 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().sni, "dns.google")
     }
 
-    func testDoubleHopExitProxyDomainValidation() throws {
-        XCTAssertTrue(UserSettings.isValidExitProxyHost("203.0.113.10"))
-        XCTAssertTrue(UserSettings.isValidExitProxyHost("vps.example.com"))
-        XCTAssertFalse(UserSettings.isValidExitProxyHost("http://vps.example.com"))
-        XCTAssertFalse(UserSettings.isValidExitProxyHost("bad host"))
-        var settings = UserSettings()
-        settings.exitProxyEnabled = true
-        settings.exitProxyHost = "exit.my-ddns.org"
-        settings.exitProxyPort = 10808
-        let validated = try settings.validated()
-        XCTAssertEqual(validated.exitProxySummaryText, "exit.my-ddns.org:10808")
-    }
 }

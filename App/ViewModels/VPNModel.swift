@@ -335,6 +335,24 @@ final class VPNModel {
         }
         if !value.autoConnectAfterOptimization { pendingAutoConnect = nil }
         if old.autoFailover != value.autoFailover { updateWatchdog() }
+        if old.onDemandEnabled != value.onDemandEnabled, active, let manager {
+            manager.isOnDemandEnabled = value.onDemandEnabled
+            manager.onDemandRules = value.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
+            Task { @MainActor [weak self] in
+                do {
+                    try await manager.saveToPreferences()
+                } catch {
+                    guard let self else { return }
+                    manager.isOnDemandEnabled = old.onDemandEnabled
+                    manager.onDemandRules = old.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
+                    var reverted = self.settings
+                    reverted.onDemandEnabled = old.onDemandEnabled
+                    self.settings = reverted
+                    try? reverted.save(root: self.offlineSettingsRoot)
+                    self.errorMessage = "断网自动重连同步失败：\(error.localizedDescription)"
+                }
+            }
+        }
         if offlineSettingsRoot == nil { UserDefaults.standard.set(value.tunnelProtocol.rawValue, forKey: "selectedProtocol") }
         if connected, protocolChanged {
             beginProtocolSwitch(to: value.tunnelProtocol, previousSettings: old)
@@ -348,6 +366,8 @@ final class VPNModel {
                 }
             } else if old.privacyMode != value.privacyMode {
                 message = value.privacyMode == .strict ? "已开启强力隐私保护，断线锁网将在重新连接后完全生效" : "隐私保护设置已保存并将在隧道内自动同步"
+            } else if old.customDNS != value.customDNS {
+                message = "解析服务器已保存并将在隧道内自动同步"
             } else if old.measurementFingerprint != value.measurementFingerprint || old.cacheLifetime != value.cacheLifetime {
                 message = "设置已保存，网络与优选设置将在断开后应用"
             }

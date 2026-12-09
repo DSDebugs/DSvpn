@@ -205,7 +205,7 @@ extension VPNModel {
 
     func verifyCurrentTunnel() async throws -> LiveNodeProbe.Trace {
         guard systemConnected, let runtime = runtimeState else { throw WARPError.message("无法读取隧道状态。") }
-        let trace = try await LiveNodeProbe.verify(settings: runtime.settings, expectWARP: !runtime.settings.hasActiveExitProxy)
+        let trace = try await LiveNodeProbe.verify(settings: runtime.settings)
         try Task.checkCancellation()
         guard manager?.connection.status == .connected, runtimeState == runtime, !stoppingConnection else {
             throw WARPError.message("VPN 已断开。")
@@ -444,7 +444,6 @@ extension VPNModel {
         let preferences = settings.connectionSettings
         guard endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
         var redactedPreferences = preferences
-        redactedPreferences.exitProxyPassword = ""
         let manager = self.manager ?? NETunnelProviderManager()
         let config = NETunnelProviderProtocol()
         config.providerBundleIdentifier = WARPConfiguration.providerID

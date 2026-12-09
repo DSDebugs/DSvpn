@@ -139,7 +139,7 @@ struct NodePickerSheet: View {
                         if model.measuring || model.scanning {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label(t("刷新"), systemImage: "arrow.clockwise")
+                            Label(t("测速"), systemImage: "speedometer")
                                 .font(.subheadline)
                         }
                     }
@@ -212,8 +212,8 @@ struct NodePickerSheet: View {
             HStack(spacing: 0) {
                 summaryMetric(
                     title: t("延迟"),
-                    value: model.connectionLatency.map { "\($0) ms" } ?? "--",
-                    color: model.connectionLatency.map { DSTheme.latencyColor($0) } ?? .secondary
+                    value: model.connectionLatency.flatMap { $0 > 0 ? "\($0) ms" : nil } ?? "--",
+                    color: model.connectionLatency.flatMap { $0 > 0 ? DSTheme.latencyColor($0) : nil } ?? .secondary
                 )
                 Divider().frame(height: 26)
                 summaryMetric(
@@ -387,7 +387,7 @@ struct NodePickerSheet: View {
             ProgressView().controlSize(.small).tint(DSTheme.sapphire)
         } else {
             let color = DSTheme.latencyColor(latency)
-            let label = latency.map { $0 < 0 ? t("超时") : "\($0) ms" } ?? "—"
+            let label = latency.map { $0 < 0 ? t("超时") : ($0 > 0 ? "\($0) ms" : "—") } ?? "—"
             Text(label)
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(color)

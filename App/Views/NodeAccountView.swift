@@ -44,8 +44,11 @@ struct NodeAccountView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+        ZStack {
+            SettingsBentoBackground()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
                 // Card 1: 获取方式 (自动获取 | 我的账号)
                 VStack(alignment: .leading, spacing: 8) {
                     sectionHeader("获取方式")
@@ -321,12 +324,12 @@ struct NodeAccountView: View {
                     .background(cardSurface)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 28)
+                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+                .padding(.top, SettingsBentoMetrics.topPadding)
+                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
+            }
+            .scrollIndicators(.hidden)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
-        .scrollIndicators(.hidden)
         .navigationTitle(t("节点账号"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -364,12 +367,7 @@ struct NodeAccountView: View {
     }
 
     private var cardSurface: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(cardBackground)
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(cardBorder, lineWidth: 0.6)
-            )
+        SettingsBentoCardSurface()
     }
 
     private func startZeroTrustLogin() async {
@@ -512,19 +510,22 @@ struct ResolverSettingsView: View {
         let id: String
         let title: LocalizedText
         let subtitle: LocalizedText
+        let icon: String
+        let tint: Color
         let value: String
     }
 
     private static let presets: [Preset] = [
-        Preset(id: "quad9", title: "自动推荐 · Quad9 无日志", subtitle: "瑞士无日志加密解析，默认推荐", value: ""),
-        Preset(id: "adguard", title: "AdGuard 去广告加密", subtitle: "https://dns.adguard-dns.com/dns-query", value: "https://dns.adguard-dns.com/dns-query"),
-        Preset(id: "google", title: "Google 加密解析", subtitle: "https://dns.google/dns-query", value: "https://dns.google/dns-query")
+        Preset(id: "quad9", title: "自动推荐 · Quad9 无日志", subtitle: "瑞士无日志加密解析，默认推荐", icon: "shield.fill", tint: DSTheme.sapphire, value: ""),
+        Preset(id: "adguard", title: "AdGuard 去广告加密", subtitle: "https://dns.adguard-dns.com/dns-query", icon: "checkmark.shield.fill", tint: DSTheme.emerald, value: "https://dns.adguard-dns.com/dns-query"),
+        Preset(id: "google", title: "Google 加密解析", subtitle: "https://dns.google/dns-query", icon: "network", tint: .teal, value: "https://dns.google/dns-query")
     ]
 
     @State private var customInput: String
     @State private var errorMessage: String?
-    @State private var testing = false
-    @State private var testStatus: (ok: Bool, text: String)?
+    @State private var savedFeedback = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
 
     init(model: VPNModel) {
         self.model = model
@@ -534,73 +535,123 @@ struct ResolverSettingsView: View {
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     var body: some View {
-        Form {
-            Section {
-                ForEach(Self.presets) { preset in
-                    let isSelected = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines) == preset.value
-                    Button {
-                        customInput = preset.value
-                        save(preset.value)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(t(preset.title))
-                                    .foregroundStyle(Color(.label))
-                                Text(t(preset.subtitle))
-                                    .font(.caption)
-                                    .foregroundStyle(Color(.secondaryLabel))
+        ZStack {
+            SettingsBentoBackground()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
+                    SettingsBentoSection(title: t("常用无日志加密服务")) {
+                        ForEach(Array(Self.presets.enumerated()), id: \.element.id) { index, preset in
+                            let isSelected = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines) == preset.value
+                            Button {
+                                customInput = preset.value
+                                save(preset.value)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    SettingsGlassBadge(systemName: preset.icon, tint: preset.tint)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(t(preset.title))
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(Color(.label))
+                                        Text(t(preset.subtitle))
+                                            .font(.caption)
+                                            .foregroundStyle(Color(.secondaryLabel))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 10)
+                                    SettingsCheckCircle(selected: isSelected)
+                                }
+                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                .background(isSelected ? DSTheme.sapphire.opacity(isDark ? 0.12 : 0.06) : Color.clear)
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(DSTheme.sapphire)
+                            .buttonStyle(.plain)
+
+                            if index < Self.presets.count - 1 {
+                                SettingsHairlineDivider()
                             }
                         }
                     }
-                    .buttonStyle(.plain)
+
+                    SettingsBentoSection(
+                        title: t("自定义地址（支持 https:// 加密地址或 IP）"),
+                        footer: t("每行填写一个，最多 8 个；规则分流与全局模式都会生效。")
+                    ) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            TextField(t("留空自动使用无日志加密服务"), text: $customInput, axis: .vertical)
+                                .font(.system(.caption, design: .monospaced))
+                                .lineLimit(2...4)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .environment(\.layoutDirection, .leftToRight)
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(isDark ? Color.black.opacity(0.28) : Color(.tertiarySystemGroupedBackground))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .strokeBorder(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 0.8)
+                                        )
+                                )
+                                .accessibilityIdentifier("customDNSField")
+
+                            if let errorMessage {
+                                Text(errorMessage)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            } else if savedFeedback {
+                                Label(t(model.active ? "已保存，将在隧道内自动同步" : "解析地址已保存"), systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(DSTheme.emerald)
+                            }
+
+                            Button {
+                                save(customInput)
+                            } label: {
+                                Text(t("保存自定义解析地址"))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(
+                                                LinearGradient(
+                                                    colors: [Color(red: 0.14, green: 0.56, blue: 1.0), DSTheme.sapphire],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                            )
+                                            .shadow(color: DSTheme.sapphire.opacity(0.28), radius: 8, y: 3)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(16)
+                    }
                 }
-            } header: {
-                Text(t("常用无日志加密服务"))
+                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+                .padding(.top, SettingsBentoMetrics.topPadding)
+                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
-
-            Section {
-                TextField(t("留空自动使用无日志加密服务"), text: $customInput, axis: .vertical)
-                    .font(.system(.caption, design: .monospaced))
-                    .lineLimit(2...4)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .environment(\.layoutDirection, .leftToRight)
-                    .accessibilityIdentifier("customDNSField")
-
-                if let errorMessage {
-                    Text(errorMessage).font(.caption).foregroundStyle(.red)
-                }
-
-                Button(t("保存自定义解析地址")) {
-                    save(customInput)
-                }
-                .foregroundStyle(DSTheme.sapphire)
-            } header: {
-                Text(t("自定义地址（支持 https:// 加密地址或 IP）"))
-            } footer: {
-                Text(t("每行填写一个，最多 8 个；规则分流与全局模式都会生效。"))
-            }
+            .scrollIndicators(.hidden)
         }
-        .scrollIndicators(.hidden)
         .navigationTitle(t("解析服务器"))
         .navigationBarTitleDisplayMode(.inline)
+        .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
     private func save(_ raw: String) {
         var next = model.settings
         next.customDNS = raw
-        next.mtu = 0
         do {
             _ = try next.dnsServers()
             try model.applySettings(next)
             errorMessage = nil
+            savedFeedback = true
         } catch {
+            savedFeedback = false
             errorMessage = error.localizedDescription
         }
     }

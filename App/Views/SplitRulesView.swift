@@ -11,18 +11,21 @@ struct SplitRulesView: View {
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                heroSummaryCard
-                rulesListSection
-                importBottomButton
+        ZStack {
+            SettingsBentoBackground()
+
+            ScrollView {
+                VStack(spacing: SettingsBentoMetrics.sectionSpacing) {
+                    heroSummaryCard
+                    rulesListSection
+                    importBottomButton
+                }
+                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+                .padding(.top, SettingsBentoMetrics.topPadding)
+                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+            .scrollIndicators(.hidden)
         }
-        .scrollIndicators(.hidden)
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle(t("分流规则"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -109,6 +112,13 @@ struct SplitRulesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.updatingSplitRules)
+            }
+
+            if model.settings.routing.mode == .global {
+                Label(t("当前为全局模式，以下分流规则暂不生效"), systemImage: "info.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DSTheme.sapphire)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if model.needsInitialSplitRuleSync && !model.updatingSplitRules {
@@ -313,9 +323,7 @@ struct SplitRulesView: View {
     // MARK: - Helpers
 
     private var cardSurface: some View {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .fill(Color(.secondarySystemGroupedBackground))
-            .shadow(color: Color.black.opacity(isDark ? 0 : 0.04), radius: 8, y: 2)
+        SettingsBentoCardSurface()
     }
 
     private func actionColor(_ action: RuleAction) -> Color {

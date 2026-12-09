@@ -450,14 +450,14 @@ struct TrafficStatsSettingsView: View {
     private enum ClearAction: Identifiable {
         case today, month, all
         var id: Int { hashValue }
-        var title: String {
+        var title: LocalizedText {
             switch self {
             case .today: return "清除今日流量？"
             case .month: return "重置本月统计？"
             case .all: return "清空全部历史记录？"
             }
         }
-        var message: String {
+        var message: LocalizedText {
             switch self {
             case .today: return "将清零今天的上传与下载统计，并从累计流量中扣除今日用量。"
             case .month: return "将清除当前月度结算周期内的全部流量统计，无法恢复。"
@@ -472,112 +472,126 @@ struct TrafficStatsSettingsView: View {
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     var body: some View {
-        Form {
-            // Section 1: 统计配置
-            Section {
-                Toggle(isOn: setting(\.trafficStatsEnabled)) {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(systemName: "chart.bar.fill", color: DSTheme.sapphire)
-                        Text(t("开启流量统计"))
-                            .foregroundStyle(Color(.label))
-                    }
-                }
-                .tint(DSTheme.sapphire)
+        ZStack {
+            SettingsBentoBackground()
 
-                NavigationLink {
-                    SettingsSelectionList(
-                        title: t("统计周期"),
-                        choices: UserSettings.TrafficDisplayPeriod.allCases,
-                        selection: setting(\.trafficDisplayPeriod)
-                    ) { t(LocalizedText($0.label)) }
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(systemName: "calendar.badge.clock", color: .teal)
-                        Text(t("统计周期"))
-                            .foregroundStyle(Color(.label))
-                        Spacer(minLength: 12)
-                        Text(t(LocalizedText(model.settings.trafficDisplayPeriod.label)))
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .lineLimit(1)
-                    }
-                }
+            ScrollView {
+                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
+                    // Section 1: 统计配置
+                    SettingsBentoSection(title: t("统计配置")) {
+                        HStack(spacing: 12) {
+                            SettingsGlassBadge(systemName: "chart.bar.fill", tint: DSTheme.sapphire)
+                            Text(t("开启流量统计"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Color(.label))
+                            Spacer(minLength: 10)
+                            Toggle("", isOn: setting(\.trafficStatsEnabled))
+                                .labelsHidden()
+                                .tint(DSTheme.sapphire)
+                        }
+                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                        .padding(.vertical, 11)
 
-                NavigationLink {
-                    SettingsSelectionList(
-                        title: t("月度结算日"),
-                        choices: Array(1...28),
-                        selection: setting(\.trafficBillingDay)
-                    ) { "每月 \($0) 日" }
-                } label: {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(systemName: "calendar", color: .orange)
-                        Text(t("月度结算日"))
-                            .foregroundStyle(Color(.label))
-                        Spacer(minLength: 12)
-                        Text("每月 \(model.settings.trafficBillingDay) 日")
-                            .foregroundStyle(Color(.secondaryLabel))
-                            .lineLimit(1)
-                    }
-                }
+                        SettingsHairlineDivider()
 
-                Toggle(isOn: setting(\.trafficSplitNetworkType)) {
-                    HStack(spacing: 12) {
-                        SettingsIconBadge(systemName: "wifi", color: .indigo)
-                        Text(t("区分 Wi-Fi 与蜂窝"))
-                            .foregroundStyle(Color(.label))
+                        NavigationLink {
+                            SettingsSelectionList(
+                                title: t("统计周期"),
+                                choices: UserSettings.TrafficDisplayPeriod.allCases,
+                                selection: setting(\.trafficDisplayPeriod)
+                            ) { t(LocalizedText($0.label)) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "calendar.badge.clock", tint: .teal)
+                                Text(t("统计周期"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Spacer(minLength: 10)
+                                Text(t(LocalizedText(model.settings.trafficDisplayPeriod.label)))
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                                chevronIcon
+                            }
+                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        SettingsHairlineDivider()
+
+                        NavigationLink {
+                            SettingsSelectionList(
+                                title: t("月度结算日"),
+                                choices: Array(1...28),
+                                selection: setting(\.trafficBillingDay)
+                            ) { "每月 \($0) 日" }
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "calendar", tint: .orange)
+                                Text(t("月度结算日"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Spacer(minLength: 10)
+                                Text("每月 \(model.settings.trafficBillingDay) 日")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                                    .monospacedDigit()
+                                chevronIcon
+                            }
+                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        SettingsHairlineDivider()
+
+                        HStack(spacing: 12) {
+                            SettingsGlassBadge(systemName: "wifi", tint: .indigo)
+                            Text(t("区分 Wi-Fi 与蜂窝"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Color(.label))
+                            Spacer(minLength: 10)
+                            Toggle("", isOn: setting(\.trafficSplitNetworkType))
+                                .labelsHidden()
+                                .tint(DSTheme.sapphire)
+                        }
+                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                        .padding(.vertical, 11)
+                    }
+
+                    // Section 2: 数据清理
+                    SettingsBentoSection(title: t("数据清理")) {
+                        destructiveRow(title: t("仅清除今日流量"), icon: "trash") {
+                            pendingClear = .today
+                        }
+
+                        SettingsHairlineDivider()
+
+                        destructiveRow(title: t("重置本月统计"), icon: "arrow.counterclockwise") {
+                            pendingClear = .month
+                        }
+
+                        SettingsHairlineDivider()
+
+                        destructiveRow(title: t("清空全部历史记录"), icon: "trash.slash") {
+                            pendingClear = .all
+                        }
                     }
                 }
-                .tint(DSTheme.sapphire)
-            } header: {
-                Text(t("统计配置"))
+                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+                .padding(.top, SettingsBentoMetrics.topPadding)
+                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
-
-            // Section 2: 数据清理
-            Section {
-                Button(role: .destructive) {
-                    pendingClear = .today
-                } label: {
-                    HStack {
-                        Text(t("仅清除今日流量"))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(.tertiaryLabel))
-                    }
-                }
-
-                Button(role: .destructive) {
-                    pendingClear = .month
-                } label: {
-                    HStack {
-                        Text(t("重置本月统计"))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(.tertiaryLabel))
-                    }
-                }
-
-                Button(role: .destructive) {
-                    pendingClear = .all
-                } label: {
-                    HStack {
-                        Text(t("清空全部历史记录"))
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color(.tertiaryLabel))
-                    }
-                }
-            } header: {
-                Text(t("数据清理"))
-            }
+            .scrollIndicators(.hidden)
         }
-        .scrollIndicators(.hidden)
         .navigationTitle(t("流量统计设置"))
         .navigationBarTitleDisplayMode(.inline)
         .alert(
-            pendingClear?.title ?? "",
+            pendingClear.map { t($0.title) } ?? "",
             isPresented: Binding(get: { pendingClear != nil }, set: { if !$0 { pendingClear = nil } })
         ) {
             Button(t("取消"), role: .cancel) { pendingClear = nil }
@@ -592,7 +606,7 @@ struct TrafficStatsSettingsView: View {
                 pendingClear = nil
             }
         } message: {
-            Text(pendingClear?.message ?? "")
+            Text(pendingClear.map { t($0.message) } ?? "")
         }
         .alert(
             t("设置提示"),
@@ -603,6 +617,29 @@ struct TrafficStatsSettingsView: View {
             Text(validationError ?? "")
         }
         .preferredColorScheme(model.settings.theme.colorScheme)
+    }
+
+    private var chevronIcon: some View {
+        Image(systemName: "chevron.right")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color(.tertiaryLabel))
+    }
+
+    private func destructiveRow(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(role: .destructive, action: action) {
+            HStack(spacing: 12) {
+                SettingsGlassBadge(systemName: icon, tint: .red)
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.red)
+                Spacer()
+                chevronIcon
+            }
+            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func setting<Value>(_ keyPath: WritableKeyPath<UserSettings, Value>) -> Binding<Value> {

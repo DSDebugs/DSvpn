@@ -31,7 +31,6 @@ extension NativeL3Tunnel {
     /// unless idle under critical pressure.
     func handleMemoryPressureLocked(isCritical: Bool) {
         let maxDirectTCP: Int = isCritical ? 16 : 64
-        let maxDoubleHop: Int = isCritical ? 8 : 32
         let maxFakeIPs: Int = isCritical ? 256 : 1024
         let maxLogs: Int = isCritical ? 20 : 60
         let maxDirectUDP: Int = isCritical ? 16 : 64
@@ -39,11 +38,11 @@ extension NativeL3Tunnel {
         // 0. Downshift Rust smoltcp TCP buffer size (64 KiB -> 16 KiB) for new connections under memory pressure.
         if let appStack = l4Stack {
             dsvpn_l4_set_low_memory(appStack, 1)
-            _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP + maxDoubleHop)
+            _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP)
         }
         if let tunnelStack = inTunnelStack {
             dsvpn_l4_set_low_memory(tunnelStack, 1)
-            _ = dsvpn_l4_purge_under_pressure(tunnelStack, maxDoubleHop + 1)
+            _ = dsvpn_l4_purge_under_pressure(tunnelStack, 1)
         }
 
         // 1. Evict oldest direct TCP flows in Swift+Rust lockstep so no NWTCPConnection/NWConnection leaks.
@@ -56,21 +55,6 @@ extension NativeL3Tunnel {
         }
 
         // 2. Evict oldest double-hop flows in Swift+Rust lockstep (releases inTunnelLocalPorts; never touches DoT flow).
-        if doubleHopFlows.count > maxDoubleHop {
-            let sorted = doubleHopFlows.values.sorted { $0.lastActive < $1.lastActive }
-            let excess = doubleHopFlows.count - maxDoubleHop
-            for flow in sorted.prefix(excess) {
-                doubleHopFlows.removeValue(forKey: flow.appFlowID)
-                doubleHopTuples.removeValue(forKey: flow.tupleKey)
-                if let appStack = l4Stack {
-                    dsvpn_l4_tcp_abort(appStack, flow.appFlowID)
-                }
-                if let tunnelStack = inTunnelStack {
-                    dsvpn_l4_tcp_abort(tunnelStack, flow.exitFlowID)
-                }
-                releaseInTunnelPortLocked(flow.localPort)
-            }
-        }
 
         // 3. Evict excess direct UDP NAT sessions.
         while directUDPSessions.count > maxDirectUDP {
@@ -109,23 +93,4 @@ extension NativeL3Tunnel {
         }
     }
 
-    /// Detects IPv4 or IPv6 UDP packets targeting port 443 (QUIC / HTTP/3).
-    /// Dropped in double-hop mode when `exitProxyBlockQuicUDP` is enabled so apps cleanly fall back
-    /// to TCP/443 HTTPS through the SOCKS5 exit proxy, eliminating TCP/UDP IP exit split.
-    func isQuicUDP443Packet(_ packet: Data) -> Bool {
-        guard packet.count >= 28 else { return false }
-        let version = packet[0] >> 4
-        if version == 4 {
-            guard packet[9] == 17 else { return false }
-            let ihl = Int(packet[0] & 0x0F) * 4
-            guard ihl >= 20, packet.count >= ihl + 8 else { return false }
-            let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-            return dstPort == 443
-        } else if version == 6 {
-            guard packet.count >= 48, packet[6] == 17 else { return false }
-            let dstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
-            return dstPort == 443
-        }
-        return false
-    }
 }

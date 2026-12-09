@@ -31,34 +31,6 @@ extension NativeL3Tunnel {
         let remotePort: UInt16
     }
 
-    /// Represents a double-hop TCP flow: iOS app <-> `l4Stack` (appFlowID) <-> `inTunnelStack` (exitFlowID) -> WARP -> Exit SOCKS5 VPS -> Target.
-    final class DoubleHopFlow {
-        enum Phase { case connecting, greetingSent, authSent, connectSent, established, closed }
-        let appFlowID: UInt64
-        let exitFlowID: UInt64
-        let localPort: UInt16
-        let tupleKey: String
-        let targetHost: String?
-        let targetIPv4: UInt32
-        let targetPort: UInt16
-        var phase: Phase = .connecting
-        var rxNegotiationBuf = Data()
-        var pendingFromApp = Data()
-        var pendingToApp = Data()
-        var lastActive: TimeInterval
-
-        init(appFlowID: UInt64, exitFlowID: UInt64, localPort: UInt16, tupleKey: String,
-             targetHost: String?, targetIPv4: UInt32, targetPort: UInt16, now: TimeInterval) {
-            self.appFlowID = appFlowID
-            self.exitFlowID = exitFlowID
-            self.localPort = localPort
-            self.tupleKey = tupleKey
-            self.targetHost = targetHost
-            self.targetIPv4 = targetIPv4
-            self.targetPort = targetPort
-            self.lastActive = now
-        }
-    }
 
     /// Persistent RFC 7858 DNS-over-TLS session over `inTunnelStack` (port 853 inside WARP).
     /// Multiplexes concurrent A / AAAA queries by DNS `txID` over a single warm TLS 1.3 connection,
@@ -68,7 +40,6 @@ extension NativeL3Tunnel {
             let qname: String
             let qtype: UInt16
             let sentAt: TimeInterval
-            let isExitProxyResolve: Bool
         }
 
         let localPort: UInt16
@@ -138,7 +109,6 @@ extension NativeL3Tunnel {
     func startInTunnelDoTQueryLocked(
         qname: String,
         qtype: UInt16,
-        isExitProxyResolve: Bool = false,
         handle: OpaquePointer,
         outgoing: inout [Data]
     ) -> Bool {
@@ -163,7 +133,7 @@ extension NativeL3Tunnel {
         framed.append(query)
 
         session.inFlightByTxID[txID] = InTunnelDoTSession.PendingQuery(
-            qname: qname, qtype: qtype, sentAt: now, isExitProxyResolve: isExitProxyResolve
+            qname: qname, qtype: qtype, sentAt: now
         )
         session.lastActivity = now
 
@@ -311,13 +281,6 @@ extension NativeL3Tunnel {
 
             let txID = (UInt16(dnsPayload[0]) << 8) | UInt16(dnsPayload[1])
             guard let pending = session.inFlightByTxID.removeValue(forKey: txID) else { continue }
-            if pending.isExitProxyResolve {
-                if let realIP = Self.firstARecordIPv4(from: dnsPayload) {
-                    resolvedExitProxyIPv4 = realIP
-                    exitProxyResolvedExpiresAt = ProcessInfo.processInfo.systemUptime + 300
-                }
-                continue
-            }
             guard running, let handle else { continue }
             if pending.qtype == 1 {
                 if let realIP = Self.firstARecordIPv4(from: dnsPayload) {
@@ -349,7 +312,7 @@ extension NativeL3Tunnel {
 
         guard fallbackPending, let handle, let udp = udpSession else { return }
         var toNet: [Data] = []
-        for q in orphaned where !q.isExitProxyResolve {
+        for q in orphaned {
             if privacyMode != .strict, q.qtype == 1, pendingProxyDNAT[q.qname] != nil {
                 enqueueInTunnelProxyDNSLocked(qname: q.qname, handle: handle, outgoing: &toNet)
             } else if q.qtype == 1 {
@@ -361,24 +324,6 @@ extension NativeL3Tunnel {
         if !toNet.isEmpty { sendNetworkDatagrams(toNet, via: udp) }
     }
 
-    /// Resolves `exitProxyHost` when configured as a domain name (DDNS / FQDN) via DoH or in-tunnel DoT.
-    func ensureExitProxyHostResolvedLocked(handle: OpaquePointer, outgoing: inout [Data]) -> UInt32? {
-        guard exitProxyEnabled, !exitProxyHost.isEmpty else { return nil }
-        if let literal = Self.parseIPv4(exitProxyHost) {
-            resolvedExitProxyIPv4 = literal
-            return literal
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let cached = resolvedExitProxyIPv4, now < exitProxyResolvedExpiresAt {
-            return cached
-        }
-        // Resolve directly via in-tunnel DoT to avoid URLSession utun deadlock.
-        if now - exitProxyLastResolveAttemptAt >= 3.0 {
-            exitProxyLastResolveAttemptAt = now
-            _ = startInTunnelDoTQueryLocked(qname: exitProxyHost, qtype: 1, isExitProxyResolve: true, handle: handle, outgoing: &outgoing)
-        }
-        return resolvedExitProxyIPv4
-    }
 
     // MARK: - 2 & 3. Dynamic SNI Steering (TCP TLS/HTTP + UDP 443 QUIC Initial)
 

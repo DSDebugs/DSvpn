@@ -157,21 +157,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var nextInTunnelPort: UInt16 = 50000
     var inTunnelDoTSession: InTunnelDoTSession?
     var nextDoTTxID: UInt16 = 1
-    var exitProxyResolvedExpiresAt: TimeInterval = 0
-    var exitProxyLastResolveAttemptAt: TimeInterval = 0
     var inTunnelDoTIP: String = "9.9.9.9"
     var inTunnelDoTSNI: String = "dns.quad9.net"
     var inTunnelDoTPort: UInt16 = 853
-    var exitProxyEnabled = false
-    var exitProxyHost = ""
-    var exitProxyPort: UInt16 = 1080
-    var exitProxyUsername = ""
-    var exitProxyPassword = ""
-    var exitProxyBlockQuicUDP = true
     var memoryPressureSource: DispatchSourceMemoryPressure?
-    var resolvedExitProxyIPv4: UInt32?
-    var doubleHopFlows: [UInt64: DoubleHopFlow] = [:]
-    var doubleHopTuples: [String: UInt64] = [:]
     var proxyDNSv6Cache: [String: (ip: Data, expiresAt: TimeInterval)] = [:]
     var pendingProxyDNATv6: [String: [PendingDNATv6Packet]] = [:]
     var proxyRevDNATv6: [ReverseDNATv6Key: (fakeIPv6: Data, lastUsed: TimeInterval)] = [:]
@@ -299,15 +288,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
             inTunnelDoTIP = dot.ip
             inTunnelDoTSNI = dot.sni
             inTunnelDoTPort = dot.port
-            exitProxyEnabled = preferences.hasActiveExitProxy
-            exitProxyHost = preferences.exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-            exitProxyPort = UInt16(max(1, min(65535, preferences.exitProxyPort)))
-            exitProxyUsername = preferences.exitProxyUsername
-            exitProxyPassword = preferences.exitProxyPassword
-            exitProxyBlockQuicUDP = preferences.exitProxyBlockQuicUDP
-            resolvedExitProxyIPv4 = Self.parseIPv4(exitProxyHost)
-            exitProxyResolvedExpiresAt = resolvedExitProxyIPv4 != nil ? .infinity : 0
-            exitProxyLastResolveAttemptAt = 0
             teardownPersistentDoTSessionLocked(fallbackPending: false)
             proxyDoHCooldownUntil = 0
             directDoHCooldownUntil = 0
@@ -634,7 +614,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     self.flushExpiredDirectDNSLocked(handle: handle, session: session)
                 }
                 self.flushExpiredDirectUDPFlowsLocked()
-                if !self.directTCPFlows.isEmpty || !self.doubleHopFlows.isEmpty {
+                if !self.directTCPFlows.isEmpty {
                     self.pollL4AndPumpLocked()
                     self.flushExpiredDirectTCPFlowsLocked()
                 }
@@ -649,7 +629,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 // Downshift to 5s idle cadence when no active L4/UDP/DNS flows and no recent packet I/O.
                 if self.powerState == .active,
                    self.directTCPFlows.isEmpty,
-                   self.doubleHopFlows.isEmpty,
                    self.directUDPSessions.isEmpty,
                    self.pendingDirectDNS.isEmpty,
                    self.pendingProxyDNAT.isEmpty,
@@ -722,24 +701,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                         continue
                                     }
                                 }
-                                if self.exitProxyEnabled, self.exitProxyBlockQuicUDP, self.isQuicUDP443Packet(packet) {
-                                    continue
-                                }
-                                // Double-hop IPv6 anti-leak: block raw IPv6 TCP from bypassing the IPv4 SOCKS5 exit proxy.
-                                if self.exitProxyEnabled, packet.count >= 40, (packet[0] >> 4) == 6, packet[6] == 6 {
-                                    continue
-                                }
-                                if self.exitProxyEnabled, packet.count >= 40, (packet[0] >> 4) == 4, packet[9] == 6 {
-                                    let ihl = Int(packet[0] & 0x0F) * 4
-                                    if ihl >= 20, packet.count >= ihl + 20 {
-                                        let dstIP = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
-                                        let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-                                        if self.handleDoubleHopTCPLocked(targetHost: nil, targetIPv4: dstIP, targetPort: dstPort, packet: packet, ihl: ihl, handle: handle, outgoing: &outgoing) {
-                                            didIngestL4 = true
-                                            continue
-                                        }
-                                    }
-                                }
                             case .drop:
                                 continue
                             case .localReply(let reply, let af):
@@ -761,14 +722,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 didIngestL4 = true
                                 continue
                             case .proxyFakeIP(let qname, let fakeIP, let proto, let srcPort, let dstPort, let origPacket, let ihl):
-                                if proto == 17, dstPort == 443, self.exitProxyEnabled, self.exitProxyBlockQuicUDP {
-                                    continue
-                                }
-                                if proto == 6, self.exitProxyEnabled,
-                                   self.handleDoubleHopTCPLocked(targetHost: qname, targetIPv4: fakeIP, targetPort: dstPort, packet: origPacket, ihl: ihl, handle: handle, outgoing: &outgoing) {
-                                    didIngestL4 = true
-                                    continue
-                                }
                                 guard let rewritten = self.resolveOrQueueProxyFakeIPLocked(
                                     qname: qname, fakeIP: fakeIP, proto: proto,
                                     srcPort: srcPort, dstPort: dstPort, packet: origPacket,
@@ -776,12 +729,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 ) else { continue }
                                 wirePacket = rewritten
                             case .proxyFakeIPv6(let qname, let fakeIPv6, let proto, let srcPort, let dstPort, let origPacket):
-                                if self.exitProxyEnabled, proto == 6 {
-                                    continue
-                                }
-                                if proto == 17, dstPort == 443, self.exitProxyEnabled, self.exitProxyBlockQuicUDP {
-                                    continue
-                                }
                                 guard let rewritten = self.resolveOrQueueProxyFakeIPv6Locked(
                                     qname: qname, fakeIPv6: fakeIPv6, proto: proto,
                                     srcPort: srcPort, dstPort: dstPort, packet: origPacket,

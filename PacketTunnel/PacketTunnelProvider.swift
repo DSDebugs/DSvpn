@@ -84,12 +84,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 preferences.doNotSetDNS = latest.doNotSetDNS
                 preferences.autoFailover = latest.autoFailover
                 preferences.onDemandEnabled = latest.onDemandEnabled
-                preferences.exitProxyEnabled = latest.exitProxyEnabled
-                preferences.exitProxyHost = latest.exitProxyHost
-                preferences.exitProxyPort = latest.exitProxyPort
-                preferences.exitProxyUsername = latest.exitProxyUsername
-                preferences.exitProxyPassword = latest.exitProxyPassword
-                preferences.exitProxyBlockQuicUDP = latest.exitProxyBlockQuicUDP
                 preferences.trafficStatsEnabled = latest.trafficStatsEnabled
                 preferences.trafficDisplayPeriod = latest.trafficDisplayPeriod
                 preferences.trafficBillingDay = latest.trafficBillingDay
@@ -401,12 +395,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             desired.customDNS = latest.customDNS
             desired.doNotSetDNS = latest.doNotSetDNS
             desired.autoFailover = latest.autoFailover
-            desired.exitProxyEnabled = latest.exitProxyEnabled
-            desired.exitProxyHost = latest.exitProxyHost
-            desired.exitProxyPort = latest.exitProxyPort
-            desired.exitProxyUsername = latest.exitProxyUsername
-            desired.exitProxyPassword = latest.exitProxyPassword
-            desired.exitProxyBlockQuicUDP = latest.exitProxyBlockQuicUDP
             desired.trafficStatsEnabled = latest.trafficStatsEnabled
             desired.trafficDisplayPeriod = latest.trafficDisplayPeriod
             desired.trafficBillingDay = latest.trafficBillingDay
@@ -649,12 +637,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             || previous.settings.privacyMode != next.settings.privacyMode
             || previous.settings.customDNS != next.settings.customDNS
             || previous.settings.doNotSetDNS != next.settings.doNotSetDNS
-            || previous.settings.exitProxyEnabled != next.settings.exitProxyEnabled
-            || previous.settings.exitProxyHost != next.settings.exitProxyHost
-            || previous.settings.exitProxyPort != next.settings.exitProxyPort
-            || previous.settings.exitProxyUsername != next.settings.exitProxyUsername
-            || previous.settings.exitProxyPassword != next.settings.exitProxyPassword
-            || previous.settings.exitProxyBlockQuicUDP != next.settings.exitProxyBlockQuicUDP
         if changeEndpoint || changePolicy {
             guard let oldAccount = activeAccount else { throw WARPError.message("隧道身份不可用。") }
             let account = changeEndpoint ? (targetAccount ?? oldAccount) : oldAccount

@@ -40,6 +40,13 @@ struct UserSettings: Codable, Equatable, Sendable {
             case .strict: return "强力保护"
             }
         }
+        var homeShortCaption: String {
+            switch self {
+            case .off: return "普通连接 · 追求极致兼容"
+            case .standard: return "日常推荐 · 安全流畅兼顾"
+            case .strict: return "高度防护 · 严密保护隐私"
+            }
+        }
         var summaryText: String {
             switch self {
             case .off: return "仅使用普通网络解析，适合公司或校园内网排查故障时临时使用"
@@ -138,12 +145,6 @@ struct UserSettings: Codable, Equatable, Sendable {
     var customDNS = ""
     var privacyMode: PrivacyProtectionMode = .standard
     var accountMode: AccountMode = .auto
-    var exitProxyEnabled = false
-    var exitProxyHost = ""
-    var exitProxyPort = 1080
-    var exitProxyUsername = ""
-    var exitProxyPassword = ""
-    var exitProxyBlockQuicUDP = true
     var doNotSetDNS = false
     var strength: Strength = .medium
     var autoConnectAfterOptimization = false
@@ -171,7 +172,6 @@ struct UserSettings: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case protocolPreference, tunnelProtocol, autoFailover, onDemandEnabled, theme, language, addressFamily, mtu, customDNS, privacyMode, accountMode, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization, routing
-        case exitProxyEnabled, exitProxyHost, exitProxyPort, exitProxyUsername, exitProxyPassword, exitProxyBlockQuicUDP
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
@@ -195,12 +195,6 @@ struct UserSettings: Codable, Equatable, Sendable {
             privacyMode = legacyLeak ? .standard : .off
         }
         accountMode = try c.decodeIfPresent(AccountMode.self, forKey: .accountMode) ?? accountMode
-        exitProxyEnabled = try c.decodeIfPresent(Bool.self, forKey: .exitProxyEnabled) ?? exitProxyEnabled
-        exitProxyHost = try c.decodeIfPresent(String.self, forKey: .exitProxyHost) ?? exitProxyHost
-        exitProxyPort = try c.decodeIfPresent(Int.self, forKey: .exitProxyPort) ?? exitProxyPort
-        exitProxyUsername = try c.decodeIfPresent(String.self, forKey: .exitProxyUsername) ?? exitProxyUsername
-        exitProxyPassword = try c.decodeIfPresent(String.self, forKey: .exitProxyPassword) ?? exitProxyPassword
-        exitProxyBlockQuicUDP = try c.decodeIfPresent(Bool.self, forKey: .exitProxyBlockQuicUDP) ?? exitProxyBlockQuicUDP
         doNotSetDNS = try c.decodeIfPresent(Bool.self, forKey: .doNotSetDNS) ?? doNotSetDNS
         strength = try c.decodeIfPresent(Strength.self, forKey: .strength) ?? strength
         autoConnectAfterOptimization = try c.decodeIfPresent(Bool.self, forKey: .autoConnectAfterOptimization) ?? autoConnectAfterOptimization
@@ -250,15 +244,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         guard (1...30).contains(probeTimeout) else { throw WARPError.message("探测超时应为 1–30 秒。") }
         guard !(doNotSetDNS && dnsLeakProtection) else { throw WARPError.message("保留系统 DNS 时无法同时启用 DNS 防泄漏。") }
         if !doNotSetDNS { _ = try dnsServers() }
-        let trimmedExitHost = exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        if exitProxyEnabled {
-            guard Self.isValidExitProxyHost(trimmedExitHost), (1...65535).contains(exitProxyPort) else {
-                throw WARPError.message("启用双跳出口时请填写有效的服务器 IP 或域名，以及 1–65535 端口。")
-            }
-        }
         var value = self
-        value.exitProxyHost = trimmedExitHost
-        value.exitProxyPort = max(1, min(65535, exitProxyPort))
         value.trafficBillingDay = max(1, min(28, trafficBillingDay))
         value.language = language.resolved
         return value
@@ -339,14 +325,8 @@ struct UserSettings: Codable, Equatable, Sendable {
         let url = directory.appendingPathComponent("settings.json")
         if FileManager.default.fileExists(atPath: url.path) {
             let decoded = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-            var value = try decoded.validated()
-            let hadLegacyPlaintextPassword = !value.exitProxyPassword.isEmpty
-            if hadLegacyPlaintextPassword {
-                ExitProxySecretStore.save(value.exitProxyPassword, root: root)
-            } else {
-                value.exitProxyPassword = ExitProxySecretStore.load(root: root)
-            }
-            if decoded.language == .system || hadLegacyPlaintextPassword {
+            let value = try decoded.validated()
+            if decoded.language == .system {
                 try value.save(root: root)
             }
             return value
@@ -357,44 +337,16 @@ struct UserSettings: Codable, Equatable, Sendable {
             value.addressFamily = preferences.addressFamily
         }
         if let raw = UserDefaults.standard.string(forKey: "selectedProtocol"), let kind = WARPProtocol(rawValue: raw) { value.tunnelProtocol = kind }
-        value.exitProxyPassword = ExitProxySecretStore.load(root: root)
         try value.save(root: root)
         return value
     }
     func save(root: URL? = nil) throws {
         let validated = try validated()
-        ExitProxySecretStore.save(validated.exitProxyPassword, root: root)
-        var diskCopy = validated
-        // Never persist plaintext exitProxyPassword in settings.json; stored in Keychain/protected secret store.
-        diskCopy.exitProxyPassword = ""
         let directory = try root ?? WARPConfiguration.container()
-        try JSONEncoder().encode(diskCopy).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try JSONEncoder().encode(validated).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         if root == nil { validated.language.persistSelection() }
     }
 
-    static func isValidExitProxyHost(_ raw: String) -> Bool {
-        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty, host.count <= 253, !host.contains("://"), !host.contains("/"), !host.contains(" "), !host.contains("%") else {
-            return false
-        }
-        if IPAddressFamily.ipv4.contains(host) { return true }
-        guard host.contains("."), !host.allSatisfy({ $0.isNumber || $0 == "." }) else { return false }
-        return host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
-            !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-"
-            && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
-        }
-    }
-
-    /// Whether a usable double-hop exit SOCKS5 proxy is enabled and configured.
-    var hasActiveExitProxy: Bool {
-        exitProxyEnabled && !exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (1...65535).contains(exitProxyPort)
-    }
-
-    var exitProxySummaryText: String {
-        let host = exitProxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard exitProxyEnabled, !host.isEmpty else { return "关闭" }
-        return "\(host):\(exitProxyPort)"
-    }
 
     /// Preferred in-tunnel DNS-over-TLS endpoint (IP, SNI host, port) for split-mode encrypted fallback.
     func preferredInTunnelDoTEndpoint() -> (ip: String, sni: String, port: UInt16) {
@@ -420,75 +372,3 @@ struct UserSettings: Codable, Equatable, Sendable {
     }
 }
 
-/// Stores the double-hop SOCKS5 exit proxy password outside `settings.json`,
-/// using the shared Keychain Access Group with a 0o600 protected fallback for self-signed builds or offline test roots.
-enum ExitProxySecretStore {
-    private static let service = AppIdentity.bundleID + ".exit-proxy"
-    private static let account = "socks5-password"
-
-    private static func keychainQuery() -> [String: Any]? {
-        var q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        if let group = AppIdentity.effectiveKeychainGroup, !group.isEmpty {
-            q[kSecAttrAccessGroup as String] = group
-        }
-        return q
-    }
-
-    private static func fallbackURL(root: URL?) -> URL? {
-        let dir = root ?? (try? WARPConfiguration.container())
-        return dir?.appendingPathComponent(".exit-proxy-secret")
-    }
-
-    static func load(root: URL? = nil) -> String {
-        if root == nil, var query = keychainQuery() {
-            query[kSecReturnData as String] = true
-            query[kSecMatchLimit as String] = kSecMatchLimitOne
-            var item: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &item)
-            if status == errSecSuccess, let data = item as? Data, let value = String(data: data, encoding: .utf8) {
-                return value
-            }
-        }
-        if let url = fallbackURL(root: root),
-           let data = try? Data(contentsOf: url),
-           let value = String(data: data, encoding: .utf8) {
-            return value
-        }
-        return ""
-    }
-
-    static func save(_ password: String, root: URL? = nil) {
-        if password.isEmpty {
-            if root == nil, let query = keychainQuery() {
-                SecItemDelete(query as CFDictionary)
-            }
-            if let url = fallbackURL(root: root) {
-                try? FileManager.default.removeItem(at: url)
-            }
-            return
-        }
-        let data = Data(password.utf8)
-        if root == nil, let query = keychainQuery() {
-            let attrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            ]
-            var status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-            if status == errSecItemNotFound {
-                status = SecItemAdd(query.merging(attrs, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
-            }
-            if status == errSecSuccess {
-                if let url = fallbackURL(root: nil) { try? FileManager.default.removeItem(at: url) }
-                return
-            }
-        }
-        if let url = fallbackURL(root: root) {
-            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        }
-    }
-}

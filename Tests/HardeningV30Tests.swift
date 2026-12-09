@@ -52,10 +52,10 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertFalse(ep.host.contains(":"))
     }
 
-    func testLiveNodeProbeDoubleHopTraceValidation() {
-        let doubleHopTrace = Data("fl=12f34\nh=www.cloudflare.com\nip=203.0.113.10\nloc=JP\nwarp=off\n".utf8)
-        XCTAssertFalse(LiveNodeProbe.confirmsWARP(doubleHopTrace))
-        XCTAssertTrue(LiveNodeProbe.confirmsReachableTrace(doubleHopTrace))
+    func testLiveNodeProbeWARPOffRejected() {
+        let warpOffTrace = Data("fl=12f34\nh=www.cloudflare.com\nip=203.0.113.10\nloc=JP\nwarp=off\n".utf8)
+        XCTAssertFalse(LiveNodeProbe.confirmsWARP(warpOffTrace))
+        XCTAssertTrue(LiveNodeProbe.confirmsReachableTrace(warpOffTrace))
 
         let warpTrace = Data("fl=12f34\nip=104.28.1.2\nloc=US\nwarp=on\n".utf8)
         XCTAssertTrue(LiveNodeProbe.confirmsWARP(warpTrace))
@@ -277,6 +277,6 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.8")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.18")
     }
 }

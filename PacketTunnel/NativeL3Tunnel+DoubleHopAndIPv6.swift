@@ -5,78 +5,9 @@ import Network
 import NetworkExtension
 import os
 
-// MARK: - Double-Hop SOCKS5 Exit Proxy & IPv6 FakeIP L4/DNAT
+// MARK: - In-Tunnel DoT & IPv6 FakeIP L4/DNAT
 
 extension NativeL3Tunnel {
-    func handleDoubleHopTCPLocked(
-        targetHost: String?,
-        targetIPv4: UInt32,
-        targetPort: UInt16,
-        packet: Data,
-        ihl: Int,
-        handle: OpaquePointer,
-        outgoing: inout [Data]
-    ) -> Bool {
-        guard exitProxyEnabled, exitProxyPort > 0 else { return false }
-        // Cold-start anti-leak: if exit proxy domain is still resolving via DoT, consume (drop) packet
-        // instead of returning false and leaking directly out WARP; TCP client retries SYN once resolved.
-        guard let exitIP = ensureExitProxyHostResolvedLocked(handle: handle, outgoing: &outgoing) else { return true }
-        guard packet.count >= ihl + 20 else { return false }
-        if l4Stack == nil { l4Stack = dsvpn_l4_new(currentMTU) }
-        guard let appStack = l4Stack, let tunnelStack = ensureInTunnelStackLocked() else { return false }
-
-        let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
-        let dstIP = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
-        let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
-        let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-        if dstIP == exitIP && dstPort == exitProxyPort { return false }
-        let tupleKey = "dh:\(srcIP):\(srcPort):\(dstIP):\(dstPort)"
-
-        if let existingID = doubleHopTuples[tupleKey], let flow = doubleHopFlows[existingID] {
-            flow.lastActive = ProcessInfo.processInfo.systemUptime
-            _ = packet.withUnsafeBytes { buf in
-                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
-                return dsvpn_l4_ingest_packet(appStack, base, buf.count)
-            }
-            pumpInTunnelStackLocked(handle: handle, outgoing: &outgoing)
-            return true
-        }
-
-        let flags = packet[ihl + 13]
-        guard (flags & 0x02) != 0 && (flags & 0x10) == 0 else { return false }
-        guard doubleHopFlows.count < 128 else { return false }
-
-        let localPort = allocInTunnelPortLocked()
-        guard localPort != 0 else { return false }
-        let appFlowID = dsvpn_l4_open_tcp(appStack, dstIP, dstPort)
-        guard appFlowID != 0 else {
-            releaseInTunnelPortLocked(localPort)
-            return false
-        }
-        let warpIP = warpLocalIPv4Locked()
-        let exitFlowID = dsvpn_l4_connect_tcp(tunnelStack, warpIP, localPort, exitIP, exitProxyPort)
-        guard exitFlowID != 0 else {
-            dsvpn_l4_tcp_abort(appStack, appFlowID)
-            releaseInTunnelPortLocked(localPort)
-            return false
-        }
-
-        let flow = DoubleHopFlow(
-            appFlowID: appFlowID, exitFlowID: exitFlowID, localPort: localPort,
-            tupleKey: tupleKey, targetHost: targetHost, targetIPv4: targetIPv4,
-            targetPort: targetPort, now: ProcessInfo.processInfo.systemUptime
-        )
-        doubleHopFlows[appFlowID] = flow
-        doubleHopTuples[tupleKey] = appFlowID
-
-        _ = packet.withUnsafeBytes { buf in
-            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
-            return dsvpn_l4_ingest_packet(appStack, base, buf.count)
-        }
-        pumpInTunnelStackLocked(handle: handle, outgoing: &outgoing)
-        return true
-    }
-
     func handleInTunnelTCPPacketLocked(_ packet: Data, handle: OpaquePointer, toNetwork: inout [Data]) -> Bool {
         guard !inTunnelLocalPorts.isEmpty, let stack = inTunnelStack else { return false }
         guard packet.count >= 40, (packet[0] >> 4) == 4, packet[9] == 6 else { return false }
@@ -130,152 +61,6 @@ extension NativeL3Tunnel {
             }
         }
 
-        // 2. Pump active Double-Hop SOCKS5 flows
-        var deadDoubleHop: [UInt64] = []
-        if let appStack = l4Stack {
-            if !doubleHopFlows.isEmpty {
-                _ = dsvpn_l4_poll(appStack, nowMs)
-            }
-            for (appID, flow) in doubleHopFlows {
-                let exitState = dsvpn_l4_tcp_state(stack, flow.exitFlowID)
-                let appState = dsvpn_l4_tcp_state(appStack, appID)
-                if exitState <= 0 || appState <= 0 || now - flow.lastActive > 120 {
-                    deadDoubleHop.append(appID)
-                    continue
-                }
-                switch flow.phase {
-                case .connecting:
-                    if exitState == 2 {
-                        let greeting: [UInt8] = exitProxyUsername.isEmpty ? [0x05, 0x01, 0x00] : [0x05, 0x02, 0x00, 0x02]
-                        _ = greeting.withUnsafeBufferPointer { dsvpn_l4_tcp_send(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                        flow.phase = .greetingSent
-                        flow.lastActive = now
-                    }
-                case .greetingSent:
-                    let n = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                    if n > 0 {
-                        flow.rxNegotiationBuf.append(contentsOf: l4Scratch.prefix(n))
-                        if flow.rxNegotiationBuf.count >= 2 {
-                            let base = flow.rxNegotiationBuf.startIndex
-                            let ver = flow.rxNegotiationBuf[base]
-                            let method = flow.rxNegotiationBuf[base + 1]
-                            flow.rxNegotiationBuf.removeFirst(2)
-                            if !flow.rxNegotiationBuf.isEmpty { flow.rxNegotiationBuf = Data(flow.rxNegotiationBuf) }
-                            if ver != 0x05 || method == 0xFF {
-                                deadDoubleHop.append(appID)
-                            } else if method == 0x02 {
-                                let u = Array(exitProxyUsername.utf8.prefix(255))
-                                let p = Array(exitProxyPassword.utf8.prefix(255))
-                                var auth: [UInt8] = [0x01, UInt8(u.count)]
-                                auth.append(contentsOf: u)
-                                auth.append(UInt8(p.count))
-                                auth.append(contentsOf: p)
-                                _ = auth.withUnsafeBufferPointer { dsvpn_l4_tcp_send(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                                flow.phase = .authSent
-                            } else {
-                                sendSOCKS5ConnectLocked(stack: stack, flow: flow)
-                            }
-                            flow.lastActive = now
-                        }
-                    } else if n == -2 || n == -1 { deadDoubleHop.append(appID) }
-                case .authSent:
-                    let n = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                    if n > 0 {
-                        flow.rxNegotiationBuf.append(contentsOf: l4Scratch.prefix(n))
-                        if flow.rxNegotiationBuf.count >= 2 {
-                            let base = flow.rxNegotiationBuf.startIndex
-                            let ok = flow.rxNegotiationBuf[base + 1] == 0x00
-                            flow.rxNegotiationBuf.removeFirst(2)
-                            if !flow.rxNegotiationBuf.isEmpty { flow.rxNegotiationBuf = Data(flow.rxNegotiationBuf) }
-                            if ok { sendSOCKS5ConnectLocked(stack: stack, flow: flow) }
-                            else { deadDoubleHop.append(appID) }
-                            flow.lastActive = now
-                        }
-                    } else if n == -2 || n == -1 { deadDoubleHop.append(appID) }
-                case .connectSent:
-                    let n = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                    if n > 0 {
-                        flow.rxNegotiationBuf.append(contentsOf: l4Scratch.prefix(n))
-                        if flow.rxNegotiationBuf.count >= 4 {
-                            let base = flow.rxNegotiationBuf.startIndex
-                            let rep = flow.rxNegotiationBuf[base + 1]
-                            let atyp = flow.rxNegotiationBuf[base + 3]
-                            let needed: Int
-                            if atyp == 0x01 { needed = 10 }
-                            else if atyp == 0x04 { needed = 22 }
-                            else if atyp == 0x03 && flow.rxNegotiationBuf.count >= 5 { needed = 7 + Int(flow.rxNegotiationBuf[base + 4]) }
-                            else { needed = 9999 }
-                            if rep != 0x00 {
-                                deadDoubleHop.append(appID)
-                            } else if flow.rxNegotiationBuf.count >= needed {
-                                flow.rxNegotiationBuf.removeFirst(needed)
-                                flow.phase = .established
-                                flow.lastActive = now
-                                if !flow.rxNegotiationBuf.isEmpty {
-                                    flow.pendingToApp.append(Data(flow.rxNegotiationBuf))
-                                    flow.rxNegotiationBuf.removeAll(keepingCapacity: true)
-                                }
-                            }
-                        }
-                    } else if n == -2 || n == -1 { deadDoubleHop.append(appID) }
-                case .established:
-                    let fromApp: Int
-                    if flow.pendingFromApp.count < 524_288 {
-                        fromApp = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(appStack, appID, $0.baseAddress, $0.count) }
-                    } else {
-                        fromApp = 0
-                    }
-                    if fromApp > 0 {
-                        flow.pendingFromApp.append(contentsOf: l4Scratch.prefix(fromApp))
-                        flow.lastActive = now
-                    } else if fromApp == -2 {
-                        dsvpn_l4_tcp_close(stack, flow.exitFlowID)
-                    }
-                    if !flow.pendingFromApp.isEmpty {
-                        let sent = flow.pendingFromApp.withUnsafeBytes { buf -> Int in
-                            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                            return dsvpn_l4_tcp_send(stack, flow.exitFlowID, base, buf.count)
-                        }
-                        if sent > 0 { flow.pendingFromApp.removeFirst(sent) }
-                    }
-                    if !flow.pendingToApp.isEmpty {
-                        let sent = flow.pendingToApp.withUnsafeBytes { buf -> Int in
-                            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                            return Int(dsvpn_l4_tcp_send(appStack, appID, base, buf.count))
-                        }
-                        if sent > 0 { flow.pendingToApp.removeFirst(sent) }
-                    }
-                    if flow.pendingToApp.count < 262_144 {
-                        let fromExit = l4Scratch.withUnsafeMutableBufferPointer { dsvpn_l4_tcp_recv(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-                        if fromExit > 0 {
-                            flow.pendingToApp.append(contentsOf: l4Scratch.prefix(fromExit))
-                            let sent = flow.pendingToApp.withUnsafeBytes { buf -> Int in
-                                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                                return Int(dsvpn_l4_tcp_send(appStack, appID, base, buf.count))
-                            }
-                            if sent > 0 { flow.pendingToApp.removeFirst(sent) }
-                            flow.lastActive = now
-                        } else if fromExit == -2 && flow.pendingToApp.isEmpty {
-                            dsvpn_l4_tcp_close(appStack, appID)
-                        }
-                    }
-                case .closed:
-                    deadDoubleHop.append(appID)
-                }
-            }
-            for appID in deadDoubleHop {
-                if let flow = doubleHopFlows.removeValue(forKey: appID) {
-                    doubleHopTuples.removeValue(forKey: flow.tupleKey)
-                    dsvpn_l4_tcp_abort(appStack, appID)
-                    dsvpn_l4_tcp_abort(stack, flow.exitFlowID)
-                    releaseInTunnelPortLocked(flow.localPort)
-                }
-            }
-            if !doubleHopFlows.isEmpty || !deadDoubleHop.isEmpty {
-                pollL4AndPumpLocked()
-            }
-        }
-
         // 3. Encapsulate outbound in-tunnel IP packets into WARP
         _ = dsvpn_l4_poll(stack, nowMs)
         let cap = scratchOut.count
@@ -296,38 +81,13 @@ extension NativeL3Tunnel {
         }
     }
 
-    private func sendSOCKS5ConnectLocked(stack: OpaquePointer, flow: DoubleHopFlow) {
-        var req: [UInt8] = [0x05, 0x01, 0x00]
-        if let host = flow.targetHost, !host.isEmpty, host.utf8.count <= 255 {
-            let utf8 = Array(host.utf8)
-            req.append(0x03)
-            req.append(UInt8(utf8.count))
-            req.append(contentsOf: utf8)
-        } else {
-            req.append(0x01)
-            req.append(UInt8((flow.targetIPv4 >> 24) & 0xFF))
-            req.append(UInt8((flow.targetIPv4 >> 16) & 0xFF))
-            req.append(UInt8((flow.targetIPv4 >> 8) & 0xFF))
-            req.append(UInt8(flow.targetIPv4 & 0xFF))
-        }
-        req.append(UInt8((flow.targetPort >> 8) & 0xFF))
-        req.append(UInt8(flow.targetPort & 0xFF))
-        _ = req.withUnsafeBufferPointer { dsvpn_l4_tcp_send(stack, flow.exitFlowID, $0.baseAddress, $0.count) }
-        flow.phase = .connectSent
-    }
 
     func resetPhase2StateLocked() {
         teardownPersistentDoTSessionLocked(fallbackPending: false)
         if let st = inTunnelStack {
-            for (_, flow) in doubleHopFlows { dsvpn_l4_tcp_abort(st, flow.exitFlowID) }
             dsvpn_l4_free(st)
             inTunnelStack = nil
         }
-        if let appSt = l4Stack {
-            for (appID, _) in doubleHopFlows { dsvpn_l4_tcp_abort(appSt, appID) }
-        }
-        doubleHopFlows.removeAll(keepingCapacity: true)
-        doubleHopTuples.removeAll(keepingCapacity: true)
         inTunnelLocalPorts.removeAll(keepingCapacity: true)
         proxyDNSv6Cache.removeAll(keepingCapacity: true)
         pendingProxyDNATv6.removeAll(keepingCapacity: true)

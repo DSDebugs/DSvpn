@@ -19,6 +19,13 @@ extension VPNModel {
         return measurements[endpoint.id]?.latencyMS ?? results[endpoint.id]?.median.map(Int.init)
     }
 
+    /// Returns the pure cold-start probe median when available so disconnected re-optimization
+    /// compares apples-to-apples instead of against a previously connected Keep-Alive RTT.
+    func probedLatency(for endpoint: WARPEndpoint) -> Int? {
+        if let med = results[endpoint.id]?.median.map(Int.init), med > 0 { return med }
+        return measurements[endpoint.id]?.latencyMS
+    }
+
     func syncConnectionLatency() {
         guard let cache, let connectionLatency, cache.results.contains(where: { $0.endpoint == selected }) else { return }
         let existing = measurements[selected.id]
@@ -53,6 +60,7 @@ extension VPNModel {
     }
 
     func resetIdentity() {
+        guard settings.accountMode != .personal else { return }
         if active { disconnect() }
         preparationTask?.cancel()
         measurementTask?.cancel()
@@ -78,32 +86,22 @@ extension VPNModel {
 
     var canRefreshFromNodePicker: Bool {
         guard initialized, !switching, !measuring, !scanning, !disconnectingForOptimization else { return false }
-        if active { return connected && canTestCachedNodes }
+        if !endpoints.isEmpty { return canTestCachedNodes }
         return canOptimize
     }
 
-    /// Option A node-picker refresh:
-    /// - Connected: hot-tests all cached nodes without disconnecting; switches only if a node has strictly lower latency.
-    /// - Disconnected: runs a full fresh optimization round; switches only if the new best node beats the current node's latency, otherwise keeps the current node.
+    /// Node-picker speed test:
+    /// - When cached nodes exist: tests all cached nodes directly (hot-tests via physical UDP when connected and switches if a non-retried node has strictly lower latency; probes cached nodes when disconnected and updates selection if automatic).
+    /// - When no cached nodes exist yet: triggers full node optimization.
     func refreshFromNodePicker() {
         guard canRefreshFromNodePicker else { return }
         nodeSwitchError = nil
         nodeRefreshNotice = nil
-        if connected {
-            testCachedNodes(switchIfLower: true)
+        if !endpoints.isEmpty, canTestCachedNodes {
+            testCachedNodes(switchIfLower: connected)
             return
         }
-        if let currentLat = latency(for: selected), currentLat > 0 {
-            pendingRefreshBenchmark = RefreshBenchmark(
-                endpoint: selected,
-                latencyMS: currentLat,
-                probeResult: probeResult(for: selected),
-                measurement: measurements[selected.id]
-            )
-        } else {
-            pendingRefreshBenchmark = nil
-        }
-        startPreparation(force: true)
+        startPreparation(force: true, allowOptimization: true, allowWhileConnected: connected)
     }
 
     func testCachedNodes(switchIfLower: Bool = false) {
@@ -119,6 +117,7 @@ extension VPNModel {
                 testingNodeIDs.removeAll(); measuring = false; measurementOrigin = nil; measurementTask = nil
                 endBackgroundExecution()
             }
+            var udpMatchesByID: [String: FastHandshakeScreener.Match] = [:]
             do {
                 if liveSession != nil {
                     // Connected: probe all cached nodes concurrently via Rust BoringTun UDP bound to the physical interface,
@@ -132,9 +131,9 @@ extension VPNModel {
                         maxWinners: allNodes.count,
                         bindInterface: currentPhysicalInterface
                     )
-                    let rttByID = Dictionary(uniqueKeysWithValues: matches.map { ($0.endpoint.id, $0.rttMS) })
+                    udpMatchesByID = Dictionary(uniqueKeysWithValues: matches.map { ($0.endpoint.id, $0) })
                     for ep in allNodes {
-                        try await self.recordLatency(endpoint: ep, delay: rttByID[ep.id] ?? -1, location: nil, cache: cached)
+                        try await self.recordLatency(endpoint: ep, delay: udpMatchesByID[ep.id]?.rttMS ?? -1, location: nil, cache: cached)
                     }
                 } else {
                     try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
@@ -146,46 +145,73 @@ extension VPNModel {
                 message = Task.isCancelled ? "测试已停止" : LocalizedText(error.localizedDescription)
                 Diagnostics.record("cached latency stopped: \(error.localizedDescription)", process: "app")
             }
-            if let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection, switchIfLower {
-                let baselineMS: Int? = {
-                    if let m = self.measurements[original.endpoint.id]?.latencyMS, m > 0 { return m }
-                    if let med = cached.results.first(where: { $0.endpoint == original.endpoint })?.median, med > 0 { return Int(med) }
-                    return nil
-                }()
-                let bestCandidate: (endpoint: WARPEndpoint, delay: Int)? = cached.results.compactMap { res in
-                    guard let ms = self.measurements[res.endpoint.id]?.latencyMS, ms > 0 else { return nil }
-                    return (res.endpoint, ms)
-                }.min(by: { $0.delay < $1.delay })
+            if let liveSession, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
+                var didSwitch = false
+                if switchIfLower {
+                    // Compare same-protocol UDP handshake RTTs and exclude retried nodes to avoid false low RTTs.
+                    let baselineUDP: Int? = {
+                        if let m = udpMatchesByID[original.endpoint.id], m.rttMS > 0 { return m.rttMS }
+                        return nil
+                    }()
+                    let bestCandidate: (endpoint: WARPEndpoint, delay: Int)? = cached.results.compactMap { res in
+                        guard let match = udpMatchesByID[res.endpoint.id], !match.retried, match.rttMS > 0 else { return nil }
+                        return (res.endpoint, match.rttMS)
+                    }.min(by: { $0.delay < $1.delay })
 
-                if let best = bestCandidate,
-                   best.endpoint != original.endpoint,
-                   baselineMS == nil || best.delay < baselineMS! {
-                    do {
-                        let state = try await self.hotSwitch(to: best.endpoint, automatic: original.automatic, measurementCache: cached)
-                        self.acceptRuntime(state, preservingVerification: false)
-                        let trace = try await self.verifyCurrentTunnel()
-                        self.markConnected(trace)
-                        self.syncConnectionLatency()
-                        if !original.automatic {
-                            self.storeChoice(endpoint: best.endpoint, automatic: false)
+                    if let best = bestCandidate,
+                       best.endpoint != original.endpoint,
+                       baselineUDP == nil || best.delay < baselineUDP! {
+                        do {
+                            let state = try await self.hotSwitch(to: best.endpoint, automatic: original.automatic, measurementCache: cached)
+                            self.acceptRuntime(state, preservingVerification: false)
+                            let trace = try await self.verifyCurrentTunnel()
+                            self.markConnected(trace)
+                            self.syncConnectionLatency()
+                            if !original.automatic {
+                                self.storeChoice(endpoint: best.endpoint, automatic: false)
+                            }
+                            didSwitch = true
+                            let notice = baselineUDP.map { "已无感切换更低延迟节点 · \(best.delay) ms（原 \($0) ms）" }
+                                ?? "已无感切换更低延迟节点 · \(best.delay) ms"
+                            self.nodeRefreshNotice = notice
+                            self.message = LocalizedText(notice)
+                        } catch {
+                            // Never tear down a working VPN just because an opportunistic switch failed.
+                            self.nodeRefreshNotice = "测速已完成（VPN 保持原节点连接）"
+                            self.message = "测速已完成（VPN 保持原节点连接）"
                         }
-                        let notice = baselineMS.map { "已无感切换更低延迟节点 · \(best.delay) ms（原 \($0) ms）" }
-                            ?? "已无感切换更低延迟节点 · \(best.delay) ms"
+                    } else {
+                        let notice = baselineUDP.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
+                            ?? "当前节点已是最低延迟，保持不变"
                         self.nodeRefreshNotice = notice
                         self.message = LocalizedText(notice)
-                    } catch {
-                        // Never tear down a working VPN just because an opportunistic switch failed.
-                        self.nodeRefreshNotice = "测速已完成（VPN 保持原节点连接）"
-                        self.message = "测速已完成（VPN 保持原节点连接）"
+                    }
+                }
+                if !didSwitch, !Task.isCancelled, runtimeState?.sessionID == liveSession, systemConnected, !stoppingConnection {
+                    if let trace = try? await self.verifyCurrentTunnel() {
+                        self.connectionLocation = trace.location
+                        if let loc = trace.location { self.nodeLocations[self.selected.id] = loc }
+                        self.connectionLatency = trace.milliseconds
+                        self.syncConnectionLatency()
+                    }
+                }
+            } else if !active {
+                if original.automatic, let first = preferredNode(in: cached) {
+                    selected = first
+                    if first != original.endpoint, let bestMS = self.measurements[first.id]?.latencyMS, bestMS > 0 {
+                        let notice = "已切换更低延迟节点 · \(bestMS) ms"
+                        self.nodeRefreshNotice = notice
+                        self.message = LocalizedText(notice)
+                    } else if let curMS = self.measurements[first.id]?.latencyMS, curMS > 0 {
+                        let notice = "测速完成 · 当前最优 \(curMS) ms"
+                        self.nodeRefreshNotice = notice
+                        self.message = LocalizedText(notice)
+                    } else {
+                        self.nodeRefreshNotice = "延迟测试完成"
                     }
                 } else {
-                    let notice = baselineMS.map { "当前节点已是最低延迟，保持不变（\($0) ms）" }
-                        ?? "当前节点已是最低延迟，保持不变"
-                    self.nodeRefreshNotice = notice
-                    self.message = LocalizedText(notice)
+                    self.nodeRefreshNotice = "延迟测试完成"
                 }
-            } else if !active, original.automatic, let first = preferredNode(in: cached) {
-                selected = first
             }
         }
     }
@@ -767,22 +793,50 @@ extension VPNModel {
     }
 
     var cacheExpiryShortText: String {
+        cacheExpiryShortText(at: Date())
+    }
+
+    func cacheExpiryShortText(at now: Date) -> String {
         guard let cache else { return scanning ? "优选中…" : "待优选" }
         let policy = cacheValidationSettings
         if policy.cacheNeverExpires { return "永不过期" }
-        let expiry = cache.expiry(settings: policy)
-        if Date() >= expiry { return "已过期" }
-        let comps = Calendar.current.dateComponents([.month, .day], from: expiry)
-        return "有效至 \(comps.month ?? 0)月\(comps.day ?? 0)日"
+        let remaining = cache.expiry(settings: policy).timeIntervalSince(now)
+        if remaining <= 0 { return "已过期" }
+        let totalHours = Int(remaining) / 3600
+        let days = totalHours / 24
+        let hours = totalHours % 24
+        if days >= 1 {
+            return "剩余 \(days)天 \(hours)小时"
+        }
+        if hours >= 1 {
+            return "剩余 \(hours)小时"
+        }
+        return "剩余不足 1小时"
+    }
+
+    func cacheRemainingRatio(at now: Date) -> Double {
+        guard let cache else { return 0 }
+        let policy = cacheValidationSettings
+        if policy.cacheNeverExpires { return 1 }
+        let lifetime = policy.cacheLifetime
+        guard lifetime.isFinite, lifetime > 0 else { return 1 }
+        let remaining = cache.expiry(settings: policy).timeIntervalSince(now)
+        return max(0, min(1, remaining / lifetime))
+    }
+
+    func isCacheExpiringSoon(at now: Date) -> Bool {
+        guard let cache else { return false }
+        let policy = cacheValidationSettings
+        if policy.cacheNeverExpires { return false }
+        let remaining = cache.expiry(settings: policy).timeIntervalSince(now)
+        return remaining > 0 && remaining < 86_400
     }
 
     func refreshFromHomeCard() {
-        guard !scanning, !measuring, !switching else { return }
-        if connected {
-            testCachedNodes()
-        } else {
-            startPreparation(force: true)
-        }
+        guard canOptimize, !scanning else { return }
+        autoProtocolAttempted.removeAll()
+        errorMessage = nil
+        startPreparation(force: true, allowOptimization: true, allowWhileConnected: connected)
     }
 
     func hasValidCache(for kind: WARPProtocol, family: IPAddressFamily, settings: UserSettings) -> Bool {

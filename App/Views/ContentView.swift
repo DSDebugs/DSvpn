@@ -6,9 +6,11 @@ struct ContentView: View {
     @Environment(\.colorScheme) var colorScheme
     @Namespace var routingSwitchNamespace
     @Namespace var protocolSwitchNamespace
+    @Namespace var privacySwitchNamespace
     @State var path: [Destination] = []
     @State var showingNodePicker = false
     @State private var confirmingResetIdentity = false
+    @State private var showingPrivacyHelp = false
     @State private var copiedIP = false
     enum Destination: Hashable { case settings }
     private var showSettings: Bool { !path.isEmpty }
@@ -77,11 +79,11 @@ struct ContentView: View {
                         )
                     }
 
-                    // Card 2: Full-Width Unified Protocol Segmented Track Card
-                    protocolBentoCard
-
-                    // Card 3: Full-Width Current Node Card
+                    // Card 2: Full-Width Current Node Card
                     currentNodeCard
+
+                    // Card 3: Full-Width Unified Protocol Segmented Track Card
+                    protocolBentoCard
 
                     // Card 4: 2-Column Equal-Height Bento Cards (Routing Mode + Auto Failover)
                     HStack(spacing: 12) {
@@ -127,17 +129,19 @@ struct ContentView: View {
             .sharedBackgroundVisibility(.hidden)
 
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button {
-                    confirmingResetIdentity = true
-                } label: {
-                    Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.primary)
+                if model.settings.accountMode != .personal {
+                    Button {
+                        confirmingResetIdentity = true
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
+                    .tint(.primary)
+                    .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.measuring)
+                    .accessibilityLabel(t("重置设备身份"))
+                    .accessibilityIdentifier("resetIdentityButton")
                 }
-                .tint(.primary)
-                .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.measuring)
-                .accessibilityLabel(t("重置设备身份"))
-                .accessibilityIdentifier("resetIdentityButton")
 
                 Button {
                     path.append(.settings)
@@ -165,6 +169,14 @@ struct ContentView: View {
             }
         } message: {
             Text(t("将清除当前 WARP 注册身份与节点缓存，重新注册后即可获取全新身份。"))
+        }
+        .alert(
+            t("隐私保护说明"),
+            isPresented: $showingPrivacyHelp
+        ) {
+            Button(t("知道了"), role: .cancel) {}
+        } message: {
+            Text(t("• 关闭：仅使用普通网址解析，适合公司或校园内网排查故障时临时使用。\n\n• 标准（推荐）：全程加密网址解析，隐藏访问记录，避免服务商与运营商窥探，不影响网速和局域网设备。\n\n• 强力：在标准保护基础上开启断线锁网，VPN 意外中断时自动阻断流量防偷跑，但可能影响隔空投送、投屏或局域网设备访问。"))
         }
         .alert(
             t("连接提示"),
@@ -231,6 +243,22 @@ struct ContentView: View {
                 } label: {
                     VStack(spacing: 6) {
                         ConnectionPowerButton(status: model.displayedVPNStatus, diameter: 86)
+                            .background(
+                                Circle()
+                                    .fill(
+                                        RadialGradient(
+                                            colors: [
+                                                (model.connected ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.24 : 0.12),
+                                                .clear
+                                            ],
+                                            center: .center,
+                                            startRadius: 16,
+                                            endRadius: 56
+                                        )
+                                    )
+                                    .frame(width: 112, height: 112)
+                                    .allowsHitTesting(false)
+                            )
                             .id(model.hasLoadedVPNStatus)
                             .opacity(model.hasLoadedVPNStatus ? 1 : 0)
 
@@ -321,90 +349,68 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
-                    } else if model.scanning {
-                        Text(t("正在智能优选线路"))
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(DSTheme.sapphire)
+                    } else if model.scanning || model.showsPreparationDetail {
+                        Text(t(model.scanning ? "正在智能优选线路" : (model.progress.stage == .failed ? "优选已中断" : "优选已暂停")))
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(model.progress.stage == .failed ? .orange : DSTheme.sapphire)
+                            .lineLimit(1)
                             .accessibilityIdentifier("homeConnectionStatus")
                         Text(t(model.message))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    } else {
-                        Text(t("保护未开启"))
-                            .font(.headline.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .accessibilityIdentifier("homeConnectionStatus")
-                        Text(t("点击左侧开关开始加密"))
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
 
-                        Text(
-                            model.endpoints.isEmpty
-                                ? t("点击连接自动优选线路")
-                                : "\(model.endpoints.count) \(t("条优选线路就绪"))"
+                        HStack(spacing: 6) {
+                            Text(model.progress.localizedDisplayTitle(in: model.settings.language))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Spacer(minLength: 4)
+                            if model.scanning {
+                                Button {
+                                    model.pausePreparation()
+                                } label: {
+                                    Text(t("暂停"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(DSTheme.sapphire)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            Capsule()
+                                                .fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12))
+                                                .overlay(
+                                                    Capsule().strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.40 : 0.22), lineWidth: 0.75)
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    model.resumePreparation()
+                                } label: {
+                                    Text(t(model.progress.stage == .failed ? "重试" : "继续"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(DSTheme.sapphire))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        PreparationStepTrack(
+                            fraction: max(0.05, min(1.0, model.progress.fraction)),
+                            stage: model.progress.stage,
+                            language: model.settings.language,
+                            isDark: isDark
                         )
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(model.endpoints.isEmpty ? Color(.secondaryLabel) : DSTheme.sapphire)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(model.endpoints.isEmpty
-                                      ? Color(.tertiarySystemFill)
-                                      : DSTheme.sapphire.opacity(isDark ? 0.20 : 0.10))
-                        )
+                    } else {
+                        heroPrivacyControlBlock
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            // Expandable 4-stage Preparation Progress Bar (only when optimizing / paused / failed)
-            if model.showsPreparationDetail && !model.connected {
-                Divider()
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Text(model.progress.localizedDisplayTitle(in: model.settings.language))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 6)
-                        if model.scanning {
-                            Button {
-                                model.pausePreparation()
-                            } label: {
-                                Text(t("暂停"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(DSTheme.sapphire)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)))
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            Button {
-                                model.resumePreparation()
-                            } label: {
-                                Text(t(model.progress.stage == .failed ? "重试" : "继续"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(Capsule().fill(DSTheme.sapphire))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    PreparationStepTrack(
-                        fraction: max(0.05, min(1.0, model.progress.fraction)),
-                        stage: model.progress.stage,
-                        language: model.settings.language,
-                        isDark: isDark
-                    )
-                }
             }
 
             Divider()
@@ -468,17 +474,131 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var heroPrivacyControlBlock: some View {
+        let mode = model.settings.privacyMode
+        let shieldColor: Color = {
+            switch mode {
+            case .off: return Color(.secondaryLabel)
+            case .standard: return DSTheme.sapphire
+            case .strict: return .orange
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: mode == .off ? "shield" : "shield.lefthalf.filled")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(shieldColor)
+                Text(t("隐私保护"))
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("homeConnectionStatus")
+                Spacer(minLength: 4)
+                Button {
+                    showingPrivacyHelp = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(t("隐私保护说明"))
+            }
+
+            HStack(spacing: 2) {
+                ForEach(UserSettings.PrivacyProtectionMode.allCases) { option in
+                    let isSelected = mode == option
+                    let pillTint: Color = {
+                        switch option {
+                        case .off: return isDark ? Color.white.opacity(0.18) : Color(.systemBackground)
+                        case .standard: return DSTheme.sapphire
+                        case .strict: return .orange
+                        }
+                    }()
+                    Button {
+                        guard !isSelected else { return }
+                        var value = model.settings
+                        value.privacyMode = option
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                            try? model.applySettings(value)
+                        }
+                    } label: {
+                        Text(t(LocalizedText(option.label)))
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? (option == .off && !isDark ? .primary : .white) : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(
+                                            isDark && option != .off
+                                                ? LinearGradient(
+                                                    colors: [pillTint.opacity(0.85), pillTint.opacity(0.55)],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                                : LinearGradient(
+                                                    colors: [pillTint, pillTint],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                        )
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(
+                                                    isDark ? Color.white.opacity(option == .off ? 0.20 : 0.35) : Color.black.opacity(0.06),
+                                                    lineWidth: 0.75
+                                                )
+                                        )
+                                        .shadow(color: (option == .off ? Color.black : pillTint).opacity(isDark ? 0.22 : 0.12), radius: 3, y: 1)
+                                        .matchedGeometryEffect(id: "privacyActivePill", in: privacySwitchNamespace)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .sensoryFeedback(.selection, trigger: model.settings.privacyMode)
+                }
+            }
+            .padding(3)
+            .background(
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.06) : Color(.tertiarySystemFill))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.04), lineWidth: 0.75)
+                    )
+            )
+            .accessibilityIdentifier("homePrivacyModePicker")
+
+            Text(t(LocalizedText(mode.homeShortCaption)))
+                .font(.caption2)
+                .foregroundStyle(mode == .strict ? Color.orange : Color(.secondaryLabel))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+    }
+
     func cardSurface(cornerRadius: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
-                        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05),
+                        LinearGradient(
+                            colors: isDark
+                                ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
+                                : [Color.black.opacity(0.06), Color.black.opacity(0.04)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
                         lineWidth: 1
                     )
             )
-            .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.05), radius: 12, y: 4)
+            .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.05), radius: 12, y: 4)
     }
 
     private static func formatDuration(_ seconds: TimeInterval) -> String {
