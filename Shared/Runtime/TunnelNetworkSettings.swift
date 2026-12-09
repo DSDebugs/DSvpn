@@ -27,7 +27,8 @@ enum TunnelNetworkSettings {
     static let routeBudget = 350
 
     static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings,
-        policy: ProviderRoutingPolicy, systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = []) throws -> NEPacketTunnelNetworkSettings {
+        policy: ProviderRoutingPolicy, systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [],
+        dynamicDirectIPv4s: [IPv4CIDR] = []) throws -> NEPacketTunnelNetworkSettings {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
         guard IPAddressFamily.ipv4.contains(account.ipv4) else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
         guard (policy.revision != nil) == (preferences.routing.mode == .split) else { throw WARPError.message("路由索引与模式不匹配。") }
@@ -78,10 +79,23 @@ enum TunnelNetworkSettings {
                 guard routes.count + v6Includes.count <= routeBudget else { throw WARPError.message("受保护路由超过系统预算，已拒绝应用。") }
                 v4.includedRoutes = routes.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
             } else if index.finalAction == .proxy, !preferences.doNotSetDNS || !systemDNS.isEmpty {
-                // No learned DNS answers, approximate CN aggregates, LAN or public resolver exemptions.
-                v4.excludedRoutes = index.safeDirectCIDRs(limit: routeBudget - 2).filter { cidr in
-                    cidr.prefix > 0 && !dnsV4.contains { cidr.overlaps($0) }
-                }.map(\.neIPv4Route)
+                // Static CN aggregates + stable learned domestic /32s bypass the tunnel at kernel
+                // level. The full rule index remains in the data plane. Do not gate this on
+                // `hasProtectedDomainRules`: explicit IP-CIDR DIRECT rules are authoritative and
+                // the previous all-or-nothing gate sent every domestic flow through WARP.
+                // Budget: 7 LAN + 100 CN aggregates + <=235 dynamic + 2 DNS = <=344 <= 350.
+                var candidates = CNExcludedRoutes.lanRoutes() + CNExcludedRoutes.cnRoutes(limit: 100)
+                candidates.append(contentsOf: dynamicDirectIPv4s.map(\.neIPv4Route))
+                var seen = Set<String>()
+                candidates = candidates.filter { route in
+                    let key = "\(route.destinationAddress)/\(route.subnetMask)"
+                    return seen.insert(key).inserted
+                }
+                if candidates.count > routeBudget { candidates = Array(candidates.prefix(routeBudget)) }
+                v4.excludedRoutes = candidates.filter { route in
+                    guard let cidr = Self.cidr(from: route) else { return false }
+                    return cidr.prefix > 0 && !dnsV4.contains { cidr.overlaps($0) }
+                }
             }
         }
         settings.ipv4Settings = v4
@@ -122,6 +136,16 @@ enum TunnelNetworkSettings {
             result.dnsSettings = dns
         }
         return result
+    }
+
+    private static func cidr(from route: NEIPv4Route) -> IPv4CIDR? {
+        let octets = route.subnetMask.split(separator: ".").compactMap { UInt8(String($0)) }
+        guard octets.count == 4 else { return nil }
+        let mask = octets.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        let prefix = mask.nonzeroBitCount
+        guard prefix <= 32,
+              mask == (prefix == 0 ? 0 : (~UInt32(0) << (32 - UInt32(prefix)))) else { return nil }
+        return IPv4CIDR(cidrString: route.destinationAddress + "/" + String(prefix))
     }
 
     static func parseSystemDNS(_ lines: String) -> [String] {

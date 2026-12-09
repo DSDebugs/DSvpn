@@ -738,6 +738,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var activeFlows: [FlowKey: UInt64] = [:]
         var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
         var recentDirectDNS: [String: TimeInterval] = [:]
+        // Stable set of domestic IPs learned from in-tunnel traffic. Kernel excludedRoutes
+        // consumes this bounded list; the full rule index stays in the data plane.
+        var directIPSet: [UInt32] = []
+        var directIPCandidateHits: [UInt32: Int] = [:]
+        var directIPVersion: UInt64 = 0
     }
 
     let finalAction: RuleAction
@@ -746,6 +751,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
     private let maxDNSCache = 256
+    private let maxDirectIPSet = 235
+    private let directIPEvictHits = 3
 
     init(index: SplitRuleIndex, isGlobalMode: Bool = false) {
         self.index = index
@@ -761,9 +768,37 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.isGlobalMode = isGlobalMode
     }
     func currentLogVersion() -> UInt64 { stateLock.withLock { $0.logVersion } }
-    // DNS observations cannot safely authorize kernel bypass for shared IPs.
-    func currentDirectIPv4s() -> [IPv4CIDR] { [] }
-    func directIPVersionValue() -> UInt64 { 0 }
+    /// Snapshot of stable learned domestic /32s for kernel `excludedRoutes`.
+    func currentDirectIPv4s() -> [IPv4CIDR] {
+        stateLock.withLock { st in st.directIPSet.map { IPv4CIDR(network: $0, prefix: 32) } }
+    }
+    func directIPVersionValue() -> UInt64 { stateLock.withLock { $0.directIPVersion } }
+
+    /// Adds learned domestic IPs to the stable set. Called with `stateLock` already held.
+    /// Once full, a new IP must be observed `directIPEvictHits` times before it replaces
+    /// the oldest entry; this removes the per-packet add/evict churn seen in earlier builds.
+    private func learnDirectIPsLocked(_ ips: [UInt32], st: inout LogState) {
+        guard !ips.isEmpty else { return }
+        var changed = false
+        for ip in ips {
+            if st.directIPSet.contains(ip) { st.directIPCandidateHits.removeValue(forKey: ip); continue }
+            if st.directIPSet.count < maxDirectIPSet {
+                st.directIPSet.append(ip)
+                changed = true
+                continue
+            }
+            let hits = (st.directIPCandidateHits[ip] ?? 0) + 1
+            if hits >= directIPEvictHits {
+                st.directIPSet.removeFirst()
+                st.directIPSet.append(ip)
+                st.directIPCandidateHits.removeValue(forKey: ip)
+                changed = true
+            } else {
+                st.directIPCandidateHits[ip] = hits
+            }
+        }
+        if changed { st.directIPVersion &+= 1 }
+    }
 
     /// Preserves existing routing logs, counters, and reverse DNS cache across hot rule reloads.
     func inheritState(from previous: L3PacketFilterRuntime) {
@@ -848,6 +883,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         if explicitProxy { log(.proxy, "IP-CIDR", ""); return .allow }
         if finalAction == .reject { log(.reject,"FINAL", "已拦截"); return .drop }
         let direct = index.contains(ip, action: .direct)
+        // 3.4b: any in-tunnel packet whose destination is an explicit direct IP is evidence
+        // that this IP was not exempted by the kernel. Learn it for the next throttled
+        // excludedRoutes refresh so subsequent TCP flows bypass the tunnel natively.
+        if direct && !explicitProxy {
+            stateLock.withLock { st in learnDirectIPsLocked([ip], st: &st) }
+        }
         if proto == 17, port != 0, port != 53, whole, packet.count >= ihl+8, !index.hasProtectedDomainRules,
            direct || finalAction == .direct {
             log(.direct, direct ? "IP-CIDR" : "FINAL", "UDP 用户态直连")

@@ -32,6 +32,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastClearToken: String?
     private var lastCompiledModDate: Date?
     private var lastSettingsModDate: Date?
+    private var lastDirectRouteVersion: UInt64 = 0
+    private var lastDirectRouteRefreshUptime: TimeInterval = 0
     private var isSleeping = false
     private var activeAccount: WARPAccount?
     private var activePolicy: ProviderRoutingPolicy = .global
@@ -109,6 +111,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 engine.installFilter(engine.makeFilter(policy))
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
+                lastDirectRouteVersion = engine.directRouteVersion()
+                lastDirectRouteRefreshUptime = 0
                 startTrafficFlushTimer()
                 startMaintenanceTimer()
                 lastPathStatus = self.defaultPath?.status ?? .satisfied
@@ -219,6 +223,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
+        // 2.2 Throttled kernel refresh for newly learned domestic IPs (3s cadence).
+        if case .split = activePolicy {
+            let version = nativeL3.directRouteVersion()
+            if version != lastDirectRouteVersion {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastDirectRouteRefreshUptime >= 3.0 { refreshDirectRoutes(version: version) }
+            }
+        }
+
         // 2.5 Dual-rate traffic flush & reset-token sync (2s when app/stats viewer active; 30s timer handles background)
         let currentResetToken = TrafficStatsStore.shared.readResetToken()
         if currentResetToken != lastTrafficResetToken {
@@ -234,6 +247,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 3. Every 3s (every 2nd tick), lightweight stat()-only check for split rules or mode updates
         if maintenanceTickCount % 6 == 0 {
             checkAndApplyExternalRoutingChanges()
+        }
+    }
+
+    private func refreshDirectRoutes(version: UInt64) {
+        guard !settingsOutcomeUnknown, let current = runtimeState, let nativeL3,
+              let account = activeAccount, case .split = activePolicy else { return }
+        let learned = nativeL3.directRouteIPs()
+        guard !learned.isEmpty else { lastDirectRouteVersion = version; lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime; return }
+        do {
+            let settings = try TunnelNetworkSettings.makeNativeL3(
+                endpoint: current.endpoint, account: account, mtu: appliedMTU,
+                preferences: current.settings, policy: activePolicy,
+                dynamicDirectIPv4s: learned)
+            try applyNetworkSettings(settings)
+            installedSettings = settings
+            lastDirectRouteVersion = version
+            lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
+            Diagnostics.record("dynamic direct routes refreshed count=\(learned.count)", process: "tunnel")
+        } catch {
+            Diagnostics.record("dynamic direct route refresh failed: \(error.localizedDescription)", process: "tunnel")
         }
     }
 
@@ -485,11 +518,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let oldAccount = activeAccount else { throw WARPError.message("隧道身份不可用。") }
             let account = changeEndpoint ? (targetAccount ?? oldAccount) : oldAccount
             let mtu = next.settings.effectiveMTU
+            let learned = nativeL3.directRouteIPs()
             let target = try TunnelNetworkSettings.makeNativeL3(endpoint: next.endpoint, account: account, mtu: mtu,
-                preferences: next.settings, policy: policy)
+                preferences: next.settings, policy: policy, dynamicDirectIPv4s: learned)
             let union: NEPacketTunnelNetworkSettings? = changeEndpoint && next.settings.routing.mode == .global
                 ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
-                    preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint]) : nil
+                    preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned) : nil
             let targetFilter = changePolicy ? nativeL3.makeFilter(policy) : previousFilter
             nativeL3.setPolicyTransition(true)
             do {
@@ -513,6 +547,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 SplitRuleLogStore.shared.saveSnapshot(.empty)
             }
             nativeL3.setPolicyTransition(false)
+            lastDirectRouteVersion = nativeL3.directRouteVersion()
+            lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
             activeAccount = account
             installedSettings = target
             appliedMTU = mtu

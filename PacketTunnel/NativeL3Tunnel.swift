@@ -158,6 +158,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
     func currentFilter() -> L3PacketFilterRuntime? { filterLock.withLock { $0 } }
 
+    func directRouteIPs() -> [IPv4CIDR] { filterLock.withLock { $0 }?.currentDirectIPv4s() ?? [] }
+    func directRouteVersion() -> UInt64 { filterLock.withLock { $0 }?.directIPVersionValue() ?? 0 }
+
     private var policyTransition = false
     func setPolicyTransition(_ active: Bool) {
         queue.sync {
