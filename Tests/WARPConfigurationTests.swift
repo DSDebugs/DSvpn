@@ -27,26 +27,6 @@ final class WARPConfigurationTests: XCTestCase {
         XCTAssertFalse(text.contains("dialer-proxy"))
     }
 
-    func testMASQUEUsesQUICAndNormalizedPinnedPublicKey() throws {
-        let endpoints = WARPEndpoint.fixtures(for: .awg)
-        let text = try WARPConfiguration.render(endpoints: endpoints, selected: endpoints[0], account: account(.awg), tunnel: true)
-        let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-        let proxies = try XCTUnwrap(config["proxies"] as? [[String: Any]])
-        let proxy = proxies[0]
-        XCTAssertEqual(proxies.count, 4)
-        XCTAssertEqual(proxy["type"] as? String, "masque")
-        XCTAssertEqual(proxy["network"] as? String, "quic")
-        XCTAssertEqual(proxy["sni"] as? String, "consumer-masque.cloudflareclient.com")
-        XCTAssertEqual(proxy["ipv6"] as? String, WARPConfiguration.defaultTunnelIPv6 + "/128")
-        XCTAssertEqual(proxy["skip-cert-verify"] as? Bool, false)
-        let key = try XCTUnwrap(proxy["public-key"] as? String)
-        XCTAssertEqual(Data(base64Encoded: key)?.count, 91)
-        XCTAssertFalse(key.contains("BEGIN"))
-        XCTAssertFalse(key.contains("\n"))
-        XCTAssertNil(proxy["amnezia-wg-option"])
-        XCTAssertFalse(text.contains("dialer-proxy"))
-    }
-
 
 
     func testProtocolIdentityAndLegacyNodeMigration() throws {

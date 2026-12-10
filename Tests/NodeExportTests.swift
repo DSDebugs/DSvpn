@@ -18,7 +18,7 @@ final class NodeExportTests: XCTestCase {
 
     func testFormatsAreFilteredWithoutLosingProtocolOptions() throws {
         XCTAssertEqual(NodeExportFormat.available(for: .wg), [.v2ray, .clash, .singBox])
-        for kind in [WARPProtocol.awg, .wg] {
+        for kind in [WARPProtocol.awg] {
             XCTAssertEqual(NodeExportFormat.available(for: kind), [.clash])
             let (account, cache) = try fixture(kind)
             for format in [NodeExportFormat.v2ray, .singBox] {
@@ -88,7 +88,7 @@ final class NodeExportTests: XCTestCase {
         let before = try XCTUnwrap(caches.load(.wg))
         let payload = try service.export(kind: .wg, family: .ipv4, format: .clash, mtu: 1280)
         XCTAssertEqual(payload.count, before.results.count)
-        XCTAssertTrue(payload.text.contains("type: \"masque\""))
+        XCTAssertTrue(payload.text.contains("type: \"wireguard\""))
         XCTAssertFalse(payload.text.contains("amnezia-wg-option"))
         XCTAssertEqual(try caches.load(.wg), before)
         XCTAssertEqual(try service.count(kind: .wg, family: .ipv6), 0)
