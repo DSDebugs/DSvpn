@@ -7,29 +7,37 @@ enum Diagnostics {
     private static let dateFormatter = ISO8601DateFormatter()
     private static let maxBytes: UInt64 = 32_000
 
+    private static func withFileLock<T>(root: URL, process: String, _ body: () -> T) -> T {
+        CrossProcessFileLock.withLock(at: root.appendingPathComponent(".\(process).log.lock"), body)
+    }
+
     static func reset(_ process: String) {
         lock.lock(); defer { lock.unlock() }
         guard let root = try? WARPConfiguration.container() else { return }
-        try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log"))
-        try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log.1"))
+        withFileLock(root: root, process: process) {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log"))
+            try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log.1"))
+        }
     }
 
     static func rotatePreservingTail(_ process: String, maxLines: Int = 40) {
         lock.lock(); defer { lock.unlock() }
         guard let root = try? WARPConfiguration.container() else { return }
-        let url = root.appendingPathComponent("\(process).log")
-        let archive = root.appendingPathComponent("\(process).log.1")
-        let previous = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        try? FileManager.default.removeItem(at: archive)
-        let lines = previous.split(separator: "\n", omittingEmptySubsequences: true)
-        if lines.isEmpty {
-            try? FileManager.default.removeItem(at: url)
-            return
-        }
-        let tail = lines.suffix(maxLines).joined(separator: "\n")
-        let header = "--- previous tunnel tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n--- new tunnel session ---\n"
-        if let data = header.data(using: .utf8) {
-            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        withFileLock(root: root, process: process) {
+            let url = root.appendingPathComponent("\(process).log")
+            let archive = root.appendingPathComponent("\(process).log.1")
+            let previous = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            try? FileManager.default.removeItem(at: archive)
+            let lines = previous.split(separator: "\n", omittingEmptySubsequences: true)
+            if lines.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            let tail = lines.suffix(maxLines).joined(separator: "\n")
+            let header = "--- previous tunnel tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n--- new tunnel session ---\n"
+            if let data = header.data(using: .utf8) {
+                try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
         }
     }
 
@@ -38,27 +46,29 @@ enum Diagnostics {
         logger.notice("\(process, privacy: .public): \(message, privacy: .public)")
         lock.lock(); defer { lock.unlock() }
         guard let root = try? WARPConfiguration.container() else { return }
-        let url = root.appendingPathComponent("\(process).log")
-        let archive = root.appendingPathComponent("\(process).log.1")
-        let line = "\(dateFormatter.string(from: Date())) \(message)\n"
-        guard let data = line.data(using: .utf8) else { return }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) {
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
-            if size >= maxBytes {
-                try? fm.removeItem(at: archive)
-                try? fm.moveItem(at: url, to: archive)
-                try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                return
+        withFileLock(root: root, process: process) {
+            let url = root.appendingPathComponent("\(process).log")
+            let archive = root.appendingPathComponent("\(process).log.1")
+            let line = "\(dateFormatter.string(from: Date())) \(message)\n"
+            guard let data = line.data(using: .utf8) else { return }
+            let fm = FileManager.default
+            if fm.fileExists(atPath: url.path) {
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init) ?? 0
+                if size >= maxBytes {
+                    try? fm.removeItem(at: archive)
+                    try? fm.moveItem(at: url, to: archive)
+                    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    return
+                }
+                if let file = try? FileHandle(forWritingTo: url) {
+                    defer { try? file.close() }
+                    _ = try? file.seekToEnd()
+                    try? file.write(contentsOf: data)
+                    return
+                }
             }
-            if let file = try? FileHandle(forWritingTo: url) {
-                defer { try? file.close() }
-                _ = try? file.seekToEnd()
-                try? file.write(contentsOf: data)
-                return
-            }
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     static func read(_ process: String) -> String {

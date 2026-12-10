@@ -7,8 +7,8 @@ use std::collections::{HashMap, VecDeque};
 use std::slice;
 
 pub(crate) const MAX_L4_PACKET: usize = 65_535;
-const MAX_TCP_FLOWS: usize = 96;
-const TCP_BUF_SIZE: usize = 64 * 1024;
+const MAX_TCP_FLOWS: usize = 64;
+const TCP_BUF_SIZE: usize = 32 * 1024;
 const TCP_BUF_SIZE_LOW_MEM: usize = 16 * 1024;
 const MAX_TX_QUEUE: usize = 1024;
 const MAX_BUF_POOL: usize = 64;

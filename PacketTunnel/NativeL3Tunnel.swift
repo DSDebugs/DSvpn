@@ -53,6 +53,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var sessionStateObs: NSKeyValueObservation?
     private var betterPathObs: NSKeyValueObservation?
     private var lastReconnectUptime: TimeInterval = 0
+    private var reconnectBackoffCount = 0
     private var consecutiveWriteErrors = 0
     private var sentReadyHandshake = false
     var scratchOut = [UInt8](repeating: 0, count: 4096)
@@ -149,6 +150,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var sniReassemblyTCP: [String: (buf: Data, packets: Int, createdAt: TimeInterval)] = [:]
     var sniReassemblyQUIC: [String: (buf: [UInt8], maxLen: Int, packets: Int, createdAt: TimeInterval)] = [:]
     var isLowMemoryMode = false
+    var lastMemoryPressureUptime: TimeInterval = 0
     var privacyMode: UserSettings.PrivacyProtectionMode = .standard
     var proxyDoHURL: URL? = URL(string: UserSettings.defaultProxyDoHURL)
     var directDoHURL: URL? = URL(string: UserSettings.defaultDirectDoHURL)
@@ -175,12 +177,13 @@ final class NativeL3Tunnel: @unchecked Sendable {
     // All accesses happen on `queue`, so no extra lock is required.
     var directUDPSessions: [String: NWUDPSession] = [:]   // key: "srcIP:srcPort:dstIP:dstPort"
     var directUDPMeta: [String: (request: Data, ihl: Int, lastActive: TimeInterval)] = [:]
+    var directUDPInFlightWrites: Int = 0
     let filterLock = OSAllocatedUnfairLock<L3PacketFilterRuntime?>(initialState: nil)
     private let rxQueueLock = OSAllocatedUnfairLock<RXQueueState>(initialState: RXQueueState())
     private let writeStateLock = OSAllocatedUnfairLock<(generation: UInt64, inFlight: Int, hadErrors: Bool)>(initialState: (0, 0, false))
 
     private static let writeErrorReconnectThreshold = 5
-    private static let maxPendingRXBatches = 64
+    private static let maxPendingRXBatches = 24
     private static let maxRXBatchesPerSlice = 8
     private static let maxInFlightWrites = 64
     private static let activeTickIntervalMs = 250
@@ -188,8 +191,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private static let idleThresholdSeconds: TimeInterval = 3.0
     static let protoV4 = NSNumber(value: AF_INET)
     static let protoV6 = NSNumber(value: AF_INET6)
-    static let maxDirectTCPFlows = 96
+    static let maxDirectTCPFlows = 64
     static let maxDirectUDPFlows = 128
+    static let maxDirectUDPInFlightWrites = 128
     static let directUDPIdleTimeout: TimeInterval = 60
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
@@ -425,7 +429,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
         betterPathObs = session.observe(\.hasBetterPath, options: [.new]) { [weak self] observed, _ in
             guard observed.hasBetterPath else { return }
             self?.queue.async {
-                guard let self, self.running, self.udpSession === observed else { return }
+                guard let self, self.running, self.powerState != .sleeping, self.udpSession === observed else { return }
+                guard (self.provider?.defaultPath?.status ?? .satisfied) == .satisfied else { return }
                 self.reconnectUDPLocked(reason: "betterPath")
             }
         }
@@ -435,10 +440,13 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self?.queue.async {
                 guard let self, self.running, self.udpSession === observed else { return }
                 if state == .ready {
+                    self.reconnectBackoffCount = 0
                     guard !self.sentReadyHandshake else { return }
                     self.sentReadyHandshake = true
                     self.sendForceHandshakeLocked()
                 } else {
+                    guard self.powerState != .sleeping,
+                          (self.provider?.defaultPath?.status ?? .satisfied) == .satisfied else { return }
                     self.reconnectUDPLocked(reason: "sessionState-\(state.rawValue)")
                 }
             }
@@ -446,11 +454,23 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     private func reconnectUDPLocked(reason: String) {
-        guard running, let endpoint = currentEndpoint, let account = currentAccount else { return }
+        guard running, powerState != .sleeping,
+              let endpoint = currentEndpoint, let account = currentAccount else { return }
+        guard (provider?.defaultPath?.status ?? .satisfied) == .satisfied else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let minGap: TimeInterval = (reason == "wake" || reason == "ipc-wake") ? 0.5 : 1.5
+        let isExplicitRecovery = reason == "wake" || reason == "ipc-wake" || reason == "pathRecovered" || reason == "interfaceSwitch"
+        let minGap: TimeInterval
+        if isExplicitRecovery {
+            reconnectBackoffCount = 0
+            minGap = 0.5
+        } else {
+            minGap = min(30.0, 1.5 * pow(2.0, Double(min(reconnectBackoffCount, 4))))
+        }
         guard now - lastReconnectUptime >= minGap else { return }
         lastReconnectUptime = now
+        if !isExplicitRecovery {
+            reconnectBackoffCount = min(reconnectBackoffCount + 1, 5)
+        }
 
         guard let nextHandle = try? makeHandle(account: account),
               let nextSession = try? makeUDPSession(endpoint: endpoint) else { return }
@@ -639,6 +659,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 if !self.sniReassemblyTCP.isEmpty || !self.sniReassemblyQUIC.isEmpty {
                     self.flushExpiredSNIReassemblyLocked()
                 }
+                self.checkLowMemoryRecoveryLocked()
                 if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
                     var toNet: [Data] = []
                     self.pumpInTunnelStackLocked(handle: handle, outgoing: &toNet)

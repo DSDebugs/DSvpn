@@ -170,8 +170,7 @@ extension NativeL3Tunnel {
             session = existing
         } else {
             if let dead = directUDPSessions.removeValue(forKey: flowKey) {
-                dead.setReadHandler({ _, _ in }, maxDatagrams: 0)
-                dead.cancel()
+                cancelUDPSession(dead)
             }
             if directUDPSessions.count >= Self.maxDirectUDPFlows {
                 evictOldestDirectUDPFlowLocked()
@@ -188,15 +187,14 @@ extension NativeL3Tunnel {
             }
             let remote = NWHostEndpoint(hostname: targetHost, port: "\(targetPort)")
             let s = provider.createUDPSession(to: remote, from: nil)
-            s.setReadHandler({ [weak self] datagrams, error in
-                guard let self else { return }
+            s.setReadHandler({ [weak self, weak s] datagrams, error in
+                guard let self, let s else { return }
                 if error != nil {
                     self.queue.async {
                         guard self.directUDPSessions[flowKey] === s else { return }
                         self.directUDPSessions.removeValue(forKey: flowKey)
                         self.directUDPMeta.removeValue(forKey: flowKey)
-                        s.setReadHandler({ _, _ in }, maxDatagrams: 0)
-                        s.cancel()
+                        self.cancelUDPSession(s)
                     }
                     return
                 }
@@ -213,12 +211,21 @@ extension NativeL3Tunnel {
         directUDPMeta[flowKey] = (request: Data(packet.prefix(ihl + 8)), ihl: ihl, lastActive: now)
         let udpOffset = ihl + 8
         let udpPayload = Data(packet[udpOffset...])
+        guard directUDPInFlightWrites < Self.maxDirectUDPInFlightWrites else { return }
+        directUDPInFlightWrites += 1
         statsLock.withLock {
             $0.tx &+= UInt64(udpPayload.count)
             $0.pIn &+= 1
             $0.lastTx = now
         }
-        session.writeDatagram(udpPayload) { _ in }
+        session.writeDatagram(udpPayload) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                if self.directUDPInFlightWrites > 0 {
+                    self.directUDPInFlightWrites -= 1
+                }
+            }
+        }
     }
 
     private func handleDirectUDPReplyLocked(flowKey: String, datagrams: [Data]) {
@@ -247,6 +254,11 @@ extension NativeL3Tunnel {
         }
     }
 
+    func cancelUDPSession(_ s: NWUDPSession) {
+        s.setReadHandler({ _, _ in }, maxDatagrams: 0)
+        s.cancel()
+    }
+
     func flushExpiredDirectUDPFlowsLocked() {
         guard !directUDPMeta.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -255,8 +267,7 @@ extension NativeL3Tunnel {
         for key in expired {
             directUDPMeta.removeValue(forKey: key)
             if let s = directUDPSessions.removeValue(forKey: key) {
-                s.setReadHandler({ _, _ in }, maxDatagrams: 0)
-                s.cancel()
+                cancelUDPSession(s)
             }
         }
     }
@@ -265,18 +276,17 @@ extension NativeL3Tunnel {
         guard let oldest = directUDPMeta.min(by: { $0.value.lastActive < $1.value.lastActive })?.key else { return }
         directUDPMeta.removeValue(forKey: oldest)
         if let s = directUDPSessions.removeValue(forKey: oldest) {
-            s.setReadHandler({ _, _ in }, maxDatagrams: 0)
-            s.cancel()
+            cancelUDPSession(s)
         }
     }
 
     func resetDirectUDPFlowsLocked() {
         for (_, s) in directUDPSessions {
-            s.setReadHandler({ _, _ in }, maxDatagrams: 0)
-            s.cancel()
+            cancelUDPSession(s)
         }
         directUDPSessions.removeAll(keepingCapacity: true)
         directUDPMeta.removeAll(keepingCapacity: true)
+        directUDPInFlightWrites = 0
     }
 
 
@@ -513,7 +523,7 @@ extension NativeL3Tunnel {
             }
 
             let st = dsvpn_l4_tcp_state(l4Stack, flowID)
-            if st == 0 || (st == 3 && flow.eofFromApp && flow.eofFromServer) {
+            if st <= 0 || (st == 3 && flow.eofFromApp && flow.eofFromServer) {
                 closeDirectTCPFlowLocked(flowID: flowID, abort: false)
             }
         }

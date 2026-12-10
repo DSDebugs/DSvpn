@@ -43,19 +43,23 @@ final class SplitRuleIndex: @unchecked Sendable {
         guard let header = try f.read(upToCount: 40), header.count == 40, header.starts(with: magic) else { throw Failure.invalid }
         return hex(header.dropFirst(8))
     }
-    convenience init(url: URL) throws {
-        try self.init(data: Data(contentsOf: url, options: .alwaysMapped))
+    convenience init(url: URL, verifyDigest: Bool = true) throws {
+        try self.init(data: Data(contentsOf: url, options: .alwaysMapped), verifyDigest: verifyDigest)
     }
     private static func word(_ data: Data, _ i: Int) -> UInt32 {
         data.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: i, as: UInt32.self)) }
     }
-    init(data: Data) throws {
+    init(data: Data, verifyDigest: Bool = true) throws {
         guard data.startIndex == 0, data.count >= 40, data.count <= Self.maxBytes, data.starts(with: Self.magic) else { throw Failure.invalid }
-        var h = SHA256()
-        data.withUnsafeBytes { h.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[40...])) }
-        let digest = h.finalize()
-        guard data[8..<40].elementsEqual(digest) else { throw Failure.invalid }
-        revision = Self.hex(digest)
+        if verifyDigest {
+            var h = SHA256()
+            data.withUnsafeBytes { h.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[40...])) }
+            let digest = h.finalize()
+            guard data[8..<40].elementsEqual(digest) else { throw Failure.invalid }
+            revision = Self.hex(digest)
+        } else {
+            revision = Self.hex(data[8..<40])
+        }
         bytes = data
         var p = 40, records = 0, keywords = 0
         func take(_ n: Int) throws -> Int {

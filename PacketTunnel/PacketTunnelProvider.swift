@@ -35,10 +35,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var watchdogTxAtStallStart: UInt64 = 0
     private var watchdogStallSinceUptime: TimeInterval?
     private var watchdogLastFailoverUptime: TimeInterval = 0
-    private var watchdogFailedEndpointIDs = Set<String>()
+    private var watchdogFailedEndpoints: [String: TimeInterval] = [:]
+    private static let watchdogFailedTTL: TimeInterval = 600
     private var lastFlushedLogVersion: UInt64 = 0
     private var lastLogFlushUptime: TimeInterval = 0
     private var lastClearToken: String?
+    private var lastClearTokenModDate: Date?
+    private var lastTrafficResetTokenModDate: Date?
     private var lastCompiledModDate: Date?
     private var lastSettingsModDate: Date?
     private var lastDirectRouteVersion: UInt64 = 0
@@ -100,7 +103,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 let isCellularStart = self.defaultPath?.isExpensive ?? false
                 let mtu = preferences.effectiveMTU(for: family, isWiFi: !isCellularStart)
-                let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode)
+                let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode, verifyDigest: false)
                 let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu,
                     preferences: preferences, policy: policy, useL4FakeIP: true)
                 try applyNetworkSettings(settings)
@@ -115,11 +118,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 cachedTrafficStats = TrafficStatsStore.shared.load()
                 hasUnpersistedTrafficBytes = false
                 lastTrafficResetToken = TrafficStatsStore.shared.readResetToken()
+                lastTrafficResetTokenModDate = TrafficStatsStore.shared.resetTokenModDate()
                 lastTrafficFlushUptime = 0
                 lastFlushedLogVersion = 0
                 lastLogFlushUptime = 0
                 TunnelSwitchCommandStore.shared.clearAll()
                 lastClearToken = SplitRuleLogStore.shared.readClearToken()
+                lastClearTokenModDate = SplitRuleLogStore.shared.clearTokenModDate()
                 lastCompiledModDate = indexStamp
                 lastSettingsModDate = settingsStamp
                 isSleeping = false
@@ -127,7 +132,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 watchdogLastRxPackets = 0
                 watchdogStallSinceUptime = nil
                 watchdogLastFailoverUptime = 0
-                watchdogFailedEndpointIDs.removeAll(keepingCapacity: true)
+                watchdogFailedEndpoints.removeAll(keepingCapacity: true)
                 let engine = NativeL3Tunnel(provider: self)
                 engine.configureMTU(mtu)
                 engine.configurePrivacy(preferences: preferences)
@@ -168,10 +173,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                             preferences: self.preferences, policy: self.activePolicy,
                                             dynamicDirectIPv4s: engine.directRouteIPs(), useL4FakeIP: true
                                         ) {
-                                            if (try? self.applyNetworkSettings(nextSettings)) != nil {
+                                            do {
+                                                try self.applyNetworkSettings(nextSettings)
                                                 self.installedSettings = nextSettings
                                                 self.appliedMTU = desiredMTU
                                                 Diagnostics.record("MTU downshifted \(currentMTU) -> \(desiredMTU) on cellular switch", process: "tunnel")
+                                            } catch {
+                                                Diagnostics.record("MTU downshift failed: \(error.localizedDescription)", process: "tunnel")
                                             }
                                         }
                                     }
@@ -242,10 +250,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let logViewerActive = SplitRuleLogStore.shared.isViewerActive()
         let statsViewerActive = TrafficStatsStore.shared.isViewerActive()
 
-        // 1. Honor cross-process clear token before flushing logs
-        let currentToken = SplitRuleLogStore.shared.readClearToken()
-        if currentToken != lastClearToken {
-            lastClearToken = currentToken
+        // 1. Honor cross-process clear token before flushing logs (stat()-gated to avoid 2s disk reads)
+        let clearMod = SplitRuleLogStore.shared.clearTokenModDate()
+        var clearTokenChanged = false
+        if clearMod != lastClearTokenModDate {
+            lastClearTokenModDate = clearMod
+            let currentToken = SplitRuleLogStore.shared.readClearToken()
+            if currentToken != lastClearToken {
+                lastClearToken = currentToken
+                clearTokenChanged = true
+            }
+        }
+        if clearTokenChanged {
             nativeL3.clearRoutingLogs()
             lastFlushedLogVersion = nativeL3.routingLogVersion()
             SplitRuleLogStore.shared.saveSnapshot(.empty)
@@ -264,10 +280,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
         }
 
-        // 2.5 Dual-rate traffic flush & reset-token sync (2s when app/stats viewer active; 30s timer handles background)
-        let currentResetToken = TrafficStatsStore.shared.readResetToken()
-        if currentResetToken != lastTrafficResetToken {
-            syncTrafficResetToken(currentResetToken)
+        // 2.5 Dual-rate traffic flush & reset-token sync (stat()-gated; 2s when viewer active, 30s in background)
+        let resetMod = TrafficStatsStore.shared.resetTokenModDate()
+        var resetTokenChanged = false
+        var newResetToken: String?
+        if resetMod != lastTrafficResetTokenModDate {
+            lastTrafficResetTokenModDate = resetMod
+            let currentResetToken = TrafficStatsStore.shared.readResetToken()
+            if currentResetToken != lastTrafficResetToken {
+                resetTokenChanged = true
+                newResetToken = currentResetToken
+            }
+        }
+        if resetTokenChanged {
+            syncTrafficResetToken(newResetToken)
         } else if statsViewerActive {
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastTrafficFlushUptime >= 1.8 {
@@ -326,8 +352,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func checkBlackholeWatchdog(health: NativeL3Tunnel.HealthSnapshot) {
         guard !isSleeping, !settingsOutcomeUnknown,
-              preferences.autoFailover,
-              let current = runtimeState, current.automatic,
+              let current = runtimeState,
               defaultPath?.status == .satisfied else {
             watchdogStallSinceUptime = nil
             return
@@ -351,18 +376,28 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               txDeltaSinceStall >= 3,
               now - stallSince >= 8.0,
               now - watchdogLastFailoverUptime >= 25.0 else { return }
-        performInExtensionFailover(now: now, current: current)
+        if current.automatic && preferences.autoFailover {
+            performInExtensionFailover(now: now, current: current)
+        } else {
+            // Manual node mode (or autoFailover disabled): rebuild UDP socket in place to escape NAT/carrier blackhole.
+            watchdogStallSinceUptime = nil
+            watchdogLastFailoverUptime = now
+            nativeL3?.reconnectForWake(reason: "manual-blackhole")
+            Diagnostics.record("in-extension manual blackhole UDP reconnect endpoint=\(current.endpoint.id)", process: "tunnel")
+        }
     }
 
     private func performInExtensionFailover(now: TimeInterval, current: ActiveTunnelState) {
         guard let cache = runningCache, let account = activeAccount else { return }
         let currentID = current.endpoint.id
-        watchdogFailedEndpointIDs.insert(currentID)
+        // Expire stale failed-endpoint entries after TTL so healthy nodes recover in 7x24 operation.
+        watchdogFailedEndpoints = watchdogFailedEndpoints.filter { now - $0.value < Self.watchdogFailedTTL }
+        watchdogFailedEndpoints[currentID] = now
         var candidates = cache.results.map(\.endpoint).filter {
-            $0.id != currentID && $0.matches(preferences) && !watchdogFailedEndpointIDs.contains($0.id)
+            $0.id != currentID && $0.matches(preferences) && watchdogFailedEndpoints[$0.id] == nil
         }
         if candidates.isEmpty {
-            watchdogFailedEndpointIDs = [currentID]
+            watchdogFailedEndpoints = [currentID: now]
             candidates = cache.results.map(\.endpoint).filter { $0.id != currentID && $0.matches(preferences) }
         }
         // Prefer an endpoint on a different UDP port to bypass single-port QoS/UDP blackholing.
@@ -400,7 +435,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             desired.trafficDisplayPeriod = latest.trafficDisplayPeriod
             desired.trafficBillingDay = latest.trafficBillingDay
             desired.trafficSplitNetworkType = latest.trafficSplitNetworkType
-            let policy = try headerChanged ? ProviderRoutingPolicy.load(mode: desired.routing.mode) : policyForUpdate(desired.routing, indexStamp: compiledMod)
+            let policy = try headerChanged ? ProviderRoutingPolicy.load(mode: desired.routing.mode, verifyDigest: false) : policyForUpdate(desired.routing, indexStamp: compiledMod)
             if current.settings != desired || current.routingRevision != policy.revision {
                 let next = ActiveTunnelState(sessionID: current.sessionID, startedAt: current.startedAt,
                     endpoint: current.endpoint, settings: desired, automatic: current.automatic,
@@ -421,7 +456,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if desired.mode == preferences.routing.mode && (desired.mode == .global || indexStamp == lastCompiledModDate) {
             return activePolicy
         }
-        return try ProviderRoutingPolicy.load(mode: desired.mode)
+        return try ProviderRoutingPolicy.load(mode: desired.mode, verifyDigest: false)
     }
 
     private func syncTrafficResetToken(_ token: String?) {
@@ -469,7 +504,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         guard semaphore.wait(timeout: .now() + 10) == .success else {
             settingsOutcomeUnknown = true // A late callback cannot be safely ordered with a rollback.
-            throw WARPError.message("应用隧道网络设置超时。")
+            let timeoutError = WARPError.message("应用隧道网络设置超时。")
+            Diagnostics.record("setTunnelNetworkSettings timed out (>10s); cancelling tunnel for clean On-Demand restart", process: "tunnel")
+            DispatchQueue.main.async { [weak self] in
+                self?.cancelTunnelWithError(timeoutError)
+            }
+            throw timeoutError
         }
         if let settingsError = resultBox.get() { throw settingsError }
     }
@@ -610,7 +650,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let policy: ProviderRoutingPolicy
         if let routing = request.routing {
             if routing.preferences.mode == .split && routing.revision != activePolicy.revision {
-                policy = try ProviderRoutingPolicy.load(mode: .split)
+                policy = try ProviderRoutingPolicy.load(mode: .split, verifyDigest: false)
             } else {
                 policy = try policyForUpdate(routing.preferences, indexStamp: indexStamp)
             }
@@ -670,8 +710,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }, installPreviousRoutes: { try self.applyNetworkSettings(previousSettings) },
                     savePrevious: { try self.runtimeStore.save(previous) }).perform()
             } catch {
-                if (error as? TunnelSwitchFailure)?.restored != false { nativeL3.setPolicyTransition(false) }
-                else { settingsOutcomeUnknown = true }
+                if (error as? TunnelSwitchFailure)?.restored != false {
+                    nativeL3.setPolicyTransition(false)
+                } else {
+                    settingsOutcomeUnknown = true
+                    cancelTunnelWithError(error)
+                }
                 throw error
             }
             if changePolicy {

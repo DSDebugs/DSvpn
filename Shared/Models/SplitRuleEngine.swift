@@ -713,6 +713,12 @@ final class SplitRuleLogStore: @unchecked Sendable {
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("split-logs.json"))
     }
 
+    func clearTokenModDate() -> Date? {
+        guard let url = try? directory().appendingPathComponent("split-logs-clear.token"),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return attrs[.modificationDate] as? Date
+    }
+
     func readClearToken() -> String? {
         lock.lock(); defer { lock.unlock() }
         guard let url = try? directory().appendingPathComponent("split-logs-clear.token"),
@@ -756,7 +762,7 @@ final class SplitRuleStore: @unchecked Sendable {
     private func indexURL() throws -> URL {
         try (home ?? WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)).appendingPathComponent(SplitRuleIndex.filename)
     }
-    func loadIndex() throws -> SplitRuleIndex { try SplitRuleIndex(url: indexURL()) }
+    func loadIndex(verifyDigest: Bool = true) throws -> SplitRuleIndex { try SplitRuleIndex(url: indexURL(), verifyDigest: verifyDigest) }
     func currentRevision() throws -> String { try SplitRuleIndex.currentRevision(at: indexURL()) }
     private let lock = NSLock()
 
@@ -858,9 +864,15 @@ final class SplitRuleStore: @unchecked Sendable {
     }
 
     func saveConfig(_ config: SplitRuleConfig) { try? saveConfigChecked(config) }
+    private func flockURL() throws -> URL {
+        try directory().appendingPathComponent(".split-rules.lock")
+    }
+
     func saveConfigChecked(_ config: SplitRuleConfig) throws {
         lock.lock(); defer { lock.unlock() }
-        try JSONEncoder().encode(config).write(to: directory().appendingPathComponent("config.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try CrossProcessFileLock.withLock(at: try flockURL()) {
+            try JSONEncoder().encode(config).write(to: directory().appendingPathComponent("config.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
     func loadParsed(id: UUID) -> ParsedRuleSet? { try? parsedChecked(id: id) }
     private func parsedChecked(id: UUID) throws -> ParsedRuleSet? {
@@ -877,13 +889,19 @@ final class SplitRuleStore: @unchecked Sendable {
         let data = try JSONEncoder().encode(parsed)
         guard data.count <= SplitRuleIndex.maxBytes else { throw SplitRuleIndex.Failure.budget }
         lock.lock(); defer { lock.unlock() }
-        try data.write(to: directory().appendingPathComponent("sub-\(id.uuidString).json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try CrossProcessFileLock.withLock(at: try flockURL()) {
+            try data.write(to: directory().appendingPathComponent("sub-\(id.uuidString).json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 
     func removeParsed(id: UUID) {
         lock.lock(); defer { lock.unlock() }
-        if let url = try? directory().appendingPathComponent("sub-\(id.uuidString).json") {
-            try? FileManager.default.removeItem(at: url)
+        if let lockFile = try? flockURL() {
+            CrossProcessFileLock.withLock(at: lockFile) {
+                if let url = try? directory().appendingPathComponent("sub-\(id.uuidString).json") {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
         }
     }
 
@@ -981,7 +999,20 @@ final class SplitRuleStore: @unchecked Sendable {
         let validated = try SplitRuleIndex(data: data)
 
         compiled.revision = validated.revision
-        try data.write(to: directory().appendingPathComponent(SplitRuleIndex.filename), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let dir = try directory()
+        try CrossProcessFileLock.withLock(at: try flockURL()) {
+            try data.write(to: dir.appendingPathComponent(SplitRuleIndex.filename), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            // Prune orphaned sub-<UUID>.json files that no longer belong to any subscription.
+            let activeFilenames = Set(config.subscriptions.map { "sub-\($0.id.uuidString).json" })
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in files {
+                    let name = file.lastPathComponent
+                    if name.hasPrefix("sub-"), name.hasSuffix(".json"), !activeFilenames.contains(name) {
+                        try? FileManager.default.removeItem(at: file)
+                    }
+                }
+            }
+        }
         return compiled
     }
 

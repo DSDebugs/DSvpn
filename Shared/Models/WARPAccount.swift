@@ -226,7 +226,7 @@ struct KeychainAccountStore: AccountStoring {
                 guard account.kind == kind else { throw WARPError.message("注册身份的协议不匹配。") }
                 return account
             }
-            if status != errSecItemNotFound && status != errSecMissingEntitlement {
+            if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                 throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
             }
         }
@@ -245,11 +245,11 @@ struct KeychainAccountStore: AccountStoring {
                 status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
             }
             if status == errSecSuccess {
-                // Keep fallback clean if keychain succeeded.
-                if let url = try? fallbackURL(account.kind) { try? FileManager.default.removeItem(at: url) }
+                // Mirror-write to App Group container so p12 certificate/Team ID rotation never loses accounts.
+                try? saveToFallback(account)
                 return
             }
-            if status != errSecMissingEntitlement {
+            if status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                 throw WARPError.message("无法保存注册身份（钥匙串 \(status)）。")
             }
         }
@@ -319,7 +319,7 @@ struct PersonalAccountLibraryStore: Sendable {
             if status == errSecSuccess, let data = item as? Data {
                 return try JSONDecoder().decode([WARPAccount].self, from: data)
             }
-            if status != errSecItemNotFound && status != errSecMissingEntitlement {
+            if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                 throw WARPError.message("无法读取个人账号列表（钥匙串 \(status)）。")
             }
         }
@@ -331,6 +331,11 @@ struct PersonalAccountLibraryStore: Sendable {
 
     private func saveAll(_ accounts: [WARPAccount]) throws {
         let data = try JSONEncoder().encode(accounts)
+        func writeFallback() throws {
+            let url = try fallbackURL()
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
         if let query = keychainQuery() {
             let attributes: [String: Any] = [
                 kSecValueData as String: data,
@@ -341,16 +346,14 @@ struct PersonalAccountLibraryStore: Sendable {
                 status = SecItemAdd(query.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
             }
             if status == errSecSuccess {
-                if let url = try? fallbackURL() { try? FileManager.default.removeItem(at: url) }
+                try? writeFallback()
                 return
             }
-            if status != errSecMissingEntitlement {
+            if status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                 throw WARPError.message("无法保存个人账号列表（钥匙串 \(status)）。")
             }
         }
-        let url = try fallbackURL()
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try writeFallback()
     }
 
     @discardableResult

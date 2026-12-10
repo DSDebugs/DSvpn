@@ -369,13 +369,13 @@ final class TrafficStatsStore: @unchecked Sendable {
     func load(now: Date = Date()) -> TrafficStats {
         lock.lock()
         defer { lock.unlock() }
-        return loadLocked(now: now)
+        return withCrossProcessLock { loadLocked(now: now) }
     }
 
     func save(_ stats: TrafficStats) {
         lock.lock()
         defer { lock.unlock() }
-        saveLocked(stats)
+        withCrossProcessLock { saveLocked(stats) }
     }
 
     @discardableResult
@@ -383,48 +383,69 @@ final class TrafficStatsStore: @unchecked Sendable {
         add(rxDelta: deltaBytes, txDelta: 0, isCellular: false, now: now)
     }
 
+    private func withCrossProcessLock<T>(_ body: () -> T) -> T {
+        if let lockURL = try? fileURL(".traffic-stats.lock") {
+            return CrossProcessFileLock.withLock(at: lockURL, body)
+        }
+        return body()
+    }
+
     @discardableResult
     func add(rxDelta: UInt64, txDelta: UInt64, isCellular: Bool, now: Date = Date()) -> TrafficStats {
         lock.lock()
         defer { lock.unlock() }
-        var stats = loadLocked(now: now)
-        if rxDelta > 0 || txDelta > 0 {
-            stats.add(rxDelta: rxDelta, txDelta: txDelta, isCellular: isCellular, now: now)
-            saveLocked(stats)
+        return withCrossProcessLock {
+            var stats = loadLocked(now: now)
+            if rxDelta > 0 || txDelta > 0 {
+                stats.add(rxDelta: rxDelta, txDelta: txDelta, isCellular: isCellular, now: now)
+                saveLocked(stats)
+            }
+            return stats
         }
-        return stats
     }
 
     @discardableResult
     func clearToday(now: Date = Date()) -> TrafficStats {
         lock.lock()
         defer { lock.unlock() }
-        var stats = loadLocked(now: now)
-        stats.clearToday(now: now)
-        saveLocked(stats)
-        writeResetTokenLocked()
-        return stats
+        return withCrossProcessLock {
+            var stats = loadLocked(now: now)
+            stats.clearToday(now: now)
+            writeResetTokenLocked()
+            saveLocked(stats)
+            return stats
+        }
     }
 
     @discardableResult
     func clearCurrentMonth(billingDay: Int, now: Date = Date()) -> TrafficStats {
         lock.lock()
         defer { lock.unlock() }
-        var stats = loadLocked(now: now)
-        stats.clearCurrentMonth(billingDay: billingDay, now: now)
-        saveLocked(stats)
-        writeResetTokenLocked()
-        return stats
+        return withCrossProcessLock {
+            var stats = loadLocked(now: now)
+            stats.clearCurrentMonth(billingDay: billingDay, now: now)
+            writeResetTokenLocked()
+            saveLocked(stats)
+            return stats
+        }
     }
 
     @discardableResult
     func clearAll(now: Date = Date()) -> TrafficStats {
         lock.lock()
         defer { lock.unlock() }
-        let stats = TrafficStats.empty(now: now)
-        saveLocked(stats)
-        writeResetTokenLocked()
-        return stats
+        return withCrossProcessLock {
+            let stats = TrafficStats.empty(now: now)
+            writeResetTokenLocked()
+            saveLocked(stats)
+            return stats
+        }
+    }
+
+    func resetTokenModDate() -> Date? {
+        guard let url = try? fileURL(resetTokenFilename),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return attrs[.modificationDate] as? Date
     }
 
     func readResetToken() -> String? {

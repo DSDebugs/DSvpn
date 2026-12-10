@@ -186,8 +186,9 @@ extension NativeL3Tunnel {
             session.acceptedRaw = rawConn
             session.listener.cancel()
             rawConn.stateUpdateHandler = { [weak self, weak session] state in
-                guard let self, let session else { return }
-                if case .ready = state {
+                guard let self, let session, !session.closed else { return }
+                switch state {
+                case .ready:
                     if !session.pendingFromTunnel.isEmpty {
                         let buffered = session.pendingFromTunnel
                         session.pendingFromTunnel.removeAll(keepingCapacity: true)
@@ -201,6 +202,12 @@ extension NativeL3Tunnel {
                         })
                     }
                     self.readRawFromDoTSessionLoopback(session: session, rawConn: rawConn)
+                case .failed, .cancelled:
+                    if self.inTunnelDoTSession === session {
+                        self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                    }
+                default:
+                    break
                 }
             }
             rawConn.start(queue: self.queue)
@@ -278,7 +285,12 @@ extension NativeL3Tunnel {
                     if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
                 }
             }
-            if isComplete || error != nil { return }
+            if isComplete || error != nil {
+                if self.inTunnelDoTSession === session {
+                    self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                }
+                return
+            }
             self.readRawFromDoTSessionLoopback(session: session, rawConn: rawConn)
         }
     }

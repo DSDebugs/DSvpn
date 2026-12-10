@@ -277,6 +277,68 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.48")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.51")
+    }
+
+    func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
+        let compiled = CompiledPacketFilter.make(
+            finalAction: .proxy,
+            ips: [[], [], []],
+            groups: [SplitDomainGroup(action: .direct, exact: ["example.cn"], suffix: ["cn"], keyword: [])],
+            names: ["直连", "代理", "拦截"],
+            revision: ""
+        )
+        let raw = try SplitRuleIndex.encode(compiled)
+        let full = try SplitRuleIndex(data: raw, verifyDigest: true)
+        let fast = try SplitRuleIndex(data: raw, verifyDigest: false)
+        XCTAssertEqual(fast.revision, full.revision)
+        XCTAssertEqual(fast.domainMatch("example.cn")?.action, .direct)
+    }
+
+    func testStrictSplitAndGlobalIPv4PrivacyHardening() throws {
+        var account = WARPAccount.make(kind: .wg)
+        account.ipv4 = "172.16.0.2"
+        account.ipv6 = "2001:db8::1"
+
+        var globalV4 = UserSettings()
+        globalV4.routing.mode = .global
+        globalV4.addressFamily = .ipv4
+        let globalSettings = try TunnelNetworkSettings.makeNativeL3(
+            endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
+            preferences: globalV4, policy: .global, useL4FakeIP: true
+        )
+        XCTAssertNotNil(globalSettings.ipv6Settings, "Global+IPv4 should capture IPv6 to prevent dual-stack bypass")
+
+        var strictSplit = UserSettings()
+        strictSplit.routing.mode = .split
+        strictSplit.addressFamily = .ipv4
+        strictSplit.privacyMode = .strict
+        let compiled = CompiledPacketFilter.make(finalAction: .proxy, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "")
+        let idx = try SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
+        let strictSettings = try TunnelNetworkSettings.makeNativeL3(
+            endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
+            preferences: strictSplit, policy: .split(idx), useL4FakeIP: true
+        )
+        let excluded = strictSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
+        XCTAssertFalse(excluded.contains("223.5.5.5"))
+        XCTAssertFalse(excluded.contains("119.29.29.29"))
+    }
+
+    func testIPv6ExtensionHeaderDNSBlocked() {
+        let filter = L3PacketFilterRuntime(compiled: .globalPassThrough(), isGlobalMode: true, useFakeIP: false, blockExternalDNS: true)
+        // IPv6 (40B) + Hop-by-Hop ext header (8B, nextHdr=6 TCP) + TCP header (20B, dstPort=853)
+        var pkt = Data(repeating: 0, count: 68)
+        pkt[0] = 0x60
+        pkt[5] = 28 // payload length
+        pkt[6] = 0  // Hop-by-Hop Options
+        pkt[7] = 64
+        pkt[40] = 6 // next header = TCP
+        pkt[41] = 0 // ext header length = (0 + 1) * 8 = 8 bytes
+        pkt[48] = 0xC0; pkt[49] = 0x01 // srcPort
+        pkt[50] = 0x03; pkt[51] = 0x55 // dstPort 853
+        switch filter.evaluateOutbound(pkt) {
+        case .drop: break
+        default: XCTFail("Expected IPv6 TCP 853 behind Hop-by-Hop extension header to be dropped")
+        }
     }
 }

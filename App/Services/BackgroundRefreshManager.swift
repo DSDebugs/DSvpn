@@ -20,7 +20,7 @@ final class BackgroundRefreshManager {
            !first.isEmpty {
             return first
         }
-        return AppIdentity.bundleID + ".refresh"
+        return AppIdentity.effectiveBundleID + ".refresh"
     }
 
     /// Registers the background app refresh handler once during app launch (`App.init()`).

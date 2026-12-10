@@ -269,18 +269,48 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         }
     }
 
+    private static func extractIPv6TransportHeader(packet: Data) -> (proto: UInt8, offset: Int)? {
+        guard packet.count >= 40 else { return nil }
+        var nextHdr = packet[6]
+        var offset = 40
+        for _ in 0..<8 {
+            switch nextHdr {
+            case 0, 43, 60: // Hop-by-Hop, Routing, Destination Options
+                guard packet.count >= offset + 2 else { return nil }
+                let hdrNext = packet[offset]
+                let hdrLen = (Int(packet[offset + 1]) + 1) * 8
+                guard hdrLen > 0, packet.count >= offset + hdrLen else { return nil }
+                nextHdr = hdrNext
+                offset += hdrLen
+            case 44: // Fragment header (fixed 8 bytes)
+                guard packet.count >= offset + 8 else { return nil }
+                nextHdr = packet[offset]
+                offset += 8
+            case 51: // Authentication Header
+                guard packet.count >= offset + 2 else { return nil }
+                let hdrNext = packet[offset]
+                let hdrLen = (Int(packet[offset + 1]) + 2) * 4
+                guard hdrLen > 0, packet.count >= offset + hdrLen else { return nil }
+                nextHdr = hdrNext
+                offset += hdrLen
+            default:
+                return (nextHdr, offset)
+            }
+        }
+        return (nextHdr, offset)
+    }
+
     func evaluateOutbound(_ packet: Data) -> Decision {
         guard packet.count >= 20 else { return .drop }
         if packet[0] >> 4 == 6 {
             guard packet.count >= 40 else { return .drop }
-            if blockExternalDNS, packet.count >= 44 {
-                let nextHdr = packet[6]
-                let v6DstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
+            if blockExternalDNS, let (nextHdr, l4Offset) = Self.extractIPv6TransportHeader(packet: packet), packet.count >= l4Offset + 4 {
+                let v6DstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
                 if nextHdr == 6 && (v6DstPort == 53 || v6DstPort == 853) {
                     return .drop
                 }
                 if isGlobalMode && nextHdr == 17 && (v6DstPort == 53 || v6DstPort == 853) {
-                    if v6DstPort == 53, packet.count >= 60, let reply = Self.buildIPv6NXDomainResponse(request: packet) {
+                    if v6DstPort == 53, l4Offset == 40, packet.count >= 60, let reply = Self.buildIPv6NXDomainResponse(request: packet) {
                         return .localReply(reply, AF_INET6)
                     }
                     return .drop

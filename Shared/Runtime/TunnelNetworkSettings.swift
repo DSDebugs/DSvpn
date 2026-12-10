@@ -12,10 +12,14 @@ enum ProviderRoutingPolicy {
         return nil
     }
 
-    static func load(mode: RoutingMode, using loader: () throws -> SplitRuleIndex = { try SplitRuleStore.shared.loadIndex() }) throws -> Self {
+    static func load(mode: RoutingMode, verifyDigest: Bool = true, using loader: (() throws -> SplitRuleIndex)? = nil) throws -> Self {
         switch mode {
         case .global: return .global
-        case .split: return .split(try loader())
+        case .split:
+            if let loader {
+                return .split(try loader())
+            }
+            return .split(try SplitRuleStore.shared.loadIndex(verifyDigest: verifyDigest))
         }
     }
 
@@ -121,10 +125,12 @@ enum TunnelNetworkSettings {
                                       NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
                     }
                     var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
-                    exclusions.append(contentsOf: [
-                        NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
-                        NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
-                    ])
+                    if preferences.privacyMode != .strict {
+                        exclusions.append(contentsOf: [
+                            NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
+                            NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
+                        ])
+                    }
                     exclusions.append(contentsOf: endpointExclusions)
                     v4.excludedRoutes = exclusions
                 }
@@ -165,6 +171,13 @@ enum TunnelNetworkSettings {
         if preferences.addressFamily == .ipv6 || preferences.routing.mode == .split {
             guard IPAddressFamily.ipv6.contains(account.ipv6) else { throw WARPError.message("无法安全设置 IPv6 路由，账号缺少 IPv6 隧道地址。") }
             let v6 = NEIPv6Settings(addresses: [account.ipv6], networkPrefixLengths: [128])
+            v6.includedRoutes = v6Includes
+            v6.excludedRoutes = v6Excludes
+            settings.ipv6Settings = v6
+        } else if preferences.routing.mode == .global {
+            // Capture IPv6 in Global+IPv4 mode so dual-stack traffic cannot bypass the tunnel.
+            let v6Addr = IPAddressFamily.ipv6.contains(account.ipv6) ? account.ipv6 : "fd00::1"
+            let v6 = NEIPv6Settings(addresses: [v6Addr], networkPrefixLengths: [128])
             v6.includedRoutes = v6Includes
             v6.excludedRoutes = v6Excludes
             settings.ipv6Settings = v6

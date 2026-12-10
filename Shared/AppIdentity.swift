@@ -4,7 +4,7 @@ import Foundation
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.48"
+    static let fallbackVersion = "3.0.51"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -19,13 +19,17 @@ enum AppIdentity {
     static let simulatorRuntimePrefix = "dsvpn"
     static let sharedKeychainSuffix = ".com.DSVPN.app.shared"
 
-    /// Resolves the actual main app Bundle ID at runtime (stripping `.PacketTunnel` when inside the extension).
+    /// Resolves the actual main app Bundle ID at runtime (stripping the extension suffix when inside any `.appex`).
     static var effectiveBundleID: String {
         guard let raw = Bundle.main.bundleIdentifier, !raw.isEmpty, !raw.contains("xctest") else {
             return bundleID
         }
         if raw.hasSuffix(".PacketTunnel") {
             return String(raw.dropLast(".PacketTunnel".count))
+        }
+        if Bundle.main.bundleURL.pathExtension == "appex", let dot = raw.lastIndex(of: ".") {
+            let parent = String(raw[..<dot])
+            if !parent.isEmpty { return parent }
         }
         return raw
     }

@@ -50,6 +50,7 @@ final class VPNModel {
     var testingNodeIDs = Set<String>()
     var verifiedRuntime: ActiveTunnelState?
     @ObservationIgnored var connectionTask: Task<Void, Never>?
+    @ObservationIgnored var stopTask: Task<Void, Never>?
     @ObservationIgnored var stoppingConnection = false
     var measurements: [String: NodeMeasurement] = [:]
     var connectionLocation: ConnectionLocation?

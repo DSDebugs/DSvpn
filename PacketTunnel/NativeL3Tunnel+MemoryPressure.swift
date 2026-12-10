@@ -37,6 +37,7 @@ extension NativeL3Tunnel {
         let maxRevDNAT: Int = isCritical ? 128 : 512
 
         isLowMemoryMode = true
+        lastMemoryPressureUptime = ProcessInfo.processInfo.systemUptime
 
         // 1. Evict oldest direct TCP flows in Swift first (cancels NWTCPConnection/NWConnection AND aborts Rust socket in lockstep).
         if directTCPFlows.count > maxDirectTCP {
@@ -47,10 +48,12 @@ extension NativeL3Tunnel {
             }
         }
 
-        // 2. Evict excess direct UDP NAT sessions.
+        // 2. Evict excess direct UDP NAT sessions (clear readHandler before cancel to break retain cycles).
         while directUDPSessions.count > maxDirectUDP {
             if let oldestKey = directUDPMeta.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
-                directUDPSessions.removeValue(forKey: oldestKey)?.cancel()
+                if let s = directUDPSessions.removeValue(forKey: oldestKey) {
+                    cancelUDPSession(s)
+                }
                 directUDPMeta.removeValue(forKey: oldestKey)
             } else {
                 break
@@ -113,4 +116,13 @@ extension NativeL3Tunnel {
         }
     }
 
+    /// Automatically exits low-memory downshift after 60s without new Jetsam pressure events.
+    func checkLowMemoryRecoveryLocked() {
+        guard isLowMemoryMode else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastMemoryPressureUptime >= 60.0 else { return }
+        isLowMemoryMode = false
+        if let st = l4Stack { dsvpn_l4_set_low_memory(st, 0) }
+        if let st = inTunnelStack { dsvpn_l4_set_low_memory(st, 0) }
+    }
 }

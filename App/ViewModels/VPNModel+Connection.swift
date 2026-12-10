@@ -282,21 +282,25 @@ extension VPNModel {
         manager.connection.stopVPNTunnel()
     }
 
-    func stopUnverifiedConnection() {
+    func stopUnverifiedConnection(disableOnDemand: Bool = true) {
         userInitiatedConnectPending = false
         stoppingConnection = true
         watchdog.stop()
         connectionProgress = nil
         clearConnectionVerification()
         guard let manager else { return }
-        if manager.isOnDemandEnabled {
+        stopTask?.cancel()
+        if disableOnDemand && manager.isOnDemandEnabled {
             manager.isOnDemandEnabled = false
             manager.onDemandRules = nil
-            Task { @MainActor in
+            stopTask = Task { @MainActor [weak self] in
+                defer { self?.stopTask = nil }
                 try? await manager.saveToPreferences()
+                guard !Task.isCancelled else { return }
                 manager.connection.stopVPNTunnel()
             }
         } else {
+            stopTask = nil
             manager.connection.stopVPNTunnel()
         }
     }
@@ -326,7 +330,7 @@ extension VPNModel {
                 try await verifyCandidates(candidates, automatic: runtime.automatic)
                 storeChoice(endpoint: selected, automatic: runtime.automatic)
             } catch {
-                if !Task.isCancelled { stopUnverifiedConnection(); fail(error) }
+                if !Task.isCancelled { stopUnverifiedConnection(disableOnDemand: false); fail(error) }
             }
         }
     }
@@ -447,28 +451,46 @@ extension VPNModel {
     }
 
     func startTunnel(to endpoint: WARPEndpoint, automatic: Bool) async throws {
+        stopTask?.cancel()
+        stopTask = nil
         trace = ""
         let preferences = settings.connectionSettings
         guard endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
-        let redactedPreferences = preferences
+        let encodedSettings = try JSONEncoder().encode(preferences)
+        let encodedEndpoint = try JSONEncoder().encode(endpoint)
+
+        func configure(_ target: NETunnelProviderManager) {
+            let config = NETunnelProviderProtocol()
+            config.providerBundleIdentifier = WARPConfiguration.providerID
+            config.serverAddress = endpoint.transportEndpoint.address
+            config.providerConfiguration = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
+                "family": preferences.addressFamily.rawValue, "settings": encodedSettings, "endpoint": encodedEndpoint,
+                "sessionID": UUID().uuidString, "automatic": automatic]
+            config.disconnectOnSleep = false
+            config.includeAllNetworks = preferences.privacyMode == .strict
+            config.excludeLocalNetworks = preferences.privacyMode != .strict && (preferences.doNotSetDNS || (preferences.privacyMode == .off && preferences.addressFamily == .ipv4))
+            target.protocolConfiguration = config
+            target.localizedDescription = AppIdentity.vpnDisplayDescription
+            target.isEnabled = true
+            target.isOnDemandEnabled = settings.onDemandEnabled
+            target.onDemandRules = settings.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
+        }
+
         let manager = self.manager ?? NETunnelProviderManager()
-        let config = NETunnelProviderProtocol()
-        config.providerBundleIdentifier = WARPConfiguration.providerID
-        config.serverAddress = endpoint.transportEndpoint.address
-        config.providerConfiguration = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
-            "family": preferences.addressFamily.rawValue, "settings": try JSONEncoder().encode(redactedPreferences), "endpoint": try JSONEncoder().encode(endpoint),
-            "sessionID": UUID().uuidString, "automatic": automatic]
-        config.disconnectOnSleep = false
-        config.includeAllNetworks = preferences.privacyMode == .strict
-        config.excludeLocalNetworks = preferences.privacyMode != .strict && (preferences.doNotSetDNS || (preferences.privacyMode == .off && preferences.addressFamily == .ipv4))
-        manager.protocolConfiguration = config
-        manager.localizedDescription = AppIdentity.vpnDisplayDescription
-        manager.isEnabled = true
-        manager.isOnDemandEnabled = settings.onDemandEnabled
-        manager.onDemandRules = settings.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
-        try await VPNAuthorizationFlow.start(save: { try await manager.saveToPreferences() },
-            reload: { try await manager.loadFromPreferences(); self.manager = manager },
-            start: { try Task.checkCancellation(); try manager.connection.startVPNTunnel() })
+        configure(manager)
+        do {
+            try await VPNAuthorizationFlow.start(save: { try await manager.saveToPreferences() },
+                reload: { try await manager.loadFromPreferences(); self.manager = manager },
+                start: { try Task.checkCancellation(); try manager.connection.startVPNTunnel() })
+        } catch let err as NEVPNError where err.code == .configurationInvalid || err.code == .configurationStale {
+            // Recover automatically if the user removed the VPN profile in iOS Settings.
+            Diagnostics.record("VPN profile stale/invalid (code=\(err.code.rawValue)); recreating manager", process: "app")
+            let fresh = NETunnelProviderManager()
+            configure(fresh)
+            try await VPNAuthorizationFlow.start(save: { try await fresh.saveToPreferences() },
+                reload: { try await fresh.loadFromPreferences(); self.manager = fresh },
+                start: { try Task.checkCancellation(); try fresh.connection.startVPNTunnel() })
+        }
         message = "正在建立 \(endpoint.kind.detail) 隧道"
         refreshStatus()
     }
