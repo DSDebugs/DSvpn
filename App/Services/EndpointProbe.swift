@@ -220,12 +220,31 @@ enum EndpointProbe {
             samples.append(value)
             if value > 0 {
                 successes += 1
-                if round == 1 { confirmAt = clock() + 0.8 }
+                if round == 1 { confirmAt = clock() + 2.0 }
             }
             let left = rounds - round
-            if successes + left < rounds { return nil }
+            if successes + left < 2 { return nil }
         }
-        guard successes == rounds else { return nil }
-        return ProbeResult(endpoint: endpoint, rtts: samples, downloadKBPS: 0)
+        guard successes >= 2, (samples.last ?? -1) > 0 else { return nil }
+        return ProbeResult(endpoint: endpoint, samples: samples, testedAt: Date(), qualityVersion: 4)
+    }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) { self.value = value }
+
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
     }
 }

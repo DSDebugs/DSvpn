@@ -533,29 +533,7 @@ struct ContentView: View {
                             .padding(.vertical, 6)
                             .background {
                                 if isSelected {
-                                    Capsule()
-                                        .fill(
-                                            isDark && option != .off
-                                                ? LinearGradient(
-                                                    colors: [pillTint.opacity(0.85), pillTint.opacity(0.55)],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                                : LinearGradient(
-                                                    colors: [pillTint, pillTint],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                        )
-                                        .overlay(
-                                            Capsule()
-                                                .strokeBorder(
-                                                    isDark ? Color.white.opacity(option == .off ? 0.20 : 0.35) : Color.black.opacity(0.06),
-                                                    lineWidth: 0.75
-                                                )
-                                        )
-                                        .shadow(color: (option == .off ? Color.black : pillTint).opacity(isDark ? 0.22 : 0.12), radius: 3, y: 1)
-                                        .matchedGeometryEffect(id: "privacyActivePill", in: privacySwitchNamespace)
+                                    privacyModeActivePill(option: option, isDark: isDark, pillTint: pillTint)
                                 }
                             }
                     }
@@ -686,5 +664,21 @@ private struct PreparationStepTrack: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func privacyModeActivePill(option: PrivacyProtectionMode, isDark: Bool, pillTint: Color) -> some View {
+        let topColor: Color = (isDark && option != .off) ? pillTint.opacity(0.85) : pillTint
+        let bottomColor: Color = (isDark && option != .off) ? pillTint.opacity(0.55) : pillTint
+        let strokeColor: Color = isDark
+            ? Color.white.opacity(option == .off ? 0.20 : 0.35)
+            : Color.black.opacity(0.06)
+        let shadowBase: Color = option == .off ? Color.black : pillTint
+        let shadowOpacity: Double = isDark ? 0.22 : 0.12
+        Capsule()
+            .fill(LinearGradient(colors: [topColor, bottomColor], startPoint: .top, endPoint: .bottom))
+            .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 0.75))
+            .shadow(color: shadowBase.opacity(shadowOpacity), radius: 3, y: 1)
+            .matchedGeometryEffect(id: "privacyActivePill", in: privacySwitchNamespace)
     }
 }
