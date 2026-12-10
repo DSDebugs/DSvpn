@@ -9,7 +9,7 @@ import UIKit
 final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
 
-    static func normalizedTeamName(_ raw: String) -> String {
+    nonisolated static func normalizedTeamName(_ raw: String) -> String {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let range = cleaned.range(of: "://") {
             cleaned = String(cleaned[range.upperBound...])
@@ -23,7 +23,7 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
         return cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "."))
     }
 
-    static func isValidTeamName(_ team: String) -> Bool {
+    nonisolated static func isValidTeamName(_ team: String) -> Bool {
         guard !team.isEmpty, team.count <= 63 else { return false }
         return team.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
             && !team.hasPrefix("-") && !team.hasSuffix("-")
@@ -31,7 +31,7 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
 
     /// Extracts a Cloudflare Access JWT from either a raw JWT string (`eyJ...`),
     /// a `com.cloudflare.warp://...token=...` callback URL, or an HTML meta refresh snippet.
-    static func extractJWT(from raw: String) -> String? {
+    nonisolated static func extractJWT(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if let range = trimmed.range(of: "token=") {
