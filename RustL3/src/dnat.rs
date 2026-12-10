@@ -1,3 +1,4 @@
+use crate::l4_stack::MAX_L4_PACKET;
 use std::slice;
 
 // MARK: - RFC 1624 Incremental IPv4/IPv6 DNAT & TCP RST Builder
@@ -189,7 +190,7 @@ pub unsafe extern "C" fn dsvpn_l4_rewrite_ipv6(
     0
 }
 
-fn internet_checksum(data: &[u8], initial: u32) -> u16 {
+pub(crate) fn internet_checksum(data: &[u8], initial: u32) -> u16 {
     let mut sum = initial;
     let mut i = 0;
     while i + 1 < data.len() {

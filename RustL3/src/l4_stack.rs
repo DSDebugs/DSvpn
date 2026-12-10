@@ -6,7 +6,7 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address
 use std::collections::{HashMap, VecDeque};
 use std::slice;
 
-const MAX_L4_PACKET: usize = 65_535;
+pub(crate) const MAX_L4_PACKET: usize = 65_535;
 const MAX_TCP_FLOWS: usize = 96;
 const TCP_BUF_SIZE: usize = 64 * 1024;
 const TCP_BUF_SIZE_LOW_MEM: usize = 16 * 1024;
@@ -503,6 +503,7 @@ pub unsafe extern "C" fn dsvpn_l4_set_low_memory(stack: *mut DSVPNL4Stack, enabl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dnat::internet_checksum;
     use crate::dnat::*;
     use crate::sni::*;
 
