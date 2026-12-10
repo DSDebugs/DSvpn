@@ -130,7 +130,7 @@ extension NativeL3Tunnel {
         guard flowID != 0 else { return }
 
         let params = NWParameters.tcp
-        params.prohibitInterfaceTypes = [.other]
+        params.prohibitedInterfaceTypes = [.other]
         let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
         let flow = DirectTCPFlow(flowID: flowID, tupleKey: tupleKey, transport: .nwConn(conn), now: ProcessInfo.processInfo.systemUptime)
         directTCPFlows[flowID] = flow
