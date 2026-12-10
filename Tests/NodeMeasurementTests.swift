@@ -57,8 +57,8 @@ final class NodeMeasurementTests: XCTestCase {
         let cached = try NodeCache(account: identity, results: rows.reversed(), now: now, settings: settings)
         let values = [nodes[0].id: NodeMeasurement(latencyMS: 300), nodes[1].id: NodeMeasurement(latencyMS: 20)]
         XCTAssertEqual(cached.results.map(\.endpoint), nodes)
-        XCTAssertEqual(CachedNodeChoice.rankedEndpoints(in: cached, measurements: values), nodes)
-        XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[0])
+        XCTAssertEqual(CachedNodeChoice.rankedEndpoints(in: cached, measurements: values), [nodes[1], nodes[0]])
+        XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[1])
     }
 
 

@@ -94,7 +94,7 @@ final class NodePreparationTests: XCTestCase {
         }
         XCTAssertEqual(fingerprints.count, WARPProtocol.singleHopCases.count)
         let registrations = await registration.registrations
-        XCTAssertEqual(registrations, WARPProtocol.singleHopCases.count)
+        XCTAssertEqual(registrations, 1)
     }
 
     func testMissingIdentityInvalidatesOtherwiseFreshCache() async throws {
