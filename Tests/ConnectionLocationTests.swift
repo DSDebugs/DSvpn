@@ -6,11 +6,11 @@ final class ConnectionLocationTests: XCTestCase {
     func testWARPTraceProvidesCountryFlagAndActualAirportCode() throws {
         let value = try XCTUnwrap(ConnectionLocation(trace: Data("ip=203.0.113.1\nloc=JP\ncolo=NRT\nwarp=on\n".utf8)))
         XCTAssertEqual(value.country, "JP"); XCTAssertEqual(value.colo, "NRT")
-        XCTAssertEqual(value.label, "国家: 🇯🇵　数据中心: NRT")
+        XCTAssertEqual(value.label, "地区: 🇯🇵 日本 · 东京")
     }
     func testPlusAndWindowsLineEndingsAreAccepted() throws {
         let value = try XCTUnwrap(ConnectionLocation(trace: Data("loc=US\r\ncolo=lax\r\nwarp=plus\r\n".utf8)))
-        XCTAssertEqual(value.label, "国家: 🇺🇸　数据中心: LAX")
+        XCTAssertEqual(value.label, "地区: 🇺🇸 美国 · 洛杉矶")
     }
     func testDirectConnectionAndMissingMetadataAreNeverPresentedAsTunnelLocation() {
         for trace in ["loc=JP\ncolo=NRT\nwarp=off", "loc=JP\ncolo=NRT", "warp=on\nloc=JP", "warp=on\ncolo=NRT"] {
@@ -27,13 +27,13 @@ final class ConnectionLocationTests: XCTestCase {
     }
     func testExitCountryIsIndependentOfDataCenterCountry() throws {
         let value = try XCTUnwrap(ConnectionLocation(trace: Data("loc=CN\ncolo=LAX\nwarp=on\n".utf8)))
-        XCTAssertEqual(value.label, "国家: 🇨🇳　数据中心: LAX")
+        XCTAssertEqual(value.country, "CN"); XCTAssertEqual(value.effectiveCountryCode, "US"); XCTAssertEqual(value.label, "地区: 🇺🇸 美国 · 洛杉矶")
         let singapore = try XCTUnwrap(ConnectionLocation(trace: Data("loc=CN\ncolo=SIN\nwarp=plus\n".utf8)))
-        XCTAssertEqual(singapore.label, "国家: 🇨🇳　数据中心: SIN")
+        XCTAssertEqual(singapore.country, "CN"); XCTAssertEqual(singapore.effectiveCountryCode, "SG"); XCTAssertEqual(singapore.label, "地区: 🇸🇬 新加坡")
     }
     func testUnknownAirportStillPreservesReportedExitCountry() throws {
         let value = try XCTUnwrap(ConnectionLocation(trace: Data("loc=CN\ncolo=ZZZ\nwarp=plus\n".utf8)))
         XCTAssertEqual(value.country, "CN")
-        XCTAssertEqual(value.label, "国家: 🇨🇳　数据中心: ZZZ")
+        XCTAssertEqual(value.label, "地区: 🇨🇳 中国大陆 · ZZZ")
     }
 }

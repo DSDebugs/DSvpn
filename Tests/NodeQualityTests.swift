@@ -16,7 +16,7 @@ final class NodeQualityTests: XCTestCase {
     }
     func testFastButMostlyFailingNodeCannotEnterCache() throws {
         let fast = result(samples: [10, -1, -1, -1, -1], google: 0)
-        let stable = ProbeResult(endpoint: WARPEndpoint.fixtures[1], samples: [180, 210, 175], testedAt: now, qualityVersion: 4)
+        let stable = ProbeResult(endpoint: WARPEndpoint.fixtures[1], samples: [180, 175], testedAt: now, qualityVersion: 4)
         var settings = UserSettings(); settings.strength = .low
         let cache = try NodeCache(account: account(), results: [fast, stable], now: now, settings: settings)
         XCTAssertEqual(cache.results.map(\.endpoint), [stable.endpoint])

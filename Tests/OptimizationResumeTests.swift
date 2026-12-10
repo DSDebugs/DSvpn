@@ -30,7 +30,7 @@ final class OptimizationResumeTests: XCTestCase {
         XCTAssertEqual(saved.cursor, 2)
         XCTAssertEqual(saved.pending, state.candidates)
         XCTAssertTrue(saved.isValid(account: identity, settings: settings, now: start))
-        let result = ProbeResult(endpoint: state.candidates[0], samples: [100, -1, 120], testedAt: start, qualityVersion: 4)
+        let result = ProbeResult(endpoint: state.candidates[0], samples: [100, 120], testedAt: start, qualityVersion: 4)
         try await journal.finish(result)
         saved = try XCTUnwrap(files.load(.wg, family: .ipv4))
         XCTAssertEqual(saved.pending, [state.candidates[1]])

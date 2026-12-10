@@ -52,7 +52,7 @@ struct FailingOptimizer: NodeOptimizing {
 
 final class NodePreparationTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_790_000_000)
-    private let defaultTTL: TimeInterval = 86_400
+    private let defaultTTL: TimeInterval = TimeInterval(UserSettings.defaultCacheDays) * UserSettings.secondsPerDay
     private let accounts = MemoryAccounts()
     private let caches = MemoryCaches()
     private let registration = MockRegistration()
@@ -92,9 +92,9 @@ final class NodePreparationTests: XCTestCase {
             XCTAssertTrue(ready.cache.results.allSatisfy { $0.endpoint.kind == kind })
             fingerprints.insert(ready.cache.accountFingerprint)
         }
-        XCTAssertEqual(fingerprints.count, 3)
+        XCTAssertEqual(fingerprints.count, WARPProtocol.singleHopCases.count)
         let registrations = await registration.registrations
-        XCTAssertEqual(registrations, 3)
+        XCTAssertEqual(registrations, WARPProtocol.singleHopCases.count)
     }
 
     func testMissingIdentityInvalidatesOtherwiseFreshCache() async throws {

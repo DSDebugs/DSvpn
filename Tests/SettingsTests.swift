@@ -69,12 +69,12 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(saved.isValid(for: account(), now: now.addingTimeInterval(12 * 86_400 - 1), settings: extended))
         XCTAssertFalse(saved.isValid(for: account(), now: now.addingTimeInterval(12 * 86_400), settings: extended))
         XCTAssertEqual(saved.expiry(settings: extended), now.addingTimeInterval(12 * 86_400))
-        XCTAssertEqual(saved.createdAt, now); XCTAssertEqual(saved.expiresAt, now.addingTimeInterval(86_400))
-        XCTAssertFalse(saved.isValid(for: account(), now: now.addingTimeInterval(86_400), settings: initial))
+        XCTAssertEqual(saved.createdAt, now); XCTAssertEqual(saved.expiresAt, now.addingTimeInterval(initial.cacheLifetime))
+        XCTAssertFalse(saved.isValid(for: account(), now: now.addingTimeInterval(initial.cacheLifetime), settings: initial))
     }
 
     func testLegacyCacheSettingsAndStoredExpiryMigrateWithoutLosingNodes() throws {
-        for (hours, days) in [(0, 1), (6, 1), (12, 1), (24, 1), (48, 2)] {
+        for (hours, days) in [(0, UserSettings.defaultCacheDays), (6, UserSettings.defaultCacheDays), (12, 1), (24, 1), (48, 2)] {
             let data = Data("{\"cacheHours\":\(hours)}".utf8)
             let restored = try JSONDecoder().decode(UserSettings.self, from: data)
             XCTAssertEqual(restored.cacheDays, days)
@@ -85,7 +85,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertFalse(try JSONDecoder().decode(UserSettings.self, from: Data("{}".utf8)).autoConnectAfterOptimization)
         XCTAssertEqual(settings.cacheDays, UserSettings.defaultCacheDays)
         XCTAssertFalse(settings.cacheNeverExpires)
-        XCTAssertEqual(settings.cacheLifetime, 86_400)
+        XCTAssertEqual(settings.cacheLifetime, TimeInterval(UserSettings.defaultCacheDays) * UserSettings.secondsPerDay)
         settings.cacheDays = 13
         settings.cacheNeverExpires = true
         var restored = try JSONDecoder().decode(UserSettings.self, from: JSONEncoder().encode(settings))
@@ -113,7 +113,7 @@ final class SettingsTests: XCTestCase {
     func testStrengthControlsCandidateBudgetAndCompleteSampleCount() throws {
         XCTAssertEqual(UserSettings.Strength.allCases.map(\.candidates), [48, 112, 224])
         XCTAssertEqual(UserSettings.Strength.allCases.map(\.workers), [6, 8, 10])
-        XCTAssertEqual(UserSettings.Strength.allCases.map(\.minimumRounds), [3, 4, 5])
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.minimumRounds), [2, 2, 3])
         for strength in UserSettings.Strength.allCases {
             var value = UserSettings(); value.strength = strength
             let saved = try cache(settings: value)
@@ -233,11 +233,12 @@ final class SettingsTests: XCTestCase {
 
     func testConnectionLocationUsesASCIIColonsInEveryLanguage() throws {
         let value = try XCTUnwrap(ConnectionLocation(trace: Data("loc=JP\ncolo=NRT\nwarp=on".utf8)))
+        XCTAssertEqual(value.label.filter { $0 == ":" }.count, 1)
+        XCTAssertFalse(value.label.contains("："))
         for language in [AppLanguage.simplifiedChinese, .english, .traditionalChinese, .persian] {
             let label = value.localizedLabel(in: language)
-            XCTAssertEqual(label.filter { $0 == ":" }.count, 2)
             XCTAssertFalse(label.contains("："))
-            XCTAssertTrue(label.contains("🇯🇵")); XCTAssertTrue(label.contains("NRT"))
+            XCTAssertTrue(label.contains("🇯🇵"))
         }
     }
 

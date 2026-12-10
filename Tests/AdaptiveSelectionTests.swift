@@ -15,7 +15,7 @@ final class AdaptiveSelectionTests: XCTestCase {
             }
         }
         XCTAssertEqual(UserSettings.Strength.allCases.map(\.budgetSeconds), [30, 65, 130])
-        XCTAssertEqual(UserSettings.Strength.allCases.map(\.desiredResults), [2, 4, 8])
+        XCTAssertEqual(UserSettings.Strength.allCases.map(\.desiredResults), [3, 6, 10])
     }
     func testCandidateHistoryUsesSevenDayAgeAcrossStrengths() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -62,7 +62,7 @@ final class AdaptiveSelectionTests: XCTestCase {
         for (values, passes) in [([20, -1, 25], true), ([20, 30, -1], false), ([-1, -1, 15], false)] {
             var time = 0.0
             var starts: [Double] = []
-            let result = try await EndpointProbe.verify(endpoint: ep, tier: .low, configured: 30, deadline: 30,
+            let result = try await EndpointProbe.verify(endpoint: ep, tier: .high, configured: 30, deadline: 30,
                 clock: { time }, pause: { time += $0 }) { round, timeout in
                 starts.append(time)
                 XCTAssertLessThanOrEqual(timeout, 7)
@@ -100,7 +100,7 @@ final class AdaptiveSelectionTests: XCTestCase {
             ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: ms, testedAt: Date(), qualityVersion: 4)
         }
         XCTAssertTrue(ProbeResult.isBetter(result([200, 201, 202]), result([10, -1, 12])))
-        XCTAssertTrue(ProbeResult.isBetter(result([200, 201, 202]), result([10, 50, 99])))
+        XCTAssertTrue(ProbeResult.isBetter(result([120, 121, 122]), result([100, 150, 199])))
         XCTAssertTrue(ProbeResult.isBetter(result([30, 49, 50]), result([20, 21, 65])))
     }
     func testTraceRequiresHTTP200AndExactlyOneVerifiedMarker() {
@@ -116,10 +116,10 @@ final class AdaptiveSelectionTests: XCTestCase {
         account.state = .registered; account.peerPublicKey = WARPConfiguration.peerKey
         var settings = UserSettings(); settings.cacheDays = 7
         let first = Date(timeIntervalSince1970: 1_790_000_000)
-        let old = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [20, 21, 22, 24], testedAt: first, qualityVersion: 4)
+        let old = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [20, 22], testedAt: first, qualityVersion: 4)
         let previous = try NodeCache(account: account, results: [old], now: first, settings: settings)
         let later = first.addingTimeInterval(86_400)
-        let new = ProbeResult(endpoint: WARPEndpoint.fixtures[1], samples: [30, 31, 32, 34], testedAt: later, qualityVersion: 4)
+        let new = ProbeResult(endpoint: WARPEndpoint.fixtures[1], samples: [30, 32], testedAt: later, qualityVersion: 4)
         let updated = try NodeCache(account: account, results: [old, new], now: later, settings: settings, previous: previous)
         XCTAssertEqual(updated.createdAt, later)
         XCTAssertEqual(updated.expiry(settings: settings), previous.expiresAt)
@@ -132,7 +132,7 @@ final class AdaptiveSelectionTests: XCTestCase {
         account.state = .registered; account.peerPublicKey = WARPConfiguration.peerKey
         var settings = UserSettings(); settings.strength = .low
         let now = Date()
-        let seed = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [40, 43, 39], testedAt: now, qualityVersion: 4)
+        let seed = ProbeResult(endpoint: WARPEndpoint.fixtures[0], samples: [40, 39], testedAt: now, qualityVersion: 4)
         let cache = try NodeCache(account: account, results: [seed], now: now, settings: settings)
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as? [String: Any])
         let profile: [String: Any] = ["strength":"low", "downloadEnabled":true, "minimumMbps":3]

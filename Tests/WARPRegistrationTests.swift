@@ -73,7 +73,7 @@ final class WARPRegistrationTests: XCTestCase {
         var methods: [String] = []
         RegistrationURLProtocol.handler = { [self] request in
             methods.append(request.httpMethod!)
-            XCTAssertEqual(request.value(forHTTPHeaderField: "CF-Client-Version"), "a-6.35-4471")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "CF-Client-Version"), "a-6.11-2223")
             if request.httpMethod == "POST" { return (200, try response(kind: .awg)) }
             return (200, try response(kind: .awg, identity: false))
         }

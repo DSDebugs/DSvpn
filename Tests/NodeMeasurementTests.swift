@@ -49,11 +49,12 @@ final class NodeMeasurementTests: XCTestCase {
     func testCacheRankingStillLeadsWhenFreshDelayIsHigher() throws {
         let identity = account(), now = Date()
         let nodes = Array(WARPEndpoint.fixtures.prefix(2))
+        var settings = UserSettings(); settings.strength = .high
         let rows = [
-            ProbeResult(endpoint: nodes[0], samples: [180, 181, 182, 183], testedAt: now, qualityVersion: 4),
-            ProbeResult(endpoint: nodes[1], samples: [20, -1, 21, 22], testedAt: now, qualityVersion: 4)
+            ProbeResult(endpoint: nodes[0], samples: [180, 181, 182], testedAt: now, qualityVersion: 4),
+            ProbeResult(endpoint: nodes[1], samples: [20, -1, 21], testedAt: now, qualityVersion: 4)
         ]
-        let cached = try NodeCache(account: identity, results: rows.reversed(), now: now, settings: UserSettings())
+        let cached = try NodeCache(account: identity, results: rows.reversed(), now: now, settings: settings)
         let values = [nodes[0].id: NodeMeasurement(latencyMS: 300), nodes[1].id: NodeMeasurement(latencyMS: 20)]
         XCTAssertEqual(cached.results.map(\.endpoint), nodes)
         XCTAssertEqual(CachedNodeChoice.rankedEndpoints(in: cached, measurements: values), nodes)
