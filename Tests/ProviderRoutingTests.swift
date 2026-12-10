@@ -44,9 +44,13 @@ final class ProviderRoutingTests: XCTestCase {
         func c(_ ip: String) -> IPv4CIDR { IPv4CIDR(cidrString: ip)! }
         let direct = [c("10.0.0.0/8"), c("172.16.0.0/12"), c("192.0.2.0/24"), c("203.0.113.0/24")]
         let guarded = try index(.proxy, direct: direct, proxy: [c("172.16.1.1")], reject: [c("10.0.0.1")])
-        XCTAssertEqual(try settings(.split(guarded)).ipv4Settings?.excludedRoutes?.map(\.destinationAddress), ["203.0.113.0"])
+        XCTAssertEqual(guarded.safeDirectCIDRs(limit: TunnelNetworkSettings.routeBudget), [c("192.0.2.0/24"), c("203.0.113.0/24")])
         let protected = try index(.proxy, direct: direct, protectedDomains: ["blocked.example"])
-        XCTAssertTrue(try settings(.split(protected)).ipv4Settings?.excludedRoutes?.isEmpty ?? true)
+        XCTAssertTrue(protected.safeDirectCIDRs(limit: TunnelNetworkSettings.routeBudget).isEmpty)
+        let excluded = try settings(.split(guarded)).ipv4Settings?.excludedRoutes ?? []
+        XCTAssertLessThanOrEqual(excluded.count, TunnelNetworkSettings.routeBudget)
+        XCTAssertTrue(excluded.contains { $0.destinationAddress == WARPEndpoint.fixtures[0].transportEndpoint.host })
+        XCTAssertFalse(excluded.contains { $0.destinationAddress == "192.0.2.53" })
     }
 
     func testFinalDirectIncludesEveryProtectedCIDRAndRejectsUnrepresentablePlans() throws {
@@ -70,7 +74,8 @@ final class ProviderRoutingTests: XCTestCase {
         let excluded = plan.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
         XCTAssertTrue(excluded.contains("223.5.5.5"))
         XCTAssertTrue(excluded.contains("119.29.29.29"))
-        XCTAssertEqual(excluded.count, CNExcludedRoutes.lanRoutes().count + 2)
+        XCTAssertTrue(excluded.contains(WARPEndpoint.fixtures[0].transportEndpoint.host))
+        XCTAssertEqual(excluded.count, CNExcludedRoutes.lanRoutes().count + 3)
     }
 
     func testGlobalPrivacyModeUsesEncryptedDoHAndStopsDomesticDNSLeak() throws {

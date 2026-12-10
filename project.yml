@@ -8,8 +8,8 @@ options:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: 3.0.22
-    CURRENT_PROJECT_VERSION: 10113
+    MARKETING_VERSION: 3.0.24
+    CURRENT_PROJECT_VERSION: 10115
     SWIFT_VERSION: '5.0'
     TARGETED_DEVICE_FAMILY: '1,2'
     ENABLE_USER_SCRIPT_SANDBOXING: false
@@ -108,6 +108,8 @@ targets:
       groups: [iOSPlatforms]
       base:
         GENERATE_INFOPLIST_FILE: true
+        SWIFT_INCLUDE_PATHS: ['$(inherited)', '$(SRCROOT)/RustL3/include']
+        HEADER_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/RustL3/include']
 schemes:
   DSVPN:
     build:
