@@ -70,13 +70,13 @@ final class AdaptiveSelectionTests: XCTestCase {
                 return Int32(values[round - 1])
             }
             XCTAssertEqual(result != nil, passes)
-            if values[0] > 0 { XCTAssertGreaterThanOrEqual(starts[2], 2.02) }
+            if values[0] > 0 { XCTAssertGreaterThanOrEqual(starts[2], EndpointProbe.confirmDelay + 0.02) }
             else { XCTAssertEqual(starts.count, 2) }
         }
     }
     func testBudgetTruncationLeavesCandidatePending() async throws {
         do {
-            _ = try await EndpointProbe.verify(endpoint: WARPEndpoint.fixtures[0], tier: .low, configured: 5, deadline: 1,
+            _ = try await EndpointProbe.verify(endpoint: WARPEndpoint.fixtures[0], tier: .low, configured: 5, deadline: 0.3,
                 clock: { 0 }, pause: { _ in }) { _, _ in 20 }
             XCTFail("Delayed confirmation cannot finish before the deadline")
         } catch is EndpointProbe.BudgetReached {}

@@ -142,7 +142,19 @@ struct UserSettings: Codable, Equatable, Sendable {
     var language: AppLanguage = AppLanguage.system.resolved
     var addressFamily: IPAddressFamily = .ipv4
     var mtu = 0
+    struct CustomDNSEntry: Codable, Equatable, Identifiable, Sendable {
+        var id: UUID = UUID()
+        var name: String
+        var addresses: [String]
+
+        var joinedValue: String {
+            addresses.joined(separator: "\n")
+        }
+    }
+
     var customDNS = ""
+    var customDNSEntries: [CustomDNSEntry] = []
+    var selectedDNSID: String = "quad9"
     var privacyMode: PrivacyProtectionMode = .standard
     var accountMode: AccountMode = .auto
     var doNotSetDNS = false
@@ -173,6 +185,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         case protocolPreference, tunnelProtocol, autoFailover, onDemandEnabled, theme, language, addressFamily, mtu, customDNS, privacyMode, accountMode, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization, routing
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
+        case customDNSEntries, selectedDNSID
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
@@ -189,6 +202,25 @@ struct UserSettings: Codable, Equatable, Sendable {
         addressFamily = try c.decodeIfPresent(IPAddressFamily.self, forKey: .addressFamily) ?? addressFamily
         mtu = try c.decodeIfPresent(Int.self, forKey: .mtu) ?? mtu
         customDNS = try c.decodeIfPresent(String.self, forKey: .customDNS) ?? customDNS
+        customDNSEntries = try c.decodeIfPresent([CustomDNSEntry].self, forKey: .customDNSEntries) ?? []
+        if let decodedDNSID = try c.decodeIfPresent(String.self, forKey: .selectedDNSID), !decodedDNSID.isEmpty {
+            selectedDNSID = decodedDNSID
+        } else {
+            let trimmed = customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                selectedDNSID = "quad9"
+            } else if trimmed == "https://dns.adguard-dns.com/dns-query" {
+                selectedDNSID = "adguard"
+            } else if trimmed == "https://dns.google/dns-query" {
+                selectedDNSID = "google"
+            } else {
+                let parts = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" }).map(String.init).filter { !$0.isEmpty }
+                let firstHost = parts.first.flatMap { URLComponents(string: $0)?.host }.flatMap { $0.isEmpty ? nil : $0 }
+                let migrated = CustomDNSEntry(name: firstHost ?? parts.first ?? "自定义解析", addresses: parts.isEmpty ? [trimmed] : parts)
+                customDNSEntries.append(migrated)
+                selectedDNSID = migrated.id.uuidString
+            }
+        }
         if let decodedPrivacy = try c.decodeIfPresent(PrivacyProtectionMode.self, forKey: .privacyMode) {
             privacyMode = decodedPrivacy
         } else if let legacyLeak = try legacy.decodeIfPresent(Bool.self, forKey: .dnsLeakProtection) {
@@ -275,6 +307,25 @@ struct UserSettings: Codable, Equatable, Sendable {
             if !result.contains(value) { result.append(value) }
         }
         return result
+    }
+
+    static func validateDNSAddressList(_ rawAddresses: [String]) throws -> [String] {
+        let cleaned = rawAddresses
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else {
+            throw WARPError.message("请至少填写 1 个解析地址。")
+        }
+        var probe = UserSettings()
+        probe.customDNS = cleaned.joined(separator: "\n")
+        _ = try probe.dnsServers()
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for item in cleaned where !seen.contains(item) {
+            seen.insert(item)
+            ordered.append(item)
+        }
+        return ordered
     }
 
     /// User-configured DoH (`https://...`) endpoint, if any.

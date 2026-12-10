@@ -37,7 +37,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     weak var provider: NEPacketTunnelProvider?
     let queue = DispatchQueue(label: "com.DSVPN.l3.engine", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<UInt8>()
-    let statsLock = OSAllocatedUnfairLock(initialState: (rx: UInt64(0), tx: UInt64(0), pIn: UInt64(0), pOut: UInt64(0), lastRx: TimeInterval(0), lastTx: TimeInterval(0)))
+    let statsLock = OSAllocatedUnfairLock(initialState: (rx: UInt64(0), tx: UInt64(0), pIn: UInt64(0), pOut: UInt64(0), tunRxPkts: UInt64(0), tunTxPkts: UInt64(0), lastRx: TimeInterval(0), lastTx: TimeInterval(0)))
 
     var handle: OpaquePointer?
     var udpSession: NWUDPSession?
@@ -133,18 +133,21 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var l4Stack: OpaquePointer?
     var directTCPFlows: [UInt64: DirectTCPFlow] = [:]
     var directTCPTuples: [String: UInt64] = [:]
-    var l4Scratch = [UInt8](repeating: 0, count: 65_536)
+    var l4Scratch: [UInt8] = []
     var directDNSSession: NWUDPSession?
-    var pendingDirectDNS: [DirectDNSKey: (request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
+    var pendingDirectDNS: [UInt16: (clientTxID: UInt16, request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
+    var nextDirectDNSTxID: UInt16 = 1
     var directDNSCache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var proxyDNSCache: [String: (ip: UInt32, expiresAt: TimeInterval)] = [:]
-    var inFlightProxyDNS: [UInt16: (qname: String, srcPort: UInt16, sentAt: TimeInterval)] = [:]
+    var inFlightProxyDNS: [UInt16: (qname: String, qtype: UInt16, srcPort: UInt16, sentAt: TimeInterval)] = [:]
     var pendingProxyDNAT: [String: [PendingDNATPacket]] = [:]
     var proxyRevDNAT: [ReverseDNATKey: (fakeIP: UInt32, lastUsed: TimeInterval)] = [:]
     var nextProxyDNSTxID: UInt16 = 1
     var nextProxyDNSPort: UInt16 = 45000
     var sniCheckedFlows = Set<String>()
     var sniCheckedOrder: [String] = []
+    var sniReassemblyTCP: [String: (buf: Data, packets: Int, createdAt: TimeInterval)] = [:]
+    var sniReassemblyQUIC: [String: (buf: [UInt8], maxLen: Int, packets: Int, createdAt: TimeInterval)] = [:]
     var isLowMemoryMode = false
     var privacyMode: UserSettings.PrivacyProtectionMode = .standard
     var proxyDoHURL: URL? = URL(string: UserSettings.defaultProxyDoHURL)
@@ -505,8 +508,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
         return statsLock.withLock { st in
             let lastAny = max(st.lastRx, st.lastTx)
             return HealthSnapshot(
-                rxPackets: st.pOut,
-                txPackets: st.pIn,
+                rxPackets: st.tunRxPkts,
+                txPackets: st.tunTxPkts,
                 lastRxUptime: st.lastRx,
                 lastTxUptime: st.lastTx,
                 isRecentlyActive: lastAny > 0 && (now - lastAny) < 10.0
@@ -568,6 +571,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             dsvpn_l4_free(st)
             l4Stack = nil
         }
+        l4Scratch.removeAll(keepingCapacity: false)
         if let h = handle {
             dsvpn_l3_free(h)
             handle = nil
@@ -632,6 +636,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 if !self.pendingProxyDNAT.isEmpty || !self.pendingProxyDNATv6.isEmpty || !self.inFlightProxyDNS.isEmpty {
                     self.flushExpiredProxyDNATLocked()
                 }
+                if !self.sniReassemblyTCP.isEmpty || !self.sniReassemblyQUIC.isEmpty {
+                    self.flushExpiredSNIReassemblyLocked()
+                }
                 if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
                     var toNet: [Data] = []
                     self.pumpInTunnelStackLocked(handle: handle, outgoing: &toNet)
@@ -644,7 +651,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
                    self.pendingDirectDNS.isEmpty,
                    self.pendingProxyDNAT.isEmpty,
                    self.pendingProxyDNATv6.isEmpty,
-                   self.inFlightProxyDNS.isEmpty {
+                   self.inFlightProxyDNS.isEmpty,
+                   (self.inTunnelDoTSession?.inFlightByTxID.isEmpty ?? true) {
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - self.lastPacketActivityUptime >= Self.idleThresholdSeconds {
                         self.setPowerStateLocked(.idle)
@@ -730,7 +738,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 didIngestL4 = true
                                 continue
                             case .directTCPv6(let host, let targetIPv6, let targetPort, let origPacket):
-                                self.handleDirectTCPv6Locked(host: host, targetIPv6: targetIPv6, targetPort: targetPort, packet: origPacket)
+                                self.handleDirectTCPv6Locked(host: host, targetIPv6: targetIPv6, targetPort: targetPort, packet: origPacket, localReplies: &localReplies, localProtocols: &localProtocols)
                                 didIngestL4 = true
                                 continue
                             case .proxyFakeIP(let qname, let fakeIP, let proto, let srcPort, let dstPort, let origPacket, _):
@@ -773,11 +781,12 @@ final class NativeL3Tunnel: @unchecked Sendable {
                         self.markActivityLocked()
                     }
                     if txBytes > 0 {
-                        let pktCount = UInt64(packets.count)
+                        let pktCount = UInt64(outgoing.count)
                         let nowUptime = ProcessInfo.processInfo.systemUptime
                         self.statsLock.withLock {
                             $0.tx &+= txBytes
                             $0.pIn &+= pktCount
+                            $0.tunTxPkts &+= pktCount
                             $0.lastTx = nowUptime
                         }
                     }
@@ -930,6 +939,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 self.statsLock.withLock {
                     $0.rx &+= rxBytes
                     $0.pOut &+= pktCount
+                    $0.tunRxPkts &+= pktCount
                     $0.lastRx = nowUptime
                 }
                 provider.packetFlow.writePackets(toTunnelPackets, withProtocols: toTunnelProtocols)

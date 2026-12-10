@@ -9,11 +9,44 @@ struct ContentView: View {
     @Namespace var privacySwitchNamespace
     @State var path: [Destination] = []
     @State var showingNodePicker = false
-    @State private var confirmingResetIdentity = false
-    @State private var showingPrivacyHelp = false
+    private enum HomeAlert {
+        case resetIdentity
+        case privacyHelp
+        case error(String)
+    }
+
+    @State private var activeHomeAlert: HomeAlert?
     @State private var copiedIP = false
     enum Destination: Hashable { case settings }
     private var showSettings: Bool { !path.isEmpty }
+
+    private var effectiveHomeAlert: HomeAlert? {
+        if let activeHomeAlert { return activeHomeAlert }
+        if let err = model.errorMessage, !showSettings { return .error(err) }
+        return nil
+    }
+
+    private var homeAlertTitle: String {
+        switch effectiveHomeAlert {
+        case .resetIdentity: return t("重置设备身份？")
+        case .privacyHelp: return t("隐私保护说明")
+        case .error: return t("连接提示")
+        case nil: return ""
+        }
+    }
+
+    private var homeAlertMessage: String {
+        switch effectiveHomeAlert {
+        case .resetIdentity:
+            return t("将清除当前 WARP 注册身份与节点缓存，重新注册后即可获取全新身份。")
+        case .privacyHelp:
+            return t("• 关闭：仅使用普通网址解析，适合公司或校园内网排查故障时临时使用。\n\n• 标准（推荐）：全程加密网址解析，隐藏访问记录，避免服务商与运营商窥探，不影响网速和局域网设备。\n\n• 强力：在标准保护基础上开启断线锁网，VPN 意外中断时自动阻断流量防偷跑，但可能影响隔空投送、投屏或局域网设备访问。")
+        case .error(let msg):
+            return msg
+        case nil:
+            return ""
+        }
+    }
     var isDark: Bool { colorScheme == .dark }
 
     func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -90,12 +123,14 @@ struct ContentView: View {
                         routingModeBentoCard
                         autoFailoverBentoCard
                     }
+                    .fixedSize(horizontal: false, vertical: true)
 
                     // Card 5: 2-Column Equal-Height Bento Cards (Network Status + Node Cache)
                     HStack(spacing: 12) {
                         trafficStatsBentoCard
                         nodeCacheBentoCard
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -131,7 +166,7 @@ struct ContentView: View {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if model.settings.accountMode != .personal {
                     Button {
-                        confirmingResetIdentity = true
+                        activeHomeAlert = .resetIdentity
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 15, weight: .medium))
@@ -160,34 +195,33 @@ struct ContentView: View {
             NodePickerSheet(model: model)
         }
         .alert(
-            t("重置设备身份？"),
-            isPresented: $confirmingResetIdentity
-        ) {
-            Button(t("取消"), role: .cancel) {}
-            Button(t("重置设备身份"), role: .destructive) {
-                model.resetIdentity()
-            }
-        } message: {
-            Text(t("将清除当前 WARP 注册身份与节点缓存，重新注册后即可获取全新身份。"))
-        }
-        .alert(
-            t("隐私保护说明"),
-            isPresented: $showingPrivacyHelp
-        ) {
-            Button(t("知道了"), role: .cancel) {}
-        } message: {
-            Text(t("• 关闭：仅使用普通网址解析，适合公司或校园内网排查故障时临时使用。\n\n• 标准（推荐）：全程加密网址解析，隐藏访问记录，避免服务商与运营商窥探，不影响网速和局域网设备。\n\n• 强力：在标准保护基础上开启断线锁网，VPN 意外中断时自动阻断流量防偷跑，但可能影响隔空投送、投屏或局域网设备访问。"))
-        }
-        .alert(
-            t("连接提示"),
+            homeAlertTitle,
             isPresented: Binding(
-                get: { model.errorMessage != nil && !showSettings },
-                set: { if !$0 { model.errorMessage = nil } }
+                get: { effectiveHomeAlert != nil },
+                set: { presented in
+                    if !presented {
+                        if activeHomeAlert != nil { activeHomeAlert = nil }
+                        else { model.errorMessage = nil }
+                    }
+                }
             )
         ) {
-            Button(t("好")) { model.errorMessage = nil }
+            switch effectiveHomeAlert {
+            case .resetIdentity:
+                Button(t("取消"), role: .cancel) { activeHomeAlert = nil }
+                Button(t("重置设备身份"), role: .destructive) {
+                    activeHomeAlert = nil
+                    model.resetIdentity()
+                }
+            case .privacyHelp:
+                Button(t("知道了"), role: .cancel) { activeHomeAlert = nil }
+            case .error:
+                Button(t("好")) { model.errorMessage = nil }
+            case nil:
+                EmptyView()
+            }
         } message: {
-            Text(model.errorMessage ?? "")
+            Text(homeAlertMessage)
         }
         .sensoryFeedback(.error, trigger: model.errorMessage)
     }
@@ -496,7 +530,7 @@ struct ContentView: View {
                     .accessibilityIdentifier("homeConnectionStatus")
                 Spacer(minLength: 4)
                 Button {
-                    showingPrivacyHelp = true
+                    activeHomeAlert = .privacyHelp
                 } label: {
                     Image(systemName: "info.circle")
                         .font(.subheadline)

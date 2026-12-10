@@ -16,7 +16,11 @@ final class NetworkAccessPrimer {
         options.timeoutIntervalForResource = 60
         let session = URLSession(configuration: options)
         self.session = session
-        var request = URLRequest(url: URL(string: WARPConfiguration.testURL)!)
+        guard let url = URL(string: WARPConfiguration.testURL) else {
+            session.invalidateAndCancel(); self.session = nil
+            return
+        }
+        var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         Diagnostics.record("network access request started", process: "app")
         session.dataTask(with: request) { [weak self] _, response, error in

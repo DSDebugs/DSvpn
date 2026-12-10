@@ -38,6 +38,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         // Stable set of domestic IPs learned from in-tunnel traffic. Kernel excludedRoutes
         // consumes this bounded list; the full rule index stays in the data plane.
         var directIPSet: [UInt32] = []
+        var directIPSetLookup = Set<UInt32>()
         var directIPCandidateHits: [UInt32: Int] = [:]
         var directIPVersion: UInt64 = 0
         // O(1) per-FakeIP policy decision caches (safe because `index` is immutable per runtime instance).
@@ -137,6 +138,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         }
     }
 
+    func isLearnedDirectIP(_ ip: UInt32) -> Bool {
+        stateLock.withLock { $0.directIPSetLookup.contains(ip) }
+    }
+
     func recordExternalEvent(proto: String, host: String, port: UInt16, ip: String, action: RuleAction, detail: String, bytes: UInt64, note: String) {
         recordLog(proto: proto, host: host, port: port, resolvedIP: ip, action: action, ruleDetail: detail, txDelta: bytes, note: note)
     }
@@ -154,16 +159,19 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         guard !ips.isEmpty else { return }
         var changed = false
         for ip in ips {
-            if st.directIPSet.contains(ip) { st.directIPCandidateHits.removeValue(forKey: ip); continue }
+            if st.directIPSetLookup.contains(ip) { st.directIPCandidateHits.removeValue(forKey: ip); continue }
             if st.directIPSet.count < maxDirectIPSet {
                 st.directIPSet.append(ip)
+                st.directIPSetLookup.insert(ip)
                 changed = true
                 continue
             }
             let hits = (st.directIPCandidateHits[ip] ?? 0) + 1
             if hits >= directIPEvictHits {
-                st.directIPSet.removeFirst()
+                let removed = st.directIPSet.removeFirst()
+                st.directIPSetLookup.remove(removed)
                 st.directIPSet.append(ip)
+                st.directIPSetLookup.insert(ip)
                 st.directIPCandidateHits.removeValue(forKey: ip)
                 changed = true
             } else {
@@ -312,8 +320,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if useIPv6FakeIP, packet.count >= 44 {
                 let dstV6 = Data(packet[24..<40])
                 if FakeIPv6Pool.isFakeIPv6(dstV6) {
-                    guard let qname = fakeIPv6Pool.domain(for: dstV6) else { return .drop }
                     let nextHdr = packet[6]
+                    guard let qname = fakeIPv6Pool.domain(for: dstV6) else {
+                        if nextHdr == 6, let rst = Self.buildTCPRstResponse(request: packet) {
+                            return .localReply(rst, AF_INET6)
+                        }
+                        return .drop
+                    }
                     let v6SrcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
                     let v6DstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
                     let cached = cachedOrEvaluateFakeIPv6(dstV6, qname: qname)
@@ -322,6 +335,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     switch effective {
                     case .reject:
                         recordLog(proto: nextHdr == 6 ? "TCP6" : "UDP6", host: qname, port: v6DstPort, resolvedIP: "", action: .reject, ruleDetail: detail, txDelta: UInt64(packet.count), note: "FakeIPv6 已拦截")
+                        if nextHdr == 6, let rst = Self.buildTCPRstResponse(request: packet) {
+                            return .localReply(rst, AF_INET6)
+                        }
                         return .drop
                     case .direct:
                         if nextHdr == 6, v6DstPort != 0, packet.count >= 60 {
@@ -470,8 +486,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 return .allow
             }
             let directIP = index.contains(ip, action: .direct)
-            if directIP || finalAction == .direct {
-                let detail = directIP ? "IP-CIDR" : "FINAL"
+            let learnedDirect = !directIP && isLearnedDirectIP(ip)
+            if directIP || learnedDirect || finalAction == .direct {
+                let detail = directIP ? "IP-CIDR" : (learnedDirect ? "SNI-DIRECT" : "FINAL")
                 if proto == 6, whole, port != 0, packet.count >= ihl+20 {
                     log(.direct, detail, "L4 直连")
                     return .directTCP(host: nil, targetIP: ip, targetPort: port, originalPacket: packet, ihl: ihl)
@@ -683,12 +700,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     }
 
     static func buildTCPRstResponse(request: Data) -> Data? {
-        var out = [UInt8](repeating: 0, count: 40)
+        var out = [UInt8](repeating: 0, count: 60)
         let n = request.withUnsafeBytes { reqBuf -> Int in
             guard let base = reqBuf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return dsvpn_l4_build_tcp_rst(base, request.count, &out, 40)
+            return dsvpn_l4_build_tcp_rst(base, request.count, &out, 60)
         }
-        return n == 40 ? Data(out) : nil
+        return (n == 40 || n == 60) ? Data(out.prefix(n)) : nil
     }
 
     private static func buildNXDomainResponse(request: Data, ihl: Int) -> Data? {
@@ -757,44 +774,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
 
     /// Wraps a raw DNS response payload (received from 223.5.5.5:53) back into a valid IPv4 + UDP reply packet.
     static func wrapIPv4DNSResponse(request: Data, ihl: Int, dnsPayload: Data) -> Data? {
-        let totalCount = ihl + 8 + dnsPayload.count
-        guard request.count >= ihl + 8, totalCount <= Int(UInt16.max) else { return nil }
-        var reply = Data(capacity: totalCount)
-        reply.append(request.prefix(ihl + 8))
-        reply.append(dnsPayload)
-
-        let totalLen = UInt16(totalCount)
-        reply[2] = UInt8(totalLen >> 8)
-        reply[3] = UInt8(totalLen & 0xFF)
-
-        for i in 0..<4 {
-            let tmp = reply[12 + i]
-            reply[12 + i] = reply[16 + i]
-            reply[16 + i] = tmp
-        }
-        reply[8] = 64
-        reply[10] = 0
-        reply[11] = 0
-        var sum: UInt32 = 0
-        var i = 0
-        while i < ihl {
-            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
-            i += 2
-        }
-        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        let csum = ~UInt16(sum & 0xFFFF)
-        reply[10] = UInt8(csum >> 8)
-        reply[11] = UInt8(csum & 0xFF)
-
-        let s0 = reply[ihl]; let s1 = reply[ihl + 1]
-        reply[ihl] = reply[ihl + 2]; reply[ihl + 1] = reply[ihl + 3]
-        reply[ihl + 2] = s0; reply[ihl + 3] = s1
-        let udpLen = UInt16(8 + dnsPayload.count)
-        reply[ihl + 4] = UInt8(udpLen >> 8)
-        reply[ihl + 5] = UInt8(udpLen & 0xFF)
-        reply[ihl + 6] = 0
-        reply[ihl + 7] = 0
-        return reply
+        wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dnsPayload)
     }
 
     /// Builds a valid IPv6 + UDP NXDOMAIN reply with mandatory RFC 8200 IPv6 UDP pseudo-header checksum.

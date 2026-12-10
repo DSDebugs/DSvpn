@@ -34,10 +34,16 @@ struct AdvancedSettingsView: View {
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     private var resolverSubtitle: String {
+        let selectedID = model.settings.selectedDNSID
+        if selectedID == "adguard" { return t("AdGuard 去广告加密") }
+        if selectedID == "google" { return t("Google 加密解析") }
+        if let entry = model.settings.customDNSEntries.first(where: { $0.id.uuidString == selectedID }) {
+            return entry.name
+        }
         let trimmed = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return t("自动无日志加密 (Quad9)") }
-        if trimmed.contains("adguard") { return "AdGuard 去广告加密" }
-        if trimmed.contains("dns.google") { return "Google 加密解析" }
+        if trimmed.contains("adguard") { return t("AdGuard 去广告加密") }
+        if trimmed.contains("dns.google") { return t("Google 加密解析") }
         if let first = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "," }).first {
             let text = String(first)
             if let host = URLComponents(string: text)?.host, !host.isEmpty { return host }
@@ -47,7 +53,7 @@ struct AdvancedSettingsView: View {
     }
 
     private var isDefaultResolver: Bool {
-        model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        model.settings.selectedDNSID == "quad9" && model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {

@@ -46,6 +46,7 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
         return nil
     }
 
+    @MainActor
     func authenticate(teamName rawTeam: String) async throws -> (team: String, jwt: String) {
         let team = Self.normalizedTeamName(rawTeam)
         guard Self.isValidTeamName(team) else {
@@ -54,31 +55,62 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
         guard let url = URL(string: "https://\(team).cloudflareaccess.com/warp") else {
             throw WARPError.message("无法构建 Cloudflare 登录地址。")
         }
-        return try await withCheckedThrowingContinuation { continuation in
-            let auth = ASWebAuthenticationSession(url: url, callbackURLScheme: "com.cloudflare.warp") { [weak self] callbackURL, error in
-                self?.session = nil
-                if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
-                    continuation.resume(throwing: WARPError.message("已取消 Cloudflare 登录。"))
-                    return
+        let settled = LockedBox<Bool>(false)
+        let activeContinuation = LockedBox<CheckedContinuation<(team: String, jwt: String), Error>?>(nil)
+
+        func finish(_ result: Result<(team: String, jwt: String), Error>) {
+            var shouldResume = false
+            settled.withLock { flag in
+                if !flag {
+                    flag = true
+                    shouldResume = true
                 }
-                if let error {
-                    continuation.resume(throwing: WARPError.message("Cloudflare 网页登录未完成：\(error.localizedDescription)"))
-                    return
-                }
-                guard let callbackURL, let jwt = Self.extractJWT(from: callbackURL.absoluteString) else {
-                    continuation.resume(throwing: WARPError.message("未获取到登录令牌，请重试或使用下方「粘贴令牌」完成绑定。"))
-                    return
-                }
-                continuation.resume(returning: (team, jwt))
             }
-            auth.presentationContextProvider = self
-            auth.prefersEphemeralWebBrowserSession = false
-            self.session = auth
-            if !auth.start() {
-                self.session = nil
-                continuation.resume(throwing: WARPError.message("无法启动系统安全浏览器，请稍后重试。"))
-            }
+            guard shouldResume else { return }
+            let cont = activeContinuation.get()
+            activeContinuation.set(nil)
+            cont?.resume(with: result)
         }
+
+        return try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                activeContinuation.set(continuation)
+                let auth = ASWebAuthenticationSession(url: url, callbackURLScheme: "com.cloudflare.warp") { [weak self] callbackURL, error in
+                    Task { @MainActor in self?.session = nil }
+                    if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
+                        finish(.failure(WARPError.message("已取消 Cloudflare 登录。")))
+                        return
+                    }
+                    if let error {
+                        finish(.failure(WARPError.message("Cloudflare 网页登录未完成：\(error.localizedDescription)")))
+                        return
+                    }
+                    guard let callbackURL, let jwt = Self.extractJWT(from: callbackURL.absoluteString) else {
+                        finish(.failure(WARPError.message("未获取到登录令牌，请重试或使用下方「粘贴令牌」完成绑定。")))
+                        return
+                    }
+                    finish(.success((team, jwt)))
+                }
+                auth.presentationContextProvider = self
+                auth.prefersEphemeralWebBrowserSession = false
+                self.session = auth
+                if Task.isCancelled {
+                    auth.cancel()
+                    self.session = nil
+                    finish(.failure(CancellationError()))
+                } else if !auth.start() {
+                    self.session = nil
+                    finish(.failure(WARPError.message("无法启动系统安全浏览器，请稍后重试。")))
+                }
+            }
+        }, onCancel: {
+            Task { @MainActor [weak self] in
+                self?.session?.cancel()
+                self?.session = nil
+                finish(.failure(CancellationError()))
+            }
+        })
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {

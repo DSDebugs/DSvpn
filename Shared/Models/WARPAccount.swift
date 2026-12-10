@@ -332,12 +332,16 @@ struct PersonalAccountLibraryStore: Sendable {
     private func saveAll(_ accounts: [WARPAccount]) throws {
         let data = try JSONEncoder().encode(accounts)
         if let query = keychainQuery() {
-            var attributes = query
-            attributes[kSecValueData as String] = data
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemDelete(query as CFDictionary)
-            let status = SecItemAdd(attributes as CFDictionary, nil)
+            let attributes: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(query.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+            }
             if status == errSecSuccess {
+                if let url = try? fallbackURL() { try? FileManager.default.removeItem(at: url) }
                 return
             }
             if status != errSecMissingEntitlement {

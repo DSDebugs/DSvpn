@@ -179,17 +179,18 @@ pub unsafe extern "C" fn dsvpn_l3_decapsulate(
     }
 
     let raw_src = slice::from_raw_parts(src, src_len);
-    state.inbound_scratch.clear();
-    state.inbound_scratch.extend_from_slice(raw_src);
-    if state.inbound_scratch.len() >= 4 {
+    let res = if raw_src.len() < 4 || (raw_src[1] == 0 && raw_src[2] == 0 && raw_src[3] == 0) {
+        state.tunn.decapsulate(None, raw_src, dst_slice)
+    } else {
+        state.inbound_scratch.clear();
+        state.inbound_scratch.extend_from_slice(raw_src);
         state.inbound_scratch[1] = 0;
         state.inbound_scratch[2] = 0;
         state.inbound_scratch[3] = 0;
-    }
-
-    let res = state
-        .tunn
-        .decapsulate(None, &state.inbound_scratch, dst_slice);
+        state
+            .tunn
+            .decapsulate(None, &state.inbound_scratch, dst_slice)
+    };
     state.map_result(res)
 }
 

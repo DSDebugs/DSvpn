@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import Network
+import Security
+import os
 
 protocol WARPRegistering: Sendable {
     func ensureRegistered(kind: WARPProtocol, existing: WARPAccount?,
@@ -15,7 +17,14 @@ extension WARPRegistering {
 }
 
 struct WARPRegistration: WARPRegistering {
+    enum DeviceSyncResult: Sendable, Equatable {
+        case skipped
+        case active(WARPAccount, changed: Bool)
+        case revoked(statusCode: Int)
+    }
+
     private static let baseURL = URL(string: "https://api.cloudflareclient.com/v0a4005/reg")!
+    private static let rateLimitLock = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
 
     private static let sharedSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -27,8 +36,15 @@ struct WARPRegistration: WARPRegistering {
     }()
 
     let session: URLSession
-    init(session: URLSession? = nil) {
+    let maxRetries: Int
+
+    init(session: URLSession? = nil, maxRetries: Int = 2) {
         self.session = session ?? Self.sharedSession
+        self.maxRetries = max(0, maxRetries)
+    }
+
+    static func resetRateLimitCooldownForTesting() {
+        rateLimitLock.withLock { $0 = 0 }
     }
 
     func ensureRegistered(kind: WARPProtocol, existing: WARPAccount?,
@@ -74,19 +90,26 @@ struct WARPRegistration: WARPRegistering {
         account = try Self.apply(regData, to: account, requireIdentity: true)
         account.state = .enrolling
 
-        let patchData = try await request(
-            url: Self.baseURL.appendingPathComponent(account.id),
-            method: "PATCH",
-            token: account.token,
-            payload: ["warp_enabled": true]
-        )
-        account = try Self.apply(patchData, to: account, requireIdentity: false)
-        try Self.validateRegistered(account)
-        account.state = .registered
-        account.origin = .zeroTrust
-        account.teamName = cleanTeam
-        account.accountLabel = cleanTeam
-        return account
+        do {
+            let patchData = try await request(
+                url: Self.baseURL.appendingPathComponent(account.id),
+                method: "PATCH",
+                token: account.token,
+                payload: ["warp_enabled": true]
+            )
+            account = try Self.apply(patchData, to: account, requireIdentity: false)
+            try Self.validateRegistered(account)
+            account.state = .registered
+            account.origin = .zeroTrust
+            account.teamName = cleanTeam
+            account.accountLabel = cleanTeam
+            return account
+        } catch {
+            if !Task.isCancelled {
+                try? await revokeDevice(account)
+            }
+            throw error
+        }
     }
 
     /// Registers a dedicated device identity and binds the user's official WARP+ License Key.
@@ -101,22 +124,29 @@ struct WARPRegistration: WARPRegistering {
         account = try Self.apply(regData, to: account, requireIdentity: true)
         account.state = .enrolling
 
-        let accountURL = Self.baseURL.appendingPathComponent(account.id).appendingPathComponent("account")
-        _ = try await request(url: accountURL, method: "PUT", token: account.token, payload: ["license": license])
+        do {
+            let accountURL = Self.baseURL.appendingPathComponent(account.id).appendingPathComponent("account")
+            _ = try await request(accountURL, method: "PUT", token: account.token, payload: ["license": license])
 
-        let patchData = try await request(
-            url: Self.baseURL.appendingPathComponent(account.id),
-            method: "PATCH",
-            token: account.token,
-            payload: ["warp_enabled": true]
-        )
-        account = try Self.apply(patchData, to: account, requireIdentity: false)
-        try Self.validateRegistered(account)
-        account.state = .registered
-        account.origin = .warpPlus
-        account.licenseKey = license
-        account.accountLabel = Self.maskLicenseKey(license)
-        return account
+            let patchData = try await request(
+                url: Self.baseURL.appendingPathComponent(account.id),
+                method: "PATCH",
+                token: account.token,
+                payload: ["warp_enabled": true]
+            )
+            account = try Self.apply(patchData, to: account, requireIdentity: false)
+            try Self.validateRegistered(account)
+            account.state = .registered
+            account.origin = .warpPlus
+            account.licenseKey = license
+            account.accountLabel = Self.maskLicenseKey(license)
+            return account
+        } catch {
+            if !Task.isCancelled {
+                try? await revokeDevice(account)
+            }
+            throw error
+        }
     }
 
     /// Imports an existing WireGuard / WARP credential manually without contacting Cloudflare's registration API.
@@ -178,6 +208,32 @@ struct WARPRegistration: WARPRegistering {
             token: account.token,
             payload: nil
         )
+    }
+
+    /// Queries `GET /reg/{id}` to detect remote device revocation (401/403/404)
+    /// and hot-sync any updated tunnel IP, peer public key, or reserved bytes.
+    func syncDeviceStatus(_ account: WARPAccount) async throws -> DeviceSyncResult {
+        guard !account.id.isEmpty, !account.token.isEmpty, account.origin != .imported else {
+            return .skipped
+        }
+        let url = Self.baseURL.appendingPathComponent(account.id)
+        let req = try buildRequest(url: url, method: "GET", token: account.token, payload: nil)
+        let pathLabel = Self.sanitizedPathLabel(url)
+        let started = ProcessInfo.processInfo.systemUptime
+        let (data, response) = try await executeWithRetry(req, method: "GET", pathLabel: pathLabel)
+        let elapsedMs = max(1, Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
+        Diagnostics.record("warp-api GET \(pathLabel) status=\(response.statusCode) elapsed=\(elapsedMs)ms", process: "app")
+
+        if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 404 {
+            return .revoked(statusCode: response.statusCode)
+        }
+        try Self.validateStatus(response, method: "GET")
+        guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
+
+        var updated = try Self.apply(data, to: account, requireIdentity: false)
+        try Self.validateRegistered(updated)
+        updated.state = .registered
+        return .active(updated, changed: updated != account)
     }
 
     static func parseReserved(_ raw: String) throws -> [UInt8] {
@@ -249,6 +305,32 @@ struct WARPRegistration: WARPRegistering {
         payload: [String: Any]?,
         extraHeaders: [String: String] = [:]
     ) async throws -> Data {
+        let now = ProcessInfo.processInfo.systemUptime
+        let cooldownUntil = Self.rateLimitLock.withLock { $0 }
+        if method == "POST", cooldownUntil > now {
+            let remaining = max(1, Int(ceil(cooldownUntil - now)))
+            throw WARPError.message("Cloudflare 暂时限制注册频率，请在 \(remaining) 秒后重试。已保存的身份不会丢失。")
+        }
+
+        let request = try buildRequest(url: url, method: method, token: token, payload: payload, extraHeaders: extraHeaders)
+        let pathLabel = Self.sanitizedPathLabel(url)
+        let started = ProcessInfo.processInfo.systemUptime
+        let (data, response) = try await executeWithRetry(request, method: method, pathLabel: pathLabel)
+        let elapsedMs = max(1, Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
+        Diagnostics.record("warp-api \(method) \(pathLabel) status=\(response.statusCode) elapsed=\(elapsedMs)ms", process: "app")
+
+        try Self.validateStatus(response, method: method)
+        guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
+        return data
+    }
+
+    private func buildRequest(
+        url: URL,
+        method: String,
+        token: String?,
+        payload: [String: Any]?,
+        extraHeaders: [String: String] = [:]
+    ) throws -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
         if let payload {
@@ -259,25 +341,303 @@ struct WARPRegistration: WARPRegistering {
         request.setValue("a-6.11-2223", forHTTPHeaderField: "CF-Client-Version")
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         for (k, v) in extraHeaders { request.setValue(v, forHTTPHeaderField: k) }
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let response = response as? HTTPURLResponse else { throw WARPError.message("注册服务响应无效。") }
-            guard (200..<300).contains(response.statusCode) else {
-                if response.statusCode == 401 || response.statusCode == 403 {
-                    throw WARPError.message("身份验证失败或令牌已过期（HTTP \(response.statusCode)），请重新登录或检查密钥。")
+        return request
+    }
+
+    private func executeWithRetry(_ request: URLRequest, method: String, pathLabel: String) async throws -> (Data, HTTPURLResponse) {
+        let backoffNS: [UInt64] = [800_000_000, 2_000_000_000]
+        var attempt = 0
+        var lastError: Error?
+
+        while true {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await performTransport(request)
+                guard let http = response as? HTTPURLResponse else {
+                    throw WARPError.message("注册服务响应无效。")
                 }
-                if response.statusCode == 409 {
-                    throw WARPError.message("密钥或设备数量已达上限（HTTP 409），请先清理闲置设备后重试。")
+                if attempt < maxRetries, Self.shouldRetryHTTP(statusCode: http.statusCode, method: method) {
+                    let delay = backoffNS[min(attempt, backoffNS.count - 1)]
+                    Diagnostics.record("warp-api retry \(attempt + 1) \(method) \(pathLabel) status=\(http.statusCode)", process: "app")
+                    attempt += 1
+                    try await Task.sleep(nanoseconds: delay)
+                    continue
                 }
-                if response.statusCode == 429 { throw WARPError.message("Cloudflare 暂时限制注册频率，请稍后重试。已保存的身份不会丢失。") }
-                throw WARPError.message("Cloudflare 请求失败（HTTP \(response.statusCode)）。请稍后重试。")
+                return (data, http)
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                lastError = error
+                if attempt < maxRetries, Self.shouldRetryError(error, method: method) {
+                    let delay = backoffNS[min(attempt, backoffNS.count - 1)]
+                    Diagnostics.record("warp-api retry \(attempt + 1) \(method) \(pathLabel) err=\(error.localizedDescription)", process: "app")
+                    attempt += 1
+                    try await Task.sleep(nanoseconds: delay)
+                    continue
+                }
+                throw lastError ?? error
             }
-            guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
-            return data
+        }
+    }
+
+    private func performTransport(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await session.data(for: request)
         } catch {
             if Task.isCancelled { throw CancellationError() }
+            if session === Self.sharedSession,
+               let url = request.url,
+               url.host == "api.cloudflareclient.com",
+               Self.isDNSOrConnectFailure(error),
+               let resolvedIP = await Self.resolveHostViaDoH("api.cloudflareclient.com") {
+                Diagnostics.record("warp-api doh-fallback host=api.cloudflareclient.com ip=\(resolvedIP)", process: "app")
+                return try await Self.performDirectHTTPSRequest(request, resolvedIP: resolvedIP)
+            }
             throw error
         }
+    }
+
+    private static func shouldRetryHTTP(statusCode: Int, method: String) -> Bool {
+        guard method != "POST" else { return false }
+        return (500...504).contains(statusCode)
+    }
+
+    private static func shouldRetryError(_ error: Error, method: String) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        if method == "POST" {
+            return urlError.code == .dnsLookupFailed
+                || urlError.code == .cannotFindHost
+                || urlError.code == .cannotConnectToHost
+        }
+        return urlError.code == .timedOut
+            || urlError.code == .networkConnectionLost
+            || urlError.code == .cannotConnectToHost
+            || urlError.code == .dnsLookupFailed
+            || urlError.code == .cannotFindHost
+    }
+
+    private static func isDNSOrConnectFailure(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        return urlError.code == .cannotFindHost
+            || urlError.code == .dnsLookupFailed
+            || urlError.code == .cannotConnectToHost
+            || urlError.code == .timedOut
+    }
+
+    private static func validateStatus(_ response: HTTPURLResponse, method: String) throws {
+        guard (200..<300).contains(response.statusCode) else {
+            if response.statusCode == 401 || response.statusCode == 403 {
+                throw WARPError.message("身份验证失败或令牌已过期（HTTP \(response.statusCode)），请重新登录或检查密钥。")
+            }
+            if response.statusCode == 409 {
+                throw WARPError.message("密钥或设备数量已达上限（HTTP 409），请先清理闲置设备后重试。")
+            }
+            if response.statusCode == 429 {
+                let retryAfter = (response.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init) ?? 60.0
+                let clamped = min(300.0, max(5.0, retryAfter))
+                rateLimitLock.withLock { $0 = ProcessInfo.processInfo.systemUptime + clamped }
+                throw WARPError.message("Cloudflare 暂时限制注册频率，请稍后重试。已保存的身份不会丢失。")
+            }
+            throw WARPError.message("Cloudflare 请求失败（HTTP \(response.statusCode)）。请稍后重试。")
+        }
+    }
+
+    private static func sanitizedPathLabel(_ url: URL) -> String {
+        let comps = url.pathComponents
+        if comps.contains("account") { return "/reg/{id}/account" }
+        if comps.count >= 4 { return "/reg/{id}" }
+        return "/reg"
+    }
+
+    // MARK: - DoH Fallback Transport (Phase 3)
+
+    private static func resolveHostViaDoH(_ host: String) async -> String? {
+        let providers = [
+            "https://223.5.5.5/resolve?name=\(host)&type=A",
+            "https://1.1.1.1/dns-query?name=\(host)&type=A"
+        ]
+        for rawURL in providers {
+            guard let url = URL(string: rawURL) else { continue }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 3.0
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            guard let (data, resp) = try? await sharedSession.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let answers = json["Answer"] as? [[String: Any]] else {
+                continue
+            }
+            for ans in answers {
+                if let type = ans["type"] as? Int, type == 1,
+                   let ip = ans["data"] as? String,
+                   IPv4Address(ip) != nil {
+                    return ip
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func performDirectHTTPSRequest(_ request: URLRequest, resolvedIP: String) async throws -> (Data, URLResponse) {
+        guard let url = request.url, let host = url.host else {
+            throw WARPError.message("无效的请求地址。")
+        }
+        let portNum = UInt16(url.port ?? 443)
+        guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
+            throw WARPError.message("无效的端口。")
+        }
+
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+        let verifyQueue = DispatchQueue(label: "com.DSVPN.reg.tls.verify")
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+            let ref = sec_trust_copy_ref(trust).takeRetainedValue()
+            let policy = SecPolicyCreateSSL(true, host as CFString)
+            complete(SecTrustSetPolicies(ref, policy) == errSecSuccess && SecTrustEvaluateWithError(ref, nil))
+        }, verifyQueue)
+
+        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let conn = NWConnection(host: NWEndpoint.Host(resolvedIP), port: nwPort, using: params)
+        let queue = DispatchQueue(label: "com.DSVPN.reg.doh.http")
+
+        var path = url.path.isEmpty ? "/" : url.path
+        if let query = url.query, !query.isEmpty { path += "?\(query)" }
+        let method = request.httpMethod ?? "GET"
+        var head = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\n"
+        let body = request.httpBody ?? Data()
+        if !body.isEmpty {
+            head += "Content-Length: \(body.count)\r\n"
+        }
+        for (k, v) in request.allHTTPHeaderFields ?? [:] {
+            if k.lowercased() == "host" || k.lowercased() == "connection" || k.lowercased() == "content-length" {
+                continue
+            }
+            head += "\(k): \(v)\r\n"
+        }
+        head += "\r\n"
+        var rawReq = Data(head.utf8)
+        rawReq.append(body)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let finished = OSAllocatedUnfairLock<Bool>(initialState: false)
+                let finish: (Result<(Data, URLResponse), Error>) -> Void = { result in
+                    let shouldResume = finished.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    conn.cancel()
+                    continuation.resume(with: result)
+                }
+
+                queue.asyncAfter(deadline: .now() + 18) {
+                    finish(.failure(URLError(.timedOut)))
+                }
+
+                var buffer = Data()
+                func receiveLoop() {
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, isComplete, error in
+                        if let data, !data.isEmpty {
+                            buffer.append(data)
+                            if buffer.count > 256 * 1024 {
+                                finish(.failure(WARPError.message("注册服务响应过大。")))
+                                return
+                            }
+                        }
+                        if isComplete || error != nil {
+                            if buffer.isEmpty, let error {
+                                finish(.failure(error))
+                                return
+                            }
+                            do {
+                                let parsed = try parseHTTP1Response(buffer, url: url)
+                                finish(.success(parsed))
+                            } catch {
+                                finish(.failure(error))
+                            }
+                            return
+                        }
+                        receiveLoop()
+                    }
+                }
+
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        conn.send(content: rawReq, completion: .contentProcessed { sendErr in
+                            if let sendErr {
+                                finish(.failure(sendErr))
+                                return
+                            }
+                            receiveLoop()
+                        })
+                    case .failed(let err):
+                        finish(.failure(err))
+                    case .cancelled:
+                        finish(.failure(CancellationError()))
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: queue)
+            }
+        } onCancel: {
+            conn.cancel()
+        }
+    }
+
+    private static func parseHTTP1Response(_ raw: Data, url: URL) throws -> (Data, HTTPURLResponse) {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = raw.range(of: sep) else {
+            throw WARPError.message("注册服务响应格式无效。")
+        }
+        let headerStr = String(decoding: raw[..<range.lowerBound], as: UTF8.self)
+        let lines = headerStr.split(separator: "\r\n", omittingEmptySubsequences: false)
+        guard let statusLine = lines.first else {
+            throw WARPError.message("注册服务响应缺少状态行。")
+        }
+        let parts = statusLine.split(separator: " ")
+        guard parts.count >= 2, let statusCode = Int(parts[1]) else {
+            throw WARPError.message("注册服务响应状态码无效。")
+        }
+        var headers: [String: String] = [:]
+        var isChunked = false
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let name = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+                let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                headers[name] = val
+                if name.lowercased() == "transfer-encoding" && val.lowercased().contains("chunked") {
+                    isChunked = true
+                }
+            }
+        }
+        let rawBody = Data(raw[range.upperBound...])
+        let body = isChunked ? decodeChunkedBody(rawBody) : rawBody
+        guard let http = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
+            throw WARPError.message("无法构造 HTTP 响应。")
+        }
+        return (body, http)
+    }
+
+    private static func decodeChunkedBody(_ data: Data) -> Data {
+        var out = Data()
+        var idx = data.startIndex
+        let crlf = Data("\r\n".utf8)
+        while idx < data.endIndex {
+            guard let lineEnd = data[idx...].range(of: crlf) else { break }
+            let sizeHex = String(decoding: data[idx..<lineEnd.lowerBound], as: UTF8.self)
+                .split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkLen = Int(sizeHex, radix: 16) else { break }
+            idx = lineEnd.upperBound
+            if chunkLen == 0 { break }
+            guard idx + chunkLen <= data.endIndex else { break }
+            out.append(data[idx..<(idx + chunkLen)])
+            idx += chunkLen
+            if idx + 2 <= data.endIndex { idx += 2 }
+        }
+        return out
     }
 
     static func apply(_ data: Data, to existing: WARPAccount, requireIdentity: Bool) throws -> WARPAccount {

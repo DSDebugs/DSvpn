@@ -125,7 +125,8 @@ extension VPNModel {
             return await activeTask.value
         }
         let targets = splitRuleConfig.subscriptions.filter { sub in
-            onlyDue ? sub.isDueForUpdate : sub.enabled
+            guard !sub.isCustom else { return false }
+            return onlyDue ? sub.isDueForUpdate : sub.enabled
         }
         guard !targets.isEmpty else { return "所有规则均在有效期内" }
         let task = Task<String, Never> { @MainActor [self] in
@@ -157,6 +158,78 @@ extension VPNModel {
         }
         splitRefreshTask = task
         return await task.value
+    }
+
+    @discardableResult
+    func saveCustomSplitRuleGroup(_ group: RuleSubscription) async -> String? {
+        var sub = group
+        sub.isCustom = true
+        sub.url = ""
+        sub.updateInterval = .manual
+        sub.isBuiltIn = false
+        sub.action = sub.customEntries.first?.action ?? sub.action
+        sub.ipCount = sub.customEntries.filter { $0.matchType == .ip }.count
+        sub.domainCount = sub.customEntries.filter { $0.matchType != .ip }.count
+        sub.lastUpdatedAt = Date()
+        sub.lastError = nil
+        upsertSplitSubscription(sub)
+        return await persistAndApplySplitRules().value
+    }
+
+    /// Quick-adds or overrides a single rule from SplitRuleLogView into the unified `日志自定义规则` group.
+    func addRuleFromSplitLog(pattern: String, matchType: CustomRuleMatchType, action: RuleAction) async -> (ok: Bool, message: String) {
+        let normalized: String
+        do {
+            normalized = try CustomSplitRuleHelper.normalizePattern(pattern, matchType: matchType)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+        let newEntry = CustomSplitRuleEntry(pattern: normalized, matchType: matchType, action: action)
+        if let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) {
+            var group = splitRuleConfig.subscriptions[idx]
+            group.isCustom = true
+            group.enabled = true
+            if let existingIdx = group.customEntries.firstIndex(where: { $0.pattern == normalized && $0.matchType == matchType }) {
+                group.customEntries[existingIdx].action = action
+            } else {
+                group.customEntries.insert(newEntry, at: 0)
+            }
+            group.action = group.customEntries.first?.action ?? action
+            group.ipCount = group.customEntries.filter { $0.matchType == .ip }.count
+            group.domainCount = group.customEntries.filter { $0.matchType != .ip }.count
+            group.lastUpdatedAt = Date()
+            group.lastError = nil
+            splitRuleConfig.subscriptions[idx] = group
+        } else {
+            let group = RuleSubscription(
+                id: RuleSubscription.logCustomGroupID,
+                name: "日志自定义规则",
+                url: "",
+                action: action,
+                enabled: true,
+                updateInterval: .manual,
+                customIntervalHours: 24,
+                isBuiltIn: false,
+                lastUpdatedAt: Date(),
+                ipCount: matchType == .ip ? 1 : 0,
+                domainCount: matchType == .ip ? 0 : 1,
+                lastError: nil,
+                isCustom: true,
+                customEntries: [newEntry]
+            )
+            // Place at top so log overrides immediately beat URL subscriptions.
+            splitRuleConfig.subscriptions.insert(group, at: 0)
+        }
+        if let issue = await persistAndApplySplitRules().value {
+            return (false, issue)
+        }
+        if connected && settings.routing.mode == .split {
+            return (true, "已将 \(normalized) 设为\(action.label)并生效")
+        }
+        if settings.routing.mode == .global {
+            return (true, "已保存 \(normalized)（切至分流模式后生效）")
+        }
+        return (true, "已将 \(normalized) 加入「日志自定义规则」")
     }
 
     func upsertSplitSubscription(_ sub: RuleSubscription) {

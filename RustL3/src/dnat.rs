@@ -217,55 +217,201 @@ pub unsafe extern "C" fn dsvpn_l4_build_tcp_rst(
         return 0;
     }
     let r = slice::from_raw_parts(req, req_len);
-    if (r[0] >> 4) != 4 || r[9] != 6 {
-        return 0;
-    }
-    let ihl = ((r[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || req_len < ihl + 20 {
-        return 0;
-    }
-    let flags = r[ihl + 13];
-    if (flags & 0x04) != 0 {
-        return 0; // Never RST a RST
-    }
-    let tcp_hdr_len = ((r[ihl + 12] >> 4) as usize) * 4;
-    let payload_len = req_len.saturating_sub(ihl + tcp_hdr_len);
-    let seq = u32::from_be_bytes([r[ihl + 4], r[ihl + 5], r[ihl + 6], r[ihl + 7]]);
-    let ack = u32::from_be_bytes([r[ihl + 8], r[ihl + 9], r[ihl + 10], r[ihl + 11]]);
-    let has_syn = (flags & 0x02) != 0;
-    let has_ack = (flags & 0x10) != 0;
+    let version = r[0] >> 4;
+    if version == 4 {
+        if r[9] != 6 {
+            return 0;
+        }
+        let ihl = ((r[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || req_len < ihl + 20 {
+            return 0;
+        }
+        let flags = r[ihl + 13];
+        if (flags & 0x04) != 0 {
+            return 0; // Never RST a RST
+        }
+        let tcp_hdr_len = ((r[ihl + 12] >> 4) as usize) * 4;
+        let payload_len = req_len.saturating_sub(ihl + tcp_hdr_len);
+        let seq = u32::from_be_bytes([r[ihl + 4], r[ihl + 5], r[ihl + 6], r[ihl + 7]]);
+        let ack = u32::from_be_bytes([r[ihl + 8], r[ihl + 9], r[ihl + 10], r[ihl + 11]]);
+        let has_syn = (flags & 0x02) != 0;
+        let has_fin = (flags & 0x01) != 0;
+        let has_ack = (flags & 0x10) != 0;
 
-    let out = slice::from_raw_parts_mut(dst, 40);
-    out.fill(0);
-    out[0] = 0x45;
-    out[2..4].copy_from_slice(&40u16.to_be_bytes());
-    out[8] = 64;
-    out[9] = 6;
-    out[12..16].copy_from_slice(&r[16..20]); // swap src/dst IP
-    out[16..20].copy_from_slice(&r[12..16]);
-    let ip_csum = internet_checksum(&out[0..20], 0);
-    out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        let out = slice::from_raw_parts_mut(dst, 40);
+        out.fill(0);
+        out[0] = 0x45;
+        out[2..4].copy_from_slice(&40u16.to_be_bytes());
+        out[8] = 64;
+        out[9] = 6;
+        out[12..16].copy_from_slice(&r[16..20]); // swap src/dst IP
+        out[16..20].copy_from_slice(&r[12..16]);
+        let ip_csum = internet_checksum(&out[0..20], 0);
+        out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
-    out[20..22].copy_from_slice(&r[ihl + 2..ihl + 4]); // swap src/dst port
-    out[22..24].copy_from_slice(&r[ihl..ihl + 2]);
-    let ack_num = seq.wrapping_add(payload_len as u32).wrapping_add(if has_syn { 1 } else { 0 });
-    if has_ack {
-        out[24..28].copy_from_slice(&ack.to_be_bytes());
-        out[33] = 0x04; // RST
-    } else {
-        out[24..28].copy_from_slice(&0u32.to_be_bytes());
-        out[28..32].copy_from_slice(&ack_num.to_be_bytes());
-        out[33] = 0x14; // RST | ACK
+        out[20..22].copy_from_slice(&r[ihl + 2..ihl + 4]); // swap src/dst port
+        out[22..24].copy_from_slice(&r[ihl..ihl + 2]);
+        let ack_num = seq
+            .wrapping_add(payload_len as u32)
+            .wrapping_add(if has_syn { 1 } else { 0 })
+            .wrapping_add(if has_fin { 1 } else { 0 });
+        if has_ack {
+            out[24..28].copy_from_slice(&ack.to_be_bytes());
+            out[33] = 0x04; // RST
+        } else {
+            out[24..28].copy_from_slice(&0u32.to_be_bytes());
+            out[28..32].copy_from_slice(&ack_num.to_be_bytes());
+            out[33] = 0x14; // RST | ACK
+        }
+        out[32] = 0x50; // data offset = 5 (20 bytes)
+        let mut pseudo: u32 = 0;
+        pseudo += u16::from_be_bytes([out[12], out[13]]) as u32;
+        pseudo += u16::from_be_bytes([out[14], out[15]]) as u32;
+        pseudo += u16::from_be_bytes([out[16], out[17]]) as u32;
+        pseudo += u16::from_be_bytes([out[18], out[19]]) as u32;
+        pseudo += 6u32 + 20u32;
+        let tcp_csum = internet_checksum(&out[20..40], pseudo);
+        out[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+        return 40;
     }
-    out[32] = 0x50; // data offset = 5 (20 bytes)
-    let mut pseudo: u32 = 0;
-    pseudo += u16::from_be_bytes([out[12], out[13]]) as u32;
-    pseudo += u16::from_be_bytes([out[14], out[15]]) as u32;
-    pseudo += u16::from_be_bytes([out[16], out[17]]) as u32;
-    pseudo += u16::from_be_bytes([out[18], out[19]]) as u32;
-    pseudo += 6u32 + 20u32;
-    let tcp_csum = internet_checksum(&out[20..40], pseudo);
-    out[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
-    40
+
+    if version == 6 {
+        if req_len < 60 || dst_cap < 60 || r[6] != 6 {
+            return 0;
+        }
+        let flags = r[53];
+        if (flags & 0x04) != 0 {
+            return 0; // Never RST a RST
+        }
+        let tcp_hdr_len = ((r[52] >> 4) as usize) * 4;
+        if tcp_hdr_len < 20 || req_len < 40 + tcp_hdr_len {
+            return 0;
+        }
+        let payload_len = req_len.saturating_sub(40 + tcp_hdr_len);
+        let seq = u32::from_be_bytes([r[44], r[45], r[46], r[47]]);
+        let ack = u32::from_be_bytes([r[48], r[49], r[50], r[51]]);
+        let has_syn = (flags & 0x02) != 0;
+        let has_fin = (flags & 0x01) != 0;
+        let has_ack = (flags & 0x10) != 0;
+
+        let out = slice::from_raw_parts_mut(dst, 60);
+        out.fill(0);
+        out[0] = 0x60;
+        out[4..6].copy_from_slice(&20u16.to_be_bytes());
+        out[6] = 6;
+        out[7] = 64;
+        out[8..24].copy_from_slice(&r[24..40]); // swap src/dst IPv6
+        out[24..40].copy_from_slice(&r[8..24]);
+
+        out[40..42].copy_from_slice(&r[42..44]); // swap src/dst port
+        out[42..44].copy_from_slice(&r[40..42]);
+        let ack_num = seq
+            .wrapping_add(payload_len as u32)
+            .wrapping_add(if has_syn { 1 } else { 0 })
+            .wrapping_add(if has_fin { 1 } else { 0 });
+        if has_ack {
+            out[44..48].copy_from_slice(&ack.to_be_bytes());
+            out[53] = 0x04; // RST
+        } else {
+            out[44..48].copy_from_slice(&0u32.to_be_bytes());
+            out[48..52].copy_from_slice(&ack_num.to_be_bytes());
+            out[53] = 0x14; // RST | ACK
+        }
+        out[52] = 0x50;
+        let mut pseudo: u32 = 0;
+        let mut i = 8usize;
+        while i < 40 {
+            pseudo += u16::from_be_bytes([out[i], out[i + 1]]) as u32;
+            i += 2;
+        }
+        pseudo += 20u32 + 6u32;
+        let tcp_csum = internet_checksum(&out[40..60], pseudo);
+        out[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
+        return 60;
+    }
+
+    0
 }
 
+/// Rewrites the embedded original IPv4 destination IP inside an ICMP Type 3 Code 4 (Fragmentation Needed)
+/// error packet back to `fake_ip`, updating the embedded IPv4 header checksum and outer ICMP checksum.
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_l4_rewrite_icmp_v4_pmtud(
+    pkt: *mut u8,
+    pkt_len: usize,
+    fake_ip: u32,
+) -> i32 {
+    if pkt.is_null() || pkt_len < 56 || pkt_len > MAX_L4_PACKET || fake_ip == 0 {
+        return -1;
+    }
+    let b = slice::from_raw_parts_mut(pkt, pkt_len);
+    if (b[0] >> 4) != 4 || b[9] != 1 {
+        return -1;
+    }
+    let ihl = ((b[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt_len < ihl + 8 + 20 + 8 {
+        return -1;
+    }
+    if b[ihl] != 3 || b[ihl + 1] != 4 {
+        return -1;
+    }
+    let inner = ihl + 8;
+    if (b[inner] >> 4) != 4 {
+        return -1;
+    }
+    let inner_ihl = ((b[inner] & 0x0F) as usize) * 4;
+    if inner_ihl < 20 || pkt_len < inner + inner_ihl + 4 {
+        return -1;
+    }
+    let old_dst = u32::from_be_bytes([b[inner + 16], b[inner + 17], b[inner + 18], b[inner + 19]]);
+    if old_dst != fake_ip {
+        b[inner + 16..inner + 20].copy_from_slice(&fake_ip.to_be_bytes());
+        let inner_csum = u16::from_be_bytes([b[inner + 10], b[inner + 11]]);
+        b[inner + 10..inner + 12]
+            .copy_from_slice(&csum_update_u32(inner_csum, old_dst, fake_ip).to_be_bytes());
+        // Recompute outer ICMP checksum
+        b[ihl + 2] = 0;
+        b[ihl + 3] = 0;
+        let icmp_csum = internet_checksum(&b[ihl..], 0);
+        b[ihl + 2..ihl + 4].copy_from_slice(&icmp_csum.to_be_bytes());
+    }
+    0
+}
+
+/// Rewrites the embedded original IPv6 destination address inside an ICMPv6 Type 2 (Packet Too Big)
+/// error packet back to `fake_ip_16`, recomputing the RFC 8200 ICMPv6 checksum.
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_l4_rewrite_icmp_v6_pmtud(
+    pkt: *mut u8,
+    pkt_len: usize,
+    fake_ip_16: *const u8,
+) -> i32 {
+    if pkt.is_null() || fake_ip_16.is_null() || pkt_len < 96 || pkt_len > MAX_L4_PACKET {
+        return -1;
+    }
+    let b = slice::from_raw_parts_mut(pkt, pkt_len);
+    if (b[0] >> 4) != 6 || b[6] != 58 || b[40] != 2 {
+        return -1;
+    }
+    let inner = 48usize;
+    if (b[inner] >> 4) != 6 {
+        return -1;
+    }
+    let fake = slice::from_raw_parts(fake_ip_16, 16);
+    if &b[inner + 24..inner + 40] != fake {
+        b[inner + 24..inner + 40].copy_from_slice(fake);
+        b[42] = 0;
+        b[43] = 0;
+        let icmp_len = (pkt_len - 40) as u32;
+        let mut pseudo: u32 = 0;
+        let mut i = 8usize;
+        while i < 40 {
+            pseudo += u16::from_be_bytes([b[i], b[i + 1]]) as u32;
+            i += 2;
+        }
+        pseudo += icmp_len + 58u32;
+        let csum = internet_checksum(&b[40..], pseudo);
+        b[42..44].copy_from_slice(&csum.to_be_bytes());
+    }
+    0
+}

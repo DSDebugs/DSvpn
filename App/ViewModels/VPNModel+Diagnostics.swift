@@ -19,11 +19,17 @@ extension VPNModel {
             let target = effectiveSettings.doNotSetDNS
                 ? (addressFamily == .ipv6 ? "https://[2606:4700:4700::1111]/cdn-cgi/trace" : "https://1.1.1.1/cdn-cgi/trace")
                 : "https://www.cloudflare.com/cdn-cgi/trace"
-            var request = URLRequest(url: URL(string: target + "?dsvpn=\(UUID().uuidString)")!)
+            guard let primaryURL = URL(string: target + "?dsvpn=\(UUID().uuidString)") else {
+                throw WARPError.message("验证地址无效。")
+            }
+            var request = URLRequest(url: primaryURL)
             if effectiveSettings.doNotSetDNS { request.setValue("one.one.one.one", forHTTPHeaderField: "Host") }
             var (data, response) = try await session.data(for: request)
             if effectiveSettings.doNotSetDNS, (response as? HTTPURLResponse)?.statusCode != 200 {
-                (data, response) = try await session.data(from: URL(string: "https://one.one.one.one/cdn-cgi/trace?dsvpn=\(UUID().uuidString)")!)
+                guard let fallbackURL = URL(string: "https://one.one.one.one/cdn-cgi/trace?dsvpn=\(UUID().uuidString)") else {
+                    throw WARPError.message("验证地址无效。")
+                }
+                (data, response) = try await session.data(from: fallbackURL)
             }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw WARPError.message("出口验证 HTTP 状态异常") }
             let text = String(decoding: data, as: UTF8.self)
@@ -40,7 +46,10 @@ extension VPNModel {
                 defer { literalSession.invalidateAndCancel() }
                 for (label, url) in [("IPv4", "https://1.1.1.1/cdn-cgi/trace"),
                                      ("IPv6", "https://[2606:4700:4700::1111]/cdn-cgi/trace")] {
-                    let (_, response) = try await literalSession.data(from: URL(string: url)!)
+                    guard let literalURL = URL(string: url) else {
+                        throw WARPError.message("验证地址无效。")
+                    }
+                    let (_, response) = try await literalSession.data(from: literalURL)
                     guard let code = (response as? HTTPURLResponse)?.statusCode, (200..<400).contains(code) else {
                         throw WARPError.message("IPv6 出口正常，但 \(label) HTTPS 验证失败。")
                     }
@@ -220,6 +229,9 @@ extension VPNModel {
         errorMessage = error.localizedDescription; message = LocalizedText(error.localizedDescription)
         if scanning { progress = progress.stopped(failed: true, detail: message) }
         Diagnostics.record(error.localizedDescription, process: "app")
+        if settings.accountMode == .personal && error.localizedDescription.contains("WARP 出口验证") {
+            Task { [weak self] in await self?.syncPersonalAccountStatusIfNeeded(force: true) }
+        }
     }
 }
 

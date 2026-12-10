@@ -72,6 +72,7 @@ uint64_t dsvpn_l4_connect_tcp(DSVPNL4Stack * _Nullable stack, uint32_t local_ip,
 int32_t dsvpn_l4_ingest_packet(DSVPNL4Stack * _Nullable stack, const uint8_t * _Nullable pkt, size_t pkt_len);
 int32_t dsvpn_l4_poll(DSVPNL4Stack * _Nullable stack, int64_t now_ms);
 ptrdiff_t dsvpn_l4_pop_packet(DSVPNL4Stack * _Nullable stack, uint8_t * _Nullable dst, size_t dst_cap);
+ptrdiff_t dsvpn_l4_pop_batch(DSVPNL4Stack * _Nullable stack, uint8_t * _Nullable dst, size_t dst_cap, size_t * _Nullable out_count);
 
 ptrdiff_t dsvpn_l4_tcp_recv(DSVPNL4Stack * _Nullable stack, uint64_t flow_id, uint8_t * _Nullable dst, size_t dst_cap);
 ptrdiff_t dsvpn_l4_tcp_send(DSVPNL4Stack * _Nullable stack, uint64_t flow_id, const uint8_t * _Nullable src, size_t src_len);
@@ -88,5 +89,8 @@ size_t dsvpn_l4_sniff_quic_sni(const uint8_t * _Nullable udp_payload, size_t pay
 int32_t dsvpn_l4_rewrite_ipv4(uint8_t * _Nullable pkt, size_t pkt_len, uint32_t new_src_ip, uint32_t new_dst_ip);
 int32_t dsvpn_l4_rewrite_ipv6(uint8_t * _Nullable pkt, size_t pkt_len, const uint8_t * _Nullable new_src_16, const uint8_t * _Nullable new_dst_16);
 size_t dsvpn_l4_build_tcp_rst(const uint8_t * _Nullable req, size_t req_len, uint8_t * _Nullable dst, size_t dst_cap);
+ptrdiff_t dsvpn_l4_quic_reassemble_sni(const uint8_t * _Nullable udp_payload, size_t payload_len, uint8_t * _Nullable crypto_buf, size_t crypto_cap, size_t * _Nullable crypto_max, uint8_t * _Nullable out_buf, size_t out_cap);
+int32_t dsvpn_l4_rewrite_icmp_v4_pmtud(uint8_t * _Nullable pkt, size_t pkt_len, uint32_t fake_ip);
+int32_t dsvpn_l4_rewrite_icmp_v6_pmtud(uint8_t * _Nullable pkt, size_t pkt_len, const uint8_t * _Nullable fake_ip_16);
 
 #endif

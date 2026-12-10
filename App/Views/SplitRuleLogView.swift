@@ -90,12 +90,12 @@ struct SplitRuleLogView: View {
                             }
                         }
                     }
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .background(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .fill(Color(.secondarySystemGroupedBackground))
                             .shadow(color: Color.black.opacity(isDark ? 0 : 0.04), radius: 8, y: 2)
                     )
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .padding(.horizontal, 16)
                     .padding(.bottom, 24)
                 }
@@ -164,11 +164,20 @@ struct SplitRuleLogView: View {
                 onFilterHost: { host in
                     searchText = host
                     selectedEntry = nil
+                },
+                onQuickAddRule: { pattern, matchType, action in
+                    Task {
+                        let res = await model.addRuleFromSplitLog(pattern: pattern, matchType: matchType, action: action)
+                        selectedEntry = nil
+                        showToast(res.message)
+                    }
                 }
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .preferredColorScheme(model.settings.theme.colorScheme)
         }
+        .preferredColorScheme(model.settings.theme.colorScheme)
         .task {
             snapshot = SplitRuleLogStore.shared.loadSnapshot()
             while !Task.isCancelled {
@@ -348,6 +357,34 @@ struct SplitRuleLogView: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
+            if let quickTarget = Self.defaultQuickRuleTarget(for: entry) {
+                Section {
+                    Button {
+                        Task {
+                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .proxy)
+                            showToast(res.message)
+                        }
+                    } label: {
+                        Label(t("设为代理"), systemImage: "globe")
+                    }
+                    Button {
+                        Task {
+                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .direct)
+                            showToast(res.message)
+                        }
+                    } label: {
+                        Label(t("设为直连"), systemImage: "arrow.forward.circle")
+                    }
+                    Button(role: .destructive) {
+                        Task {
+                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .reject)
+                            showToast(res.message)
+                        }
+                    } label: {
+                        Label(t("设为拒绝"), systemImage: "hand.raised")
+                    }
+                }
+            }
             Button {
                 UIPasteboard.general.string = entry.host
                 showToast("已复制域名")
@@ -478,6 +515,24 @@ struct SplitRuleLogView: View {
         let mb = kb / 1024.0
         return String(format: "%.1fMB", mb)
     }
+
+    static func defaultQuickRuleTarget(for entry: SplitRuleLogEntry) -> (pattern: String, matchType: CustomRuleMatchType)? {
+        let host = entry.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !host.isEmpty && !CustomSplitRuleHelper.isIPv6Literal(host) {
+            if CustomSplitRuleHelper.detectIPv4(host) {
+                return (host, .ip)
+            }
+            if let root = CustomSplitRuleHelper.extractRootDomain(from: host) {
+                return (root, .suffix)
+            }
+            return (host, .exact)
+        }
+        let ip = entry.resolvedIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        if CustomSplitRuleHelper.detectIPv4(ip) {
+            return (ip, .ip)
+        }
+        return nil
+    }
 }
 
 // MARK: - Request Detail Half-Sheet
@@ -487,6 +542,8 @@ private struct SplitRuleLogDetailSheet: View {
     let language: AppLanguage
     let onCopy: (String, String) -> Void
     let onFilterHost: (String) -> Void
+    let onQuickAddRule: (String, CustomRuleMatchType, RuleAction) -> Void
+    @State private var useRootDomain = true
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
@@ -554,6 +611,9 @@ private struct SplitRuleLogDetailSheet: View {
                         .fill(Color(.secondarySystemGroupedBackground))
                 )
 
+                // One-tap add to Log Custom Rules
+                quickRuleSection
+
                 // Quick action buttons
                 HStack(spacing: 10) {
                     Button {
@@ -614,6 +674,106 @@ private struct SplitRuleLogDetailSheet: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var quickRuleSection: some View {
+        let host = entry.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rootDomain = CustomSplitRuleHelper.extractRootDomain(from: host)
+        let hostIsIPv4 = CustomSplitRuleHelper.detectIPv4(host)
+        let hostIsIPv6 = CustomSplitRuleHelper.isIPv6Literal(host)
+        let resolvedIPv4 = CustomSplitRuleHelper.detectIPv4(entry.resolvedIP) ? entry.resolvedIP : nil
+
+        let target: (pattern: String, matchType: CustomRuleMatchType)? = {
+            if !host.isEmpty && !hostIsIPv6 {
+                if hostIsIPv4 { return (host, .ip) }
+                if let root = rootDomain, useRootDomain { return (root, .suffix) }
+                return (host, .exact)
+            }
+            if let ip = resolvedIPv4 { return (ip, .ip) }
+            return nil
+        }()
+
+        VStack(spacing: 10) {
+            if let root = rootDomain {
+                HStack(spacing: 4) {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) { useRootDomain = true }
+                    } label: {
+                        Text("\(t("主域名")) *\(root.hasPrefix(".") ? root : "." + root)")
+                            .font(.caption.weight(useRootDomain ? .semibold : .medium))
+                            .foregroundStyle(useRootDomain ? .primary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .padding(.horizontal, 8)
+                            .background(
+                                Capsule().fill(useRootDomain ? (isDark ? Color(white: 0.24) : Color.white) : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) { useRootDomain = false }
+                    } label: {
+                        Text("\(t("仅")) \(host)")
+                            .font(.caption.weight(!useRootDomain ? .semibold : .medium))
+                            .foregroundStyle(!useRootDomain ? .primary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .padding(.horizontal, 8)
+                            .background(
+                                Capsule().fill(!useRootDomain ? (isDark ? Color(white: 0.24) : Color.white) : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(3)
+                .background(Capsule().fill(isDark ? Color.white.opacity(0.08) : Color(.systemGray5)))
+            }
+
+            if let target {
+                HStack(spacing: 8) {
+                    quickRuleButton(title: t("设为代理"), color: DSTheme.sapphire) {
+                        onQuickAddRule(target.pattern, target.matchType, .proxy)
+                    }
+                    quickRuleButton(title: t("设为直连"), color: DSTheme.emerald) {
+                        onQuickAddRule(target.pattern, target.matchType, .direct)
+                    }
+                    quickRuleButton(title: t("设为拒绝"), color: Color(.systemRed)) {
+                        onQuickAddRule(target.pattern, target.matchType, .reject)
+                    }
+                }
+                Text(t("将自动写入「日志自定义规则」并立即生效"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(t("当前分流索引暂不支持纯 IPv6 地址规则"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(.secondarySystemGroupedBackground))
+                    )
+            }
+        }
+    }
+
+    private func quickRuleButton(title: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Capsule().fill(color))
+        }
+        .buttonStyle(.plain)
     }
 
     private func detailRow(_ label: String, value: String, valueColor: Color = .primary) -> some View {

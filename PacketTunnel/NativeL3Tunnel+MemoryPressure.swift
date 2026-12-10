@@ -64,6 +64,8 @@ extension NativeL3Tunnel {
             proxyDNSv6Cache.removeAll(keepingCapacity: false)
             sniCheckedFlows.removeAll(keepingCapacity: false)
             sniCheckedOrder.removeAll(keepingCapacity: false)
+            sniReassemblyTCP.removeAll(keepingCapacity: false)
+            sniReassemblyQUIC.removeAll(keepingCapacity: false)
             pendingProxyDNAT.removeAll(keepingCapacity: false)
             pendingProxyDNATv6.removeAll(keepingCapacity: false)
             if let session = inTunnelDoTSession,
@@ -98,6 +100,7 @@ extension NativeL3Tunnel {
         if let appStack = l4Stack {
             dsvpn_l4_set_low_memory(appStack, 1)
             _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP)
+            drainL4RepliesLocked()
         }
         if let tunnelStack = inTunnelStack {
             dsvpn_l4_set_low_memory(tunnelStack, 1)

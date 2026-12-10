@@ -35,15 +35,17 @@ extension NativeL3Tunnel {
                     let now = ProcessInfo.processInfo.systemUptime
                     for dgram in datagrams {
                         guard dgram.count >= 12 else { continue }
-                        let txID = (UInt16(dgram[0]) << 8) | UInt16(dgram[1])
-                        guard let matchedKey = self.pendingDirectDNS.keys.first(where: { $0.txID == txID }),
-                              let pending = self.pendingDirectDNS.removeValue(forKey: matchedKey) else { continue }
-                        if let ipStr = Self.firstARecordIPString(from: dgram) {
+                        let upstreamTxID = (UInt16(dgram[0]) << 8) | UInt16(dgram[1])
+                        guard let pending = self.pendingDirectDNS.removeValue(forKey: upstreamTxID) else { continue }
+                        var restored = dgram
+                        restored[0] = UInt8((pending.clientTxID >> 8) & 0xFF)
+                        restored[1] = UInt8(pending.clientTxID & 0xFF)
+                        if let ipStr = Self.firstARecordIPString(from: restored) {
                             self.evictDirectDNSCacheIfNeededLocked(now: now)
                             self.directDNSCache[pending.qname] = (ipStr, now + 60)
                         }
-                        if let reply = L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: dgram) {
-                            filter?.recordDirectDNSAnswer(qname: pending.qname, dnsPayload: dgram)
+                        if let reply = L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: restored) {
+                            filter?.recordDirectDNSAnswer(qname: pending.qname, dnsPayload: restored)
                             replies.append(reply)
                             protos.append(Self.protoV4)
                         }
@@ -115,15 +117,17 @@ extension NativeL3Tunnel {
     private func forwardDirectDNSUDPLocked(qname: String, packet: Data, ihl: Int) {
         let dnsOffset = ihl + 8
         guard packet.count >= dnsOffset + 12, let dns = ensureDirectDNSSessionLocked() else { return }
-        let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
-        let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
-        let dnsPayload = Data(packet[dnsOffset...])
-        let txID = (UInt16(dnsPayload[0]) << 8) | UInt16(dnsPayload[1])
-        let key = DirectDNSKey(srcIP: srcIP, srcPort: srcPort, txID: txID)
+        var dnsPayload = Data(packet[dnsOffset...])
+        let clientTxID = (UInt16(dnsPayload[0]) << 8) | UInt16(dnsPayload[1])
         if pendingDirectDNS.count >= 256, let oldest = pendingDirectDNS.min(by: { $0.value.sentAt < $1.value.sentAt })?.key {
             pendingDirectDNS.removeValue(forKey: oldest)
         }
-        pendingDirectDNS[key] = (packet, ihl, qname, ProcessInfo.processInfo.systemUptime)
+        nextDirectDNSTxID = nextDirectDNSTxID &+ 1
+        if nextDirectDNSTxID == 0 { nextDirectDNSTxID = 1 }
+        let upstreamTxID = nextDirectDNSTxID
+        dnsPayload[0] = UInt8((upstreamTxID >> 8) & 0xFF)
+        dnsPayload[1] = UInt8(upstreamTxID & 0xFF)
+        pendingDirectDNS[upstreamTxID] = (clientTxID, packet, ihl, qname, ProcessInfo.processInfo.systemUptime)
         dns.writeDatagram(dnsPayload) { _ in }
     }
 
@@ -162,9 +166,13 @@ extension NativeL3Tunnel {
         let now = ProcessInfo.processInfo.systemUptime
 
         let session: NWUDPSession
-        if let existing = directUDPSessions[flowKey] {
+        if let existing = directUDPSessions[flowKey], existing.state != .failed && existing.state != .cancelled {
             session = existing
         } else {
+            if let dead = directUDPSessions.removeValue(forKey: flowKey) {
+                dead.setReadHandler({ _, _ in }, maxDatagrams: 0)
+                dead.cancel()
+            }
             if directUDPSessions.count >= Self.maxDirectUDPFlows {
                 evictOldestDirectUDPFlowLocked()
             }
@@ -181,7 +189,18 @@ extension NativeL3Tunnel {
             let remote = NWHostEndpoint(hostname: targetHost, port: "\(targetPort)")
             let s = provider.createUDPSession(to: remote, from: nil)
             s.setReadHandler({ [weak self] datagrams, error in
-                guard let self, error == nil, let datagrams, !datagrams.isEmpty else { return }
+                guard let self else { return }
+                if error != nil {
+                    self.queue.async {
+                        guard self.directUDPSessions[flowKey] === s else { return }
+                        self.directUDPSessions.removeValue(forKey: flowKey)
+                        self.directUDPMeta.removeValue(forKey: flowKey)
+                        s.setReadHandler({ _, _ in }, maxDatagrams: 0)
+                        s.cancel()
+                    }
+                    return
+                }
+                guard let datagrams, !datagrams.isEmpty else { return }
                 self.queue.async {
                     guard self.directUDPSessions[flowKey] === s else { return }
                     self.handleDirectUDPReplyLocked(flowKey: flowKey, datagrams: datagrams)
@@ -191,26 +210,39 @@ extension NativeL3Tunnel {
             session = s
         }
 
-        directUDPMeta[flowKey] = (request: packet, ihl: ihl, lastActive: now)
+        directUDPMeta[flowKey] = (request: Data(packet.prefix(ihl + 8)), ihl: ihl, lastActive: now)
         let udpOffset = ihl + 8
         let udpPayload = Data(packet[udpOffset...])
+        statsLock.withLock {
+            $0.tx &+= UInt64(udpPayload.count)
+            $0.pIn &+= 1
+            $0.lastTx = now
+        }
         session.writeDatagram(udpPayload) { _ in }
     }
 
     private func handleDirectUDPReplyLocked(flowKey: String, datagrams: [Data]) {
         guard running, let provider, let meta = directUDPMeta[flowKey] else { return }
-        directUDPMeta[flowKey] = (request: meta.request, ihl: meta.ihl, lastActive: ProcessInfo.processInfo.systemUptime)
+        let now = ProcessInfo.processInfo.systemUptime
+        directUDPMeta[flowKey] = (request: meta.request, ihl: meta.ihl, lastActive: now)
         var replies: [Data] = []
         var protos: [NSNumber] = []
+        var rxTotal: UInt64 = 0
         replies.reserveCapacity(datagrams.count)
         protos.reserveCapacity(datagrams.count)
         for dgram in datagrams {
             if let reply = L3PacketFilterRuntime.wrapIPv4UDPResponse(request: meta.request, ihl: meta.ihl, udpPayload: dgram) {
                 replies.append(reply)
                 protos.append(Self.protoV4)
+                rxTotal &+= UInt64(dgram.count)
             }
         }
         if !replies.isEmpty {
+            statsLock.withLock {
+                $0.rx &+= rxTotal
+                $0.pOut &+= UInt64(replies.count)
+                $0.lastRx = now
+            }
             provider.packetFlow.writePackets(replies, withProtocols: protos)
         }
     }
@@ -326,6 +358,8 @@ extension NativeL3Tunnel {
             closeDirectTCPFlowLocked(flowID: flowID, abort: true)
             return
         }
+        // Immediately bind the new listening socket to this SYN's 4-tuple before any next SYN in the same batch.
+        _ = dsvpn_l4_poll(l4Stack, Int64(now * 1000))
         startDirectTCPReadLocked(flow: flow)
     }
 
@@ -390,27 +424,51 @@ extension NativeL3Tunnel {
         }
     }
 
-    func pollL4AndPumpLocked() {
-        guard running, let l4Stack, let provider else { return }
-        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
-        _ = dsvpn_l4_poll(l4Stack, nowMs)
+    func ensureL4ScratchLocked() {
+        if l4Scratch.count < 65_536 {
+            l4Scratch = [UInt8](repeating: 0, count: 65_536)
+        }
+    }
 
-        // 1. Drain smoltcp TX packets back to packetFlow
+    func drainL4RepliesLocked() {
+        guard let l4Stack, let provider else { return }
+        ensureL4ScratchLocked()
         var replies: [Data] = []
         var protos: [NSNumber] = []
-        let cap = scratchOut.count
+        let bufCap = l4Scratch.count
         while true {
-            let n = scratchOut.withUnsafeMutableBufferPointer { buf in
-                dsvpn_l4_pop_packet(l4Stack, buf.baseAddress, cap)
+            var count: Int = 0
+            let totalBytes = l4Scratch.withUnsafeMutableBufferPointer { buf in
+                dsvpn_l4_pop_batch(l4Stack, buf.baseAddress, bufCap, &count)
             }
-            if n <= 0 { break }
-            let popped = Data(scratchOut.prefix(n))
-            replies.append(popped)
-            protos.append((!popped.isEmpty && (popped[0] >> 4) == 6) ? Self.protoV6 : Self.protoV4)
+            if totalBytes <= 0 || count == 0 { break }
+            replies.reserveCapacity(replies.count + count)
+            protos.reserveCapacity(protos.count + count)
+            var pos = 0
+            while pos + 2 <= totalBytes {
+                let pktLen = Int(l4Scratch[pos]) | (Int(l4Scratch[pos + 1]) << 8)
+                pos += 2
+                guard pktLen > 0, pos + pktLen <= totalBytes else { break }
+                let popped = Data(l4Scratch[pos..<(pos + pktLen)])
+                replies.append(popped)
+                protos.append((popped[0] >> 4) == 6 ? Self.protoV6 : Self.protoV4)
+                pos += pktLen
+            }
+            if totalBytes < bufCap - 1600 { break }
         }
         if !replies.isEmpty {
             provider.packetFlow.writePackets(replies, withProtocols: protos)
         }
+    }
+
+    func pollL4AndPumpLocked() {
+        guard running, let l4Stack else { return }
+        ensureL4ScratchLocked()
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+        _ = dsvpn_l4_poll(l4Stack, nowMs)
+
+        // 1. Drain smoltcp TX packets back to packetFlow via batch FFI
+        drainL4RepliesLocked()
 
         // 2. Pump App -> Server bytes from smoltcp into NWTCPConnection
         let activeIDs = Array(directTCPFlows.keys)
@@ -461,25 +519,12 @@ extension NativeL3Tunnel {
         }
         if needSecondPoll {
             _ = dsvpn_l4_poll(l4Stack, nowMs)
-            var extraReplies: [Data] = []
-            var extraProtos: [NSNumber] = []
-            while true {
-                let n = scratchOut.withUnsafeMutableBufferPointer { buf in
-                    dsvpn_l4_pop_packet(l4Stack, buf.baseAddress, cap)
-                }
-                if n <= 0 { break }
-                let popped = Data(scratchOut.prefix(n))
-                extraReplies.append(popped)
-                extraProtos.append((!popped.isEmpty && (popped[0] >> 4) == 6) ? Self.protoV6 : Self.protoV4)
-            }
-            if !extraReplies.isEmpty {
-                provider.packetFlow.writePackets(extraReplies, withProtocols: extraProtos)
-            }
+            drainL4RepliesLocked()
         }
     }
 
-    private func flushDirectTCPWriteLocked(flow: DirectTCPFlow) {
-        guard running, !flow.writing, !flow.pendingWrite.isEmpty else { return }
+    func flushDirectTCPWriteLocked(flow: DirectTCPFlow) {
+        guard running, flow.isRemoteReady, !flow.writing, !flow.pendingWrite.isEmpty else { return }
         let chunk = flow.pendingWrite
         flow.pendingWrite.removeAll(keepingCapacity: true)
         flow.writing = true
@@ -524,6 +569,7 @@ extension NativeL3Tunnel {
         if let l4Stack {
             if abort {
                 dsvpn_l4_tcp_abort(l4Stack, flowID)
+                drainL4RepliesLocked()
             } else {
                 dsvpn_l4_tcp_remove(l4Stack, flowID)
             }
@@ -561,7 +607,11 @@ extension NativeL3Tunnel {
         var list = pendingProxyDNAT[qname] ?? []
         if list.count < 16 {
             list.append(PendingDNATPacket(packet: packet, proto: proto, srcPort: srcPort, dstPort: dstPort, fakeIP: fakeIP, queuedAt: now))
-            if pendingProxyDNAT.count >= 64 { pendingProxyDNAT.removeAll(keepingCapacity: true) }
+            if pendingProxyDNAT[qname] == nil && pendingProxyDNAT.count >= 64,
+               let oldest = pendingProxyDNAT.min(by: { ($0.value.first?.queuedAt ?? 0) < ($1.value.first?.queuedAt ?? 0) })?.key,
+               let dropped = pendingProxyDNAT.removeValue(forKey: oldest) {
+                sendRSTsForDroppedPendingDNATLocked(dropped)
+            }
             pendingProxyDNAT[qname] = list
         }
 
@@ -602,6 +652,25 @@ extension NativeL3Tunnel {
         let ihl = Int(packet[0] & 0x0F) * 4
         guard ihl >= 20, packet.count >= ihl + 4 else { return }
         let proto = packet[9]
+        if proto == 1 {
+            // ICMP Type 3 Code 4 (Fragmentation Needed / PMTUD): rewrite embedded dst IP back to FakeIP
+            let inner = ihl + 8
+            guard packet.count >= inner + 24, packet[ihl] == 3, packet[ihl + 1] == 4, (packet[inner] >> 4) == 4 else { return }
+            let innerIhl = Int(packet[inner] & 0x0F) * 4
+            guard innerIhl >= 20, packet.count >= inner + innerIhl + 4 else { return }
+            let innerProto = packet[inner + 9]
+            guard innerProto == 6 || innerProto == 17 else { return }
+            let remoteIP = (UInt32(packet[inner + 16]) << 24) | (UInt32(packet[inner + 17]) << 16) | (UInt32(packet[inner + 18]) << 8) | UInt32(packet[inner + 19])
+            let clientPort = (UInt16(packet[inner + innerIhl]) << 8) | UInt16(packet[inner + innerIhl + 1])
+            let remotePort = (UInt16(packet[inner + innerIhl + 2]) << 8) | UInt16(packet[inner + innerIhl + 3])
+            let revKey = ReverseDNATKey(proto: innerProto, clientPort: clientPort, remoteIP: remoteIP, remotePort: remotePort)
+            guard let entry = proxyRevDNAT[revKey] else { return }
+            _ = packet.withUnsafeMutableBytes { buf in
+                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
+                return dsvpn_l4_rewrite_icmp_v4_pmtud(base, buf.count, entry.fakeIP)
+            }
+            return
+        }
         guard proto == 6 || proto == 17 else { return }
         let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
         let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
@@ -630,28 +699,74 @@ extension NativeL3Tunnel {
         inFlightProxyDNS.removeValue(forKey: txID)
 
         let dnsPayload = Data(packet[dnsOffset...])
-        if let realIP = Self.firstARecordIPv4(from: dnsPayload) {
-            completeProxyDNSResolutionLocked(qname: req.qname, realIP: realIP, handle: handle, toNetwork: &toNetwork)
+        if req.qtype == 28 {
+            if let realV6 = Self.firstAAAARecordIPv6(from: dnsPayload) {
+                completeProxyDNSv6ResolutionLocked(qname: req.qname, realIPv6: realV6, handle: handle, toNetwork: &toNetwork)
+            } else if let dropped = pendingProxyDNATv6.removeValue(forKey: req.qname) {
+                sendRSTsForDroppedPendingDNATv6Locked(dropped)
+            }
         } else {
-            pendingProxyDNAT.removeValue(forKey: req.qname)
+            if let realIP = Self.firstARecordIPv4(from: dnsPayload) {
+                completeProxyDNSResolutionLocked(qname: req.qname, realIP: realIP, handle: handle, toNetwork: &toNetwork)
+            } else if let dropped = pendingProxyDNAT.removeValue(forKey: req.qname) {
+                sendRSTsForDroppedPendingDNATLocked(dropped)
+            }
         }
         return true
+    }
+
+    func sendRSTsForDroppedPendingDNATLocked(_ packets: [PendingDNATPacket]) {
+        guard let provider, !packets.isEmpty else { return }
+        var replies: [Data] = []
+        var protos: [NSNumber] = []
+        for item in packets where item.proto == 6 {
+            if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: item.packet) {
+                replies.append(rst)
+                protos.append(Self.protoV4)
+            }
+        }
+        if !replies.isEmpty {
+            provider.packetFlow.writePackets(replies, withProtocols: protos)
+        }
+    }
+
+    func sendRSTsForDroppedPendingDNATv6Locked(_ packets: [PendingDNATv6Packet]) {
+        guard let provider, !packets.isEmpty else { return }
+        var replies: [Data] = []
+        var protos: [NSNumber] = []
+        for item in packets where item.proto == 6 {
+            if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: item.packet) {
+                replies.append(rst)
+                protos.append(Self.protoV6)
+            }
+        }
+        if !replies.isEmpty {
+            provider.packetFlow.writePackets(replies, withProtocols: protos)
+        }
     }
 
     func flushExpiredProxyDNATLocked() {
         let now = ProcessInfo.processInfo.systemUptime
         inFlightProxyDNS = inFlightProxyDNS.filter { now - $0.value.sentAt < 4.0 }
         let expiredHosts = pendingProxyDNAT.compactMap { (k, v) in (v.first.map { now - $0.queuedAt >= 4.0 } ?? true) ? k : nil }
-        for h in expiredHosts { pendingProxyDNAT.removeValue(forKey: h) }
+        for h in expiredHosts {
+            if let dropped = pendingProxyDNAT.removeValue(forKey: h) {
+                sendRSTsForDroppedPendingDNATLocked(dropped)
+            }
+        }
         let expiredHostsV6 = pendingProxyDNATv6.compactMap { (k, v) in (v.first.map { now - $0.queuedAt >= 4.0 } ?? true) ? k : nil }
-        for h in expiredHostsV6 { pendingProxyDNATv6.removeValue(forKey: h) }
+        for h in expiredHostsV6 {
+            if let dropped = pendingProxyDNATv6.removeValue(forKey: h) {
+                sendRSTsForDroppedPendingDNATv6Locked(dropped)
+            }
+        }
     }
 
-    func enqueueInTunnelProxyDNSLocked(qname: String, handle: OpaquePointer, outgoing: inout [Data]) {
+    func enqueueInTunnelProxyDNSLocked(qname: String, qtype: UInt16 = 1, handle: OpaquePointer, outgoing: inout [Data]) {
         let now = ProcessInfo.processInfo.systemUptime
-        let alreadyQuerying = inFlightProxyDNS.values.contains { $0.qname == qname && now - $0.sentAt < 1.0 }
+        let alreadyQuerying = inFlightProxyDNS.values.contains { $0.qname == qname && $0.qtype == qtype && now - $0.sentAt < 1.0 }
         guard !alreadyQuerying, let account = currentAccount,
-              let queryPkt = buildProxyDNSQueryPacket(qname: qname, srcIPString: account.ipv4) else { return }
+              let queryPkt = buildProxyDNSQueryPacket(qname: qname, qtype: qtype, srcIPString: account.ipv4) else { return }
         let cap = scratchOut.count
         let res = queryPkt.pkt.withUnsafeBytes { srcBuf -> DSVPNL3Result in
             guard let base = srcBuf.bindMemory(to: UInt8.self).baseAddress else { return DSVPNL3Result(action: DSVPN_L3_ERR, len: 0) }
@@ -661,7 +776,7 @@ extension NativeL3Tunnel {
         }
         if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
             outgoing.append(Data(scratchOut.prefix(res.len)))
-            inFlightProxyDNS[queryPkt.txID] = (qname: qname, srcPort: queryPkt.srcPort, sentAt: now)
+            inFlightProxyDNS[queryPkt.txID] = (qname: qname, qtype: qtype, srcPort: queryPkt.srcPort, sentAt: now)
         }
     }
 
@@ -671,6 +786,8 @@ extension NativeL3Tunnel {
         proxyDNSCache[qname] = (realIP, now + 120)
         if let queued = pendingProxyDNAT.removeValue(forKey: qname) {
             let cap = scratchOut.count
+            var flushedBytes: UInt64 = 0
+            var flushedCount: UInt64 = 0
             for item in queued {
                 guard let rewritten = rewriteAndTrackProxyDNATLocked(
                     packet: item.packet, proto: item.proto,
@@ -685,6 +802,16 @@ extension NativeL3Tunnel {
                 }
                 if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
                     toNetwork.append(Data(scratchOut.prefix(res.len)))
+                    flushedBytes &+= UInt64(rewritten.count)
+                    flushedCount &+= 1
+                }
+            }
+            if flushedCount > 0 {
+                statsLock.withLock {
+                    $0.tx &+= flushedBytes
+                    $0.pIn &+= flushedCount
+                    $0.tunTxPkts &+= flushedCount
+                    $0.lastTx = now
                 }
             }
         }
@@ -727,25 +854,12 @@ extension NativeL3Tunnel {
         directDNSCache.removeAll(keepingCapacity: true)
         sniCheckedFlows.removeAll(keepingCapacity: true)
         sniCheckedOrder.removeAll(keepingCapacity: true)
+        sniReassemblyTCP.removeAll(keepingCapacity: true)
+        sniReassemblyQUIC.removeAll(keepingCapacity: true)
         resetPhase2StateLocked()
     }
 
-    private func buildDNSAQueryPayload(qname: String, txID: UInt16) -> Data? {
-        var dns = Data([
-            UInt8(txID >> 8), UInt8(txID & 0xFF),
-            0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-        ])
-        for label in qname.split(separator: ".") {
-            let utf8 = label.utf8
-            guard utf8.count <= 63 else { return nil }
-            dns.append(UInt8(utf8.count))
-            dns.append(contentsOf: utf8)
-        }
-        dns.append(contentsOf: [0x00, 0x00, 0x01, 0x00, 0x01]) // QTYPE=A, QCLASS=IN
-        return dns
-    }
-
-    private func buildProxyDNSQueryPacket(qname: String, srcIPString: String) -> (pkt: Data, txID: UInt16, srcPort: UInt16)? {
+    private func buildProxyDNSQueryPacket(qname: String, qtype: UInt16 = 1, srcIPString: String) -> (pkt: Data, txID: UInt16, srcPort: UInt16)? {
         let octets = srcIPString.split(separator: ".").compactMap { UInt8($0) }
         guard octets.count == 4 else { return nil }
         nextProxyDNSTxID = nextProxyDNSTxID &+ 1; if nextProxyDNSTxID == 0 { nextProxyDNSTxID = 1 }
@@ -753,7 +867,7 @@ extension NativeL3Tunnel {
         let txID = nextProxyDNSTxID
         let srcPort = nextProxyDNSPort
 
-        guard let dns = buildDNSAQueryPayload(qname: qname, txID: txID) else { return nil }
+        guard let dns = buildDNSQueryPayload(qname: qname, qtype: qtype, txID: txID) else { return nil }
 
         let totalLen = 20 + 8 + dns.count
         var pkt = Data(repeating: 0, count: 28)

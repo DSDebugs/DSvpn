@@ -80,7 +80,7 @@ enum NodeExporter {
         [account.ipv4 + "/32"] + (family == .ipv6 ? [account.ipv6 + "/128"] : [])
     }
     private static func encode(_ text: String) -> String {
-        text.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"))!
+        text.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? text
     }
     private static func wireguardLink(_ node: WARPEndpoint, account: WARPAccount, family: IPAddressFamily, mtu: Int) -> String {
         var fields = [("publickey", account.peerPublicKey), ("address", addresses(account: account, family: family).joined(separator: ",")),
@@ -95,7 +95,7 @@ enum NodeExporter {
         let prefix = String(repeating: " ", count: indent)
         if let object = value as? [String: Any] {
             return try object.keys.sorted().flatMap { key -> [String] in
-                let child = object[key]!
+                guard let child = object[key] else { return [] }
                 if let map = child as? [String: Any], !map.isEmpty { return [prefix + key + ":"] + (try yaml(map, indent: indent + 2)) }
                 if let list = child as? [Any], !list.isEmpty { return [prefix + key + ":"] + (try yaml(list, indent: indent + 2)) }
                 return [prefix + key + ": " + (try scalar(child))]

@@ -37,26 +37,39 @@ struct SettingsBentoBackground: View {
     }
 }
 
+struct SettingsBentoCardBorder: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous)
+            .strokeBorder(
+                LinearGradient(
+                    colors: isDark
+                        ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
+                        : [Color.black.opacity(0.06), Color.black.opacity(0.04)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 1
+            )
+            .allowsHitTesting(false)
+    }
+}
+
 struct SettingsBentoCardSurface: View {
+    var showsBorder: Bool = true
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
     var body: some View {
         RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous)
             .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
-            .overlay(
-                RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: isDark
-                                ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
-                                : [Color.black.opacity(0.06), Color.black.opacity(0.04)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-            )
+            .overlay {
+                if showsBorder {
+                    SettingsBentoCardBorder()
+                }
+            }
             .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.05), radius: 12, y: 4)
     }
 }
@@ -149,7 +162,9 @@ struct SettingsBentoSection<Content: View>: View {
             VStack(spacing: 0) {
                 content()
             }
-            .background(SettingsBentoCardSurface())
+            .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
+            .overlay(SettingsBentoCardBorder())
+            .background(SettingsBentoCardSurface(showsBorder: false))
 
             if let footer, !footer.isEmpty {
                 Text(footer)

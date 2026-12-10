@@ -104,7 +104,6 @@ extension VPNModel {
                     if runtimeState?.settings.protocolKey == settings.protocolKey { stopUnverifiedConnection() }
                     do {
                         try previousSettings.save(); settings = previousSettings
-                        UserDefaults.standard.set(previousSettings.tunnelProtocol.rawValue, forKey: "selectedProtocol")
                     } catch { Diagnostics.record("switch preference rollback failed: \(error.localizedDescription)", process: "app") }
                 }
                 fail(error)
@@ -390,6 +389,10 @@ extension VPNModel {
 
 
     func connect() async {
+        settingsDebounceTask?.cancel()
+        settingsDebounceTask = nil
+        secondaryProtocolTask?.cancel()
+        secondaryProtocolTask = nil
         if scanning, cacheIsFresh {
             let task = preparationTask
             task?.cancel()

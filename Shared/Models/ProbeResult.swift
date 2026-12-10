@@ -123,7 +123,7 @@ struct ProbeResult: Codable, Equatable, Sendable {
     }
     static func fastest(_ results: [ProbeResult]) -> WARPEndpoint? {
         results.filter { $0.median != nil }.min {
-            if $0.median != $1.median { return $0.median! < $1.median! }
+            if $0.median != $1.median { return ($0.median ?? .max) < ($1.median ?? .max) }
             return isBetter($0, $1)
         }?.endpoint
     }

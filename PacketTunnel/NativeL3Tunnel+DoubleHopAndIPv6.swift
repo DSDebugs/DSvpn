@@ -26,6 +26,7 @@ extension NativeL3Tunnel {
 
     func pumpInTunnelStackLocked(handle: OpaquePointer, outgoing: inout [Data]) {
         guard let stack = inTunnelStack else { return }
+        ensureL4ScratchLocked()
         let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
         let now = ProcessInfo.processInfo.systemUptime
         _ = dsvpn_l4_poll(stack, nowMs)
@@ -51,7 +52,14 @@ extension NativeL3Tunnel {
                 if n > 0 {
                     let chunk = Data(l4Scratch.prefix(n))
                     if let rawConn = session.acceptedRaw {
-                        rawConn.send(content: chunk, completion: .contentProcessed { _ in })
+                        rawConn.send(content: chunk, completion: .contentProcessed { [weak self, weak session] err in
+                            guard err != nil, let self, let session, !session.closed else { return }
+                            self.queue.async {
+                                if self.inTunnelDoTSession === session {
+                                    self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                                }
+                            }
+                        })
                     } else if session.pendingFromTunnel.count < 131_072 {
                         session.pendingFromTunnel.append(chunk)
                     }
@@ -101,27 +109,38 @@ extension NativeL3Tunnel {
         host: String?,
         targetIPv6: Data,
         targetPort: UInt16,
-        packet: Data
+        packet: Data,
+        localReplies: inout [Data],
+        localProtocols: inout [NSNumber]
     ) {
-        guard let stack = l4Stack, packet.count >= 60, targetIPv6.count == 16 else { return }
+        guard running, let provider, let stack = l4Stack, packet.count >= 60, targetIPv6.count == 16 else { return }
         let srcV6 = Data(packet[8..<24])
         let srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
         let dstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
         let tupleKey = "v6:\(srcV6.base64EncodedString()):\(srcPort):\(targetIPv6.base64EncodedString()):\(dstPort)"
+        let now = ProcessInfo.processInfo.systemUptime
 
         if let existingID = directTCPTuples[tupleKey], let flow = directTCPFlows[existingID] {
-            flow.lastActive = ProcessInfo.processInfo.systemUptime
-            _ = packet.withUnsafeBytes { buf in
-                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
+            flow.lastActive = now
+            let rc = packet.withUnsafeBytes { buf -> Int32 in
+                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 return dsvpn_l4_ingest_packet(stack, base, buf.count)
+            }
+            if rc != 0 {
+                closeDirectTCPFlowLocked(flowID: existingID, abort: true)
             }
             return
         }
 
         let flags = packet[53]
-        guard (flags & 0x02) != 0 && (flags & 0x10) == 0 else { return }
-        guard let targetHost = host, !targetHost.isEmpty,
-              let nwPort = NWEndpoint.Port(rawValue: targetPort) else { return }
+        guard (flags & 0x02) != 0 && (flags & 0x10) == 0 else {
+            if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: packet) {
+                localReplies.append(rst)
+                localProtocols.append(Self.protoV6)
+            }
+            return
+        }
+        guard let host, !host.isEmpty else { return }
         while directTCPFlows.count >= Self.maxDirectTCPFlows,
               let oldest = directTCPFlows.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
             closeDirectTCPFlowLocked(flowID: oldest, abort: true)
@@ -131,36 +150,37 @@ extension NativeL3Tunnel {
             guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return dsvpn_l4_open_tcp_v6(stack, base, dstPort)
         }
-        guard flowID != 0 else { return }
+        guard flowID != 0 else {
+            if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: packet) {
+                localReplies.append(rst)
+                localProtocols.append(Self.protoV6)
+            }
+            return
+        }
 
-        let params = NWParameters.tcp
-        params.prohibitedInterfaceTypes = [.other]
-        let conn = NWConnection(host: NWEndpoint.Host(targetHost), port: nwPort, using: params)
-        let flow = DirectTCPFlow(flowID: flowID, tupleKey: tupleKey, transport: .nwConn(conn), now: ProcessInfo.processInfo.systemUptime)
+        // Use NEPacketTunnelProvider.createTCPConnection so iOS resolves `targetHost` via the physical
+        // interface DNS instead of hitting utun FakeIP (eliminating NWConnection FakeIP self-loop).
+        let targetHost: String
+        if let cached = directDNSCache[host], cached.expiresAt > now {
+            targetHost = cached.ip
+        } else {
+            targetHost = host
+        }
+        let conn = provider.createTCPConnection(to: NWHostEndpoint(hostname: targetHost, port: "\(targetPort)"), enableTLS: false, tlsParameters: nil, delegate: nil)
+        let flow = DirectTCPFlow(flowID: flowID, tupleKey: tupleKey, connection: conn, now: now)
         directTCPFlows[flowID] = flow
         directTCPTuples[tupleKey] = flowID
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            self.queue.async {
-                guard let f = self.directTCPFlows[flowID] else { return }
-                switch state {
-                case .ready:
-                    f.isRemoteReady = true
-                    self.startDirectTCPReadLocked(flow: f)
-                    self.pollL4AndPumpLocked()
-                case .failed, .cancelled:
-                    self.closeDirectTCPFlowLocked(flowID: flowID, abort: true)
-                default:
-                    break
-                }
-            }
-        }
-        conn.start(queue: queue)
-        _ = packet.withUnsafeBytes { buf in
-            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
+        let rc = packet.withUnsafeBytes { buf -> Int32 in
+            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
             return dsvpn_l4_ingest_packet(stack, base, buf.count)
         }
+        if rc != 0 {
+            closeDirectTCPFlowLocked(flowID: flowID, abort: true)
+            return
+        }
+        _ = dsvpn_l4_poll(stack, Int64(now * 1000))
+        startDirectTCPReadLocked(flow: flow)
     }
 
     func resolveOrQueueProxyFakeIPv6Locked(
@@ -181,12 +201,21 @@ extension NativeL3Tunnel {
         var list = pendingProxyDNATv6[qname] ?? []
         if list.count < 16 {
             list.append(PendingDNATv6Packet(packet: packet, proto: proto, srcPort: srcPort, dstPort: dstPort, fakeIPv6: fakeIPv6, queuedAt: now))
-            if pendingProxyDNATv6.count >= 64 { pendingProxyDNATv6.removeAll(keepingCapacity: true) }
+            if pendingProxyDNATv6[qname] == nil && pendingProxyDNATv6.count >= 64,
+               let oldest = pendingProxyDNATv6.min(by: { ($0.value.first?.queuedAt ?? 0) < ($1.value.first?.queuedAt ?? 0) })?.key,
+               let dropped = pendingProxyDNATv6.removeValue(forKey: oldest) {
+                sendRSTsForDroppedPendingDNATv6Locked(dropped)
+            }
             pendingProxyDNATv6[qname] = list
         }
 
-        // Use in-tunnel DoT directly to avoid URLSession utun deadlock.
-        _ = startInTunnelDoTQueryLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing)
+        if privacyMode != .off {
+            if startInTunnelDoTQueryLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing) {
+                return nil
+            }
+            if privacyMode == .strict { return nil }
+        }
+        enqueueInTunnelProxyDNSLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing)
         return nil
     }
 
@@ -217,6 +246,26 @@ extension NativeL3Tunnel {
     func applyReverseProxyDNATv6Locked(_ packet: inout Data) {
         guard !proxyRevDNATv6.isEmpty, packet.count >= 44, (packet[0] >> 4) == 6 else { return }
         let proto = packet[6]
+        if proto == 58 {
+            // ICMPv6 Type 2 (Packet Too Big / PMTUD): rewrite embedded dst IPv6 back to FakeIPv6
+            guard packet.count >= 96, packet[40] == 2, (packet[48] >> 4) == 6 else { return }
+            let innerProto = packet[54]
+            guard innerProto == 6 || innerProto == 17 else { return }
+            let remoteV6 = Data(packet[72..<88])
+            let clientPort = (UInt16(packet[88]) << 8) | UInt16(packet[89])
+            let remotePort = (UInt16(packet[90]) << 8) | UInt16(packet[91])
+            let revKey = ReverseDNATv6Key(proto: innerProto, clientPort: clientPort, remoteIPv6: remoteV6, remotePort: remotePort)
+            guard let entry = proxyRevDNATv6[revKey] else { return }
+            let fakeV6 = entry.fakeIPv6
+            _ = packet.withUnsafeMutableBytes { buf in
+                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
+                return fakeV6.withUnsafeBytes { fBuf in
+                    guard let fBase = fBuf.bindMemory(to: UInt8.self).baseAddress else { return Int32(-1) }
+                    return dsvpn_l4_rewrite_icmp_v6_pmtud(base, buf.count, fBase)
+                }
+            }
+            return
+        }
         guard proto == 6 || proto == 17 else { return }
         let srcV6 = Data(packet[8..<24])
         let srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
@@ -258,6 +307,8 @@ extension NativeL3Tunnel {
         proxyDNSv6Cache[qname] = (realIPv6, now + 120)
         if let queued = pendingProxyDNATv6.removeValue(forKey: qname) {
             let cap = scratchOut.count
+            var flushedBytes: UInt64 = 0
+            var flushedCount: UInt64 = 0
             for item in queued {
                 guard let rewritten = rewriteAndTrackProxyDNATv6Locked(
                     packet: item.packet, proto: item.proto,
@@ -272,6 +323,16 @@ extension NativeL3Tunnel {
                 }
                 if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
                     toNetwork.append(Data(scratchOut.prefix(res.len)))
+                    flushedBytes &+= UInt64(rewritten.count)
+                    flushedCount &+= 1
+                }
+            }
+            if flushedCount > 0 {
+                statsLock.withLock {
+                    $0.tx &+= flushedBytes
+                    $0.pIn &+= flushedCount
+                    $0.tunTxPkts &+= flushedCount
+                    $0.lastTx = now
                 }
             }
         }

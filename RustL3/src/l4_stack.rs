@@ -11,10 +11,12 @@ const MAX_TCP_FLOWS: usize = 96;
 const TCP_BUF_SIZE: usize = 64 * 1024;
 const TCP_BUF_SIZE_LOW_MEM: usize = 16 * 1024;
 const MAX_TX_QUEUE: usize = 1024;
+const MAX_BUF_POOL: usize = 64;
 
 struct TunDevice {
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
+    free_pool: Vec<Vec<u8>>,
     mtu: usize,
 }
 
@@ -23,7 +25,27 @@ impl TunDevice {
         Self {
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
+            free_pool: Vec::with_capacity(MAX_BUF_POOL),
             mtu,
+        }
+    }
+
+    #[inline]
+    fn alloc_copy(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .free_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(data.len().max(1500)));
+        buf.clear();
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    #[inline]
+    fn recycle(&mut self, mut buf: Vec<u8>) {
+        if self.free_pool.len() < MAX_BUF_POOL && buf.capacity() <= 4096 {
+            buf.clear();
+            self.free_pool.push(buf);
         }
     }
 }
@@ -41,6 +63,7 @@ impl RxToken for TunRxToken {
 
 struct TunTxToken<'a> {
     tx_queue: &'a mut VecDeque<Vec<u8>>,
+    free_pool: &'a mut Vec<Vec<u8>>,
 }
 
 impl<'a> TxToken for TunTxToken<'a> {
@@ -48,10 +71,18 @@ impl<'a> TxToken for TunTxToken<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = self
+            .free_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(len.max(1500)));
+        buf.clear();
+        buf.resize(len, 0);
         let res = f(&mut buf);
         if self.tx_queue.len() < MAX_TX_QUEUE {
             self.tx_queue.push_back(buf);
+        } else if self.free_pool.len() < MAX_BUF_POOL && buf.capacity() <= 4096 {
+            buf.clear();
+            self.free_pool.push(buf);
         }
         res
     }
@@ -67,6 +98,7 @@ impl Device for TunDevice {
             TunRxToken(pkt),
             TunTxToken {
                 tx_queue: &mut self.tx_queue,
+                free_pool: &mut self.free_pool,
             },
         ))
     }
@@ -77,6 +109,7 @@ impl Device for TunDevice {
         }
         Some(TunTxToken {
             tx_queue: &mut self.tx_queue,
+            free_pool: &mut self.free_pool,
         })
     }
 
@@ -250,7 +283,8 @@ pub unsafe extern "C" fn dsvpn_l4_ingest_packet(
     if st.device.rx_queue.len() >= MAX_TX_QUEUE {
         return -1;
     }
-    st.device.rx_queue.push_back(slice.to_vec());
+    let buf = st.device.alloc_copy(slice);
+    st.device.rx_queue.push_back(buf);
     0
 }
 
@@ -287,8 +321,50 @@ pub unsafe extern "C" fn dsvpn_l4_pop_packet(
         return 0;
     };
     let out = slice::from_raw_parts_mut(dst, dst_cap);
-    out[..pkt.len()].copy_from_slice(&pkt);
-    pkt.len() as isize
+    let len = pkt.len();
+    out[..len].copy_from_slice(&pkt);
+    st.device.recycle(pkt);
+    len as isize
+}
+
+/// Pops multiple queued TX packets into a flat `[u16_le len][payload...]` batch buffer in a single FFI call.
+/// Returns total bytes written (>= 0), or -1 on invalid args. Sets `*out_count` to packets popped.
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_l4_pop_batch(
+    stack: *mut DSVPNL4Stack,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_count: *mut usize,
+) -> isize {
+    if stack.is_null() || dst.is_null() || out_count.is_null() || dst_cap < 2 {
+        return -1;
+    }
+    let st = &mut *stack;
+    let out = slice::from_raw_parts_mut(dst, dst_cap);
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    while let Some(front) = st.device.tx_queue.front() {
+        let len = front.len();
+        if len > u16::MAX as usize {
+            if let Some(bad) = st.device.tx_queue.pop_front() {
+                st.device.recycle(bad);
+            }
+            continue;
+        }
+        if pos + 2 + len > dst_cap {
+            break;
+        }
+        let Some(pkt) = st.device.tx_queue.pop_front() else {
+            break;
+        };
+        out[pos..pos + 2].copy_from_slice(&(len as u16).to_le_bytes());
+        out[pos + 2..pos + 2 + len].copy_from_slice(&pkt);
+        pos += 2 + len;
+        count += 1;
+        st.device.recycle(pkt);
+    }
+    *out_count = count;
+    pos as isize
 }
 
 /// Returns >0 bytes read, 0 if no data ready yet, -2 if peer sent FIN (EOF), -1 on invalid flow.
@@ -461,19 +537,30 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
         }
     }
 
-    // Pass 2: if still above target budget, abort oldest flows (smallest flow_id).
+    // Pass 2: if still above target budget, abort oldest flows (smallest flow_id) and poll once to emit RSTs.
     if st.flows.len() > max_flows_keep {
         let mut ids: Vec<u64> = st.flows.keys().copied().collect();
         ids.sort_unstable();
         let excess = st.flows.len() - max_flows_keep;
+        let mut aborted_handles: Vec<SocketHandle> = Vec::with_capacity(excess);
         for fid in ids.into_iter().take(excess) {
             if let Some(handle) = st.flows.remove(&fid) {
                 {
                     let sock = st.sockets.get_mut::<tcp::Socket>(handle);
                     sock.abort();
                 }
-                st.sockets.remove(handle);
+                aborted_handles.push(handle);
                 reclaimed += 1;
+            }
+        }
+        if !aborted_handles.is_empty() {
+            let _ = st.iface.poll(
+                Instant::from_millis(st.last_poll_ms),
+                &mut st.device,
+                &mut st.sockets,
+            );
+            for handle in aborted_handles {
+                st.sockets.remove(handle);
             }
         }
     }
@@ -487,6 +574,8 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
         st.device.rx_queue.truncate(64);
         st.device.rx_queue.shrink_to_fit();
     }
+    st.device.free_pool.clear();
+    st.device.free_pool.shrink_to_fit();
     reclaimed
 }
 

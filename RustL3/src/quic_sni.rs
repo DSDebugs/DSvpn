@@ -54,8 +54,7 @@ fn hkdf_expand_label(prk: &Hkdf<Sha256>, label: &[u8], out: &mut [u8]) -> Option
     prk.expand(&info[..=idx], out).ok()
 }
 
-/// Extracts the SNI hostname from a QUIC v1/v2 Initial UDP datagram payload.
-pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
+fn decrypt_quic_initial_plaintext(udp_payload: &[u8]) -> Option<Vec<u8>> {
     if udp_payload.len() < 64 || udp_payload.len() > 4096 {
         return None;
     }
@@ -170,9 +169,11 @@ pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
         )
         .ok()?;
 
-    // Extract & reassemble CRYPTO frames (frame type 0x06)
-    let mut crypto_buf = [0u8; 4096];
-    let mut crypto_max = 0usize;
+    Some(plaintext)
+}
+
+fn extract_crypto_frames_into(plaintext: &[u8], crypto_buf: &mut [u8], crypto_max: &mut usize) -> bool {
+    let mut wrote_any = false;
     let mut fp = 0usize;
     while fp < plaintext.len() {
         let ftype = plaintext[fp];
@@ -180,9 +181,12 @@ pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
         match ftype {
             0x00 | 0x01 => continue, // PADDING / PING
             0x06 => {
-                // CRYPTO frame: offset + length + data
-                let offset = read_varint(&plaintext, &mut fp)? as usize;
-                let len = read_varint(&plaintext, &mut fp)? as usize;
+                let Some(offset) = read_varint(plaintext, &mut fp).map(|v| v as usize) else {
+                    break;
+                };
+                let Some(len) = read_varint(plaintext, &mut fp).map(|v| v as usize) else {
+                    break;
+                };
                 if fp + len > plaintext.len() {
                     break;
                 }
@@ -190,37 +194,75 @@ pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
                     let copy_len = len.min(crypto_buf.len() - offset);
                     crypto_buf[offset..offset + copy_len]
                         .copy_from_slice(&plaintext[fp..fp + copy_len]);
-                    crypto_max = crypto_max.max(offset + copy_len);
+                    *crypto_max = (*crypto_max).max(offset + copy_len);
+                    wrote_any = true;
                 }
                 fp += len;
             }
             0x02 | 0x03 => {
-                // ACK frame: skip largest_ack, delay, range_count, first_range, + ranges
-                let _ = read_varint(&plaintext, &mut fp)?;
-                let _ = read_varint(&plaintext, &mut fp)?;
-                let range_count = read_varint(&plaintext, &mut fp)?;
-                let _ = read_varint(&plaintext, &mut fp)?;
+                if read_varint(plaintext, &mut fp).is_none()
+                    || read_varint(plaintext, &mut fp).is_none()
+                {
+                    break;
+                }
+                let Some(range_count) = read_varint(plaintext, &mut fp) else {
+                    break;
+                };
+                if read_varint(plaintext, &mut fp).is_none() {
+                    break;
+                }
                 for _ in 0..range_count {
                     if fp >= plaintext.len() {
                         break;
                     }
-                    let _ = read_varint(&plaintext, &mut fp)?;
-                    let _ = read_varint(&plaintext, &mut fp)?;
+                    if read_varint(plaintext, &mut fp).is_none()
+                        || read_varint(plaintext, &mut fp).is_none()
+                    {
+                        break;
+                    }
                 }
                 if ftype == 0x03 {
-                    let _ = read_varint(&plaintext, &mut fp)?;
-                    let _ = read_varint(&plaintext, &mut fp)?;
-                    let _ = read_varint(&plaintext, &mut fp)?;
+                    if read_varint(plaintext, &mut fp).is_none()
+                        || read_varint(plaintext, &mut fp).is_none()
+                        || read_varint(plaintext, &mut fp).is_none()
+                    {
+                        break;
+                    }
                 }
             }
             _ => break,
         }
     }
+    wrote_any
+}
 
-    if crypto_max < 40 {
-        return None;
+/// Decrypts a QUIC v1/v2 Initial packet, merges its CRYPTO frames into `crypto_buf`, and attempts SNI extraction.
+/// Returns `Ok(Some(sni))` if SNI extracted, `Ok(None)` if valid QUIC Initial CRYPTO was merged (awaiting next fragment),
+/// or `Err(())` if not a valid QUIC Initial packet.
+pub fn reassemble_quic_initial_sni(
+    udp_payload: &[u8],
+    crypto_buf: &mut [u8],
+    crypto_max: &mut usize,
+) -> Result<Option<String>, ()> {
+    let Some(plaintext) = decrypt_quic_initial_plaintext(udp_payload) else {
+        return Err(());
+    };
+    if !extract_crypto_frames_into(&plaintext, crypto_buf, crypto_max) {
+        return Err(());
     }
-    crate::sni::sniff_tls_handshake_sni(&crypto_buf[..crypto_max]).map(|s| s.to_string())
+    if *crypto_max < 40 {
+        return Ok(None);
+    }
+    Ok(crate::sni::sniff_tls_handshake_sni(&crypto_buf[..*crypto_max]).map(|s| s.to_string()))
+}
+
+/// Extracts the SNI hostname from a single QUIC v1/v2 Initial UDP datagram payload.
+pub fn sniff_quic_initial_sni(udp_payload: &[u8]) -> Option<String> {
+    let mut crypto_buf = [0u8; 4096];
+    let mut crypto_max = 0usize;
+    reassemble_quic_initial_sni(udp_payload, &mut crypto_buf, &mut crypto_max)
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]

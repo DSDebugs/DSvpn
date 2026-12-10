@@ -17,6 +17,7 @@ actor AppProbeCore {
 
 enum EndpointProbe {
     struct BudgetReached: Error {}
+    static let confirmDelay: TimeInterval = 0.5
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     static func run(journal: OptimizationJournal, account: WARPAccount, settings: UserSettings,
@@ -30,7 +31,8 @@ enum EndpointProbe {
         let deadline = now + Double(tier.budgetSeconds)
         var state = await journal.snapshot()
         let targetCount = tier.desiredResults
-        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) engine=rust-pure", process: "probe")
+        let maxWorkers = min(8, max(4, tier.workers))
+        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) workers=\(maxWorkers) engine=rust-pure", process: "probe")
         var waves = 0
         while state.completed.count < targetCount {
             try Task.checkCancellation()
@@ -60,20 +62,50 @@ enum EndpointProbe {
                     try await journal.advance(waveSize: nodes.count, passed: passed)
                     waves += 1
                 } else {
-                    let needed = max(1, targetCount - state.completed.count)
-                    let batchSize = min(6, max(needed * 2, 4), state.pending.count)
-                    let batch = Array(state.pending.prefix(batchSize))
-                    let baseCount = state.completed.count
-                    try await withRustBridges(batch, account: account) { bridges in
-                        try await withThrowingTaskGroup(of: Bool.self) { group in
-                            for (offset, endpoint) in batch.enumerated() {
-                                let (bridge, port) = bridges[offset]
-                                group.addTask {
-                                    try await retest(endpoint, bridge: bridge, port: port, settings: settings, deadline: deadline, count: baseCount + offset,
-                                        targetCount: targetCount, journal: journal, progress: progress)
+                    // Sliding-window concurrent pool: each slot launches and tears down its own Rust bridge independently,
+                    // refilling immediately on completion and cancelling remaining slow tasks as soon as targetCount is met.
+                    var queue = state.pending
+                    var completedCount = state.completed.count
+                    var launchedOffset = 0
+                    try await withThrowingTaskGroup(of: Bool.self) { group in
+                        func enqueueNext() {
+                            guard !queue.isEmpty, completedCount < targetCount, now < deadline else { return }
+                            let endpoint = queue.removeFirst()
+                            let slotIndex = completedCount + launchedOffset
+                            launchedOffset += 1
+                            group.addTask {
+                                let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account)
+                                defer { bridge.close() }
+                                let session = NodeQualityProbeSession(port: port)
+                                defer { session.close() }
+                                return try await retest(
+                                    endpoint,
+                                    bridge: bridge,
+                                    session: session,
+                                    settings: settings,
+                                    deadline: deadline,
+                                    count: min(slotIndex, targetCount),
+                                    targetCount: targetCount,
+                                    journal: journal,
+                                    progress: progress
+                                )
+                            }
+                        }
+
+                        let initialSlots = min(maxWorkers, queue.count)
+                        for _ in 0..<initialSlots {
+                            enqueueNext()
+                        }
+
+                        while let passed = try await group.next() {
+                            if passed {
+                                completedCount += 1
+                                if completedCount >= targetCount {
+                                    group.cancelAll()
+                                    break
                                 }
                             }
-                            for try await _ in group {}
+                            enqueueNext()
                         }
                     }
                 }
@@ -90,7 +122,7 @@ enum EndpointProbe {
         return state.completed
     }
 
-    private static func retest(_ endpoint: WARPEndpoint, bridge: RustWARPProbeBridge, port: UInt16, settings: UserSettings, deadline: TimeInterval, count: Int,
+    private static func retest(_ endpoint: WARPEndpoint, bridge: RustWARPProbeBridge, session: NodeQualityProbeSession, settings: UserSettings, deadline: TimeInterval, count: Int,
         targetCount: Int, journal: OptimizationJournal,
         progress: @Sendable (PreparationUpdate) async -> Void) async throws -> Bool {
         let tier = settings.strength
@@ -102,7 +134,7 @@ enum EndpointProbe {
                 title: "验证 WARP 出口",
                 detail: "\(endpoint.address) · \(count)/\(targetCount)",
                 substep: round, substepTotal: tier.minimumRounds, substepLabel: "出口验证")))
-            let outcome = try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
+            let outcome = try await session.runWithLocation(timeout: timeout)
             if let loc = outcome.location { observedLocation.set(loc) }
             return outcome.latencyMS
         }
@@ -136,36 +168,26 @@ enum EndpointProbe {
             try Task.checkCancellation()
             let wave = Array(nodes.dropFirst(offset).prefix(workers))
             await started(wave)
-            try await withRustBridges(wave, account: account) { bridges in
-                try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
-                    for (endpoint, (_, port)) in zip(wave, bridges) {
-                        group.addTask {
-                            var outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
-                            if outcome == nil {
-                                try Task.checkCancellation()
-                                try? await Task.sleep(nanoseconds: 150_000_000)
-                                outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
-                            }
+            try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
+                for endpoint in wave {
+                    group.addTask {
+                        let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account)
+                        defer { bridge.close() }
+                        let session = NodeQualityProbeSession(port: port)
+                        defer { session.close() }
+                        var outcome = try? await session.runWithLocation(timeout: Double(settings.probeTimeout))
+                        if outcome == nil {
                             try Task.checkCancellation()
-                            return (endpoint, outcome.map { Int($0.latencyMS) } ?? -1, outcome?.location)
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            outcome = try? await session.runWithLocation(timeout: Double(settings.probeTimeout))
                         }
+                        try Task.checkCancellation()
+                        return (endpoint, outcome.map { Int($0.latencyMS) } ?? -1, outcome?.location)
                     }
-                    for try await (endpoint, delay, location) in group { try await measured(endpoint, delay, location) }
                 }
+                for try await (endpoint, delay, location) in group { try await measured(endpoint, delay, location) }
             }
         }
-    }
-
-    private static func withRustBridges<T>(_ nodes: [WARPEndpoint], account: WARPAccount,
-        body: ([(RustWARPProbeBridge, UInt16)]) async throws -> T) async throws -> T {
-        var pairs: [(RustWARPProbeBridge, UInt16)] = []
-        pairs.reserveCapacity(nodes.count)
-        defer { pairs.forEach { $0.0.close() } }
-        for node in nodes {
-            let pair = try await RustWARPProbeBridge.start(endpoint: node, account: account)
-            pairs.append(pair)
-        }
-        return try await body(pairs)
     }
 
     struct Handshake {
@@ -218,7 +240,7 @@ enum EndpointProbe {
             samples.append(value)
             if value > 0 {
                 successes += 1
-                if round == 1 { confirmAt = clock() + 2.0 }
+                if round == 1 { confirmAt = clock() + confirmDelay }
             }
             let left = rounds - round
             if successes + left < 2 { return nil }
@@ -228,7 +250,7 @@ enum EndpointProbe {
     }
 }
 
-private final class LockedBox<T>: @unchecked Sendable {
+final class LockedBox<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T
 
@@ -244,5 +266,11 @@ private final class LockedBox<T>: @unchecked Sendable {
         lock.lock()
         value = newValue
         lock.unlock()
+    }
+
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
     }
 }

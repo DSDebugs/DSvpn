@@ -1,12 +1,12 @@
 import Foundation
-import Network
 
 /// Lightweight foreground health & path-change watchdog that triggers seamless hot-switch failover.
 @MainActor
 final class TunnelWatchdog {
-    private var monitor: NWPathMonitor?
-    private let monitorQueue = DispatchQueue(label: "com.DSVPN.app.watchdog")
     private var healthTask: Task<Void, Never>?
+    private var transitionTask: Task<Void, Never>?
+    private var probeHandler: (@MainActor () async -> Bool)?
+    private var failoverHandler: (@MainActor () async -> Void)?
     private var lastInterfaceKey: String?
     private var startedAt: TimeInterval = 0
     private var consecutiveFailures = 0
@@ -21,42 +21,16 @@ final class TunnelWatchdog {
         running = true
         consecutiveFailures = 0
         startedAt = ProcessInfo.processInfo.systemUptime
-
-        let pathMonitor = NWPathMonitor()
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
-            let uniqueNames = Set(
-                path.availableInterfaces
-                    .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }
-                    .map(\.name)
-            )
-            let key = uniqueNames.sorted().joined(separator: ",")
-            Task { @MainActor [weak self] in
-                guard let self, self.running else { return }
-                let warmedUp = (ProcessInfo.processInfo.systemUptime - self.startedAt) >= 5
-                if warmedUp, let previous = self.lastInterfaceKey, previous != key, !key.isEmpty {
-                    Diagnostics.record("watchdog detected network transition \(previous) -> \(key)", process: "app")
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard self.running else { return }
-                    let ok = await probe()
-                    if !ok {
-                        await onFailoverNeeded()
-                    }
-                }
-                if !key.isEmpty {
-                    self.lastInterfaceKey = key
-                }
-            }
-        }
-        pathMonitor.start(queue: monitorQueue)
-        monitor = pathMonitor
+        probeHandler = probe
+        failoverHandler = onFailoverNeeded
 
         healthTask = Task { [weak self] in
             let intervalNS = UInt64(max(15, checkInterval) * 1_000_000_000)
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: intervalNS) } catch { break }
-                guard let self, self.running else { break }
+                guard let self, self.running, let probe = self.probeHandler, let failover = self.failoverHandler else { break }
                 let ok = await probe()
+                guard self.running, !Task.isCancelled else { break }
                 if ok {
                     self.consecutiveFailures = 0
                 } else {
@@ -64,9 +38,32 @@ final class TunnelWatchdog {
                     Diagnostics.record("watchdog probe failed (\(self.consecutiveFailures)/3)", process: "app")
                     if self.consecutiveFailures >= 3 {
                         self.consecutiveFailures = 0
-                        await onFailoverNeeded()
+                        await failover()
                     }
                 }
+            }
+        }
+    }
+
+    /// Consumes path updates from `VPNModel`'s single `NWPathMonitor`, cancelling any superseded transition task.
+    func handlePathUpdate(interfaceKey key: String) {
+        guard running, !key.isEmpty else { return }
+        let warmedUp = (ProcessInfo.processInfo.systemUptime - startedAt) >= 5
+        let previous = lastInterfaceKey
+        lastInterfaceKey = key
+
+        guard warmedUp, let previous, previous != key else { return }
+        Diagnostics.record("watchdog detected network transition \(previous) -> \(key)", process: "app")
+
+        transitionTask?.cancel()
+        transitionTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            guard let self, self.running, !Task.isCancelled,
+                  let probe = self.probeHandler, let failover = self.failoverHandler else { return }
+            let ok = await probe()
+            guard self.running, !Task.isCancelled else { return }
+            if !ok {
+                await failover()
             }
         }
     }
@@ -75,9 +72,11 @@ final class TunnelWatchdog {
         running = false
         consecutiveFailures = 0
         lastInterfaceKey = nil
+        probeHandler = nil
+        failoverHandler = nil
+        transitionTask?.cancel()
+        transitionTask = nil
         healthTask?.cancel()
         healthTask = nil
-        monitor?.cancel()
-        monitor = nil
     }
 }

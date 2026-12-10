@@ -19,7 +19,9 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         0x37, 0x37
     ]
 
+    private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
     private let queue = DispatchQueue(label: "com.dsvpn.rust.probe.bridge")
+    private var startContinuation: CheckedContinuation<UInt16, Error>?
     private var l3Handle: OpaquePointer?
     private var l4Stack: OpaquePointer?
     private var udpFD: Int32 = -1
@@ -48,14 +50,24 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         self.l4Stack = l4
         self.udpFD = udpFD
         self.warpLocalIP = warpLocalIP
+        self.queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
     }
 
     deinit {
-        close()
+        // Safe to tear down directly in deinit: no queue closure holds a strong reference to self,
+        // and avoiding queue.sync prevents re-entrant serial-queue deadlock crashes.
+        closeLocked()
+    }
+
+    private func onQueueSync<T>(_ work: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: Self.queueKey) == ObjectIdentifier(self) {
+            return work()
+        }
+        return queue.sync(execute: work)
     }
 
     var diagnosticSummary: String {
-        queue.sync {
+        onQueueSync {
             "hs=\(handshakeCompleted ? 1 : 0) retries=\(handshakeRetriesSent) tx=\(warpTxPackets) rx=\(warpRxPackets)"
         }
     }
@@ -94,71 +106,96 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
         let localIP = Self.parseIPv4(account.ipv4) ?? 0xAC10_0002
         let bridge = RustWARPProbeBridge(endpoint: endpoint, l3: l3, l4: l4, udpFD: fd, warpLocalIP: localIP)
-        let port = try await bridge.startListenerAndTunnel()
-        return (bridge, port)
+        do {
+            let port = try await bridge.startListenerAndTunnel()
+            return (bridge, port)
+        } catch {
+            bridge.close()
+            throw error
+        }
     }
 
     func close() {
-        queue.sync {
-            guard !closed else { return }
-            closed = true
-            pollTimer?.cancel(); pollTimer = nil
-            if let src = udpReadSource {
-                udpReadSource = nil
-                udpFD = -1
-                src.cancel()
-            } else if udpFD >= 0 {
-                Darwin.close(udpFD)
-                udpFD = -1
-            }
-            localConn?.cancel(); localConn = nil
-            listener?.cancel(); listener = nil
-            if let l4 = l4Stack { dsvpn_l4_free(l4); l4Stack = nil }
-            if let l3 = l3Handle { dsvpn_l3_free(l3); l3Handle = nil }
+        onQueueSync {
+            closeLocked()
         }
     }
 
+    private func closeLocked() {
+        guard !closed else { return }
+        closed = true
+        finishStartLocked(.failure(CancellationError()))
+        pollTimer?.cancel(); pollTimer = nil
+        if let src = udpReadSource {
+            udpReadSource = nil
+            udpFD = -1
+            src.cancel()
+        } else if udpFD >= 0 {
+            Darwin.close(udpFD)
+            udpFD = -1
+        }
+        localConn?.stateUpdateHandler = nil
+        localConn?.cancel(); localConn = nil
+        listener?.stateUpdateHandler = nil
+        listener?.newConnectionHandler = nil
+        listener?.cancel(); listener = nil
+        if let l4 = l4Stack { dsvpn_l4_free(l4); l4Stack = nil }
+        if let l3 = l3Handle { dsvpn_l3_free(l3); l3Handle = nil }
+    }
+
+    private func finishStartLocked(_ result: Result<UInt16, Error>) {
+        guard let cont = startContinuation else { return }
+        startContinuation = nil
+        cont.resume(with: result)
+    }
+
     private func startListenerAndTunnel() async throws -> UInt16 {
-        try await withCheckedThrowingContinuation { cont in
-            queue.async {
-                guard !self.closed else {
-                    cont.resume(throwing: CancellationError())
-                    return
-                }
-                do {
-                    let tcpParams = NWParameters.tcp
-                    tcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-                    let listener = try NWListener(using: tcpParams, on: .any)
-                    self.listener = listener
-                    var resumed = false
-                    listener.stateUpdateHandler = { [weak self] state in
-                        guard let self else { return }
-                        switch state {
-                        case .ready:
-                            if !resumed, let port = listener.port?.rawValue {
-                                resumed = true
-                                self.startUDPAndTimerLocked()
-                                self.initiateHandshakeLocked()
-                                cont.resume(returning: port)
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { cont in
+                queue.async { [weak self] in
+                    guard let self, !self.closed else {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    self.startContinuation = cont
+                    do {
+                        let tcpParams = NWParameters.tcp
+                        tcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+                        let listener = try NWListener(using: tcpParams, on: .any)
+                        self.listener = listener
+                        listener.stateUpdateHandler = { [weak self] state in
+                            guard let self else { return }
+                            switch state {
+                            case .ready:
+                                if !self.closed, let port = listener.port?.rawValue, port > 0 {
+                                    self.startUDPAndTimerLocked()
+                                    self.initiateHandshakeLocked()
+                                    self.finishStartLocked(.success(port))
+                                } else {
+                                    self.finishStartLocked(.failure(CancellationError()))
+                                }
+                            case .failed(let err):
+                                self.finishStartLocked(.failure(err))
+                            case .cancelled:
+                                self.finishStartLocked(.failure(CancellationError()))
+                            default:
+                                break
                             }
-                        case .failed(let err):
-                            if !resumed {
-                                resumed = true
-                                cont.resume(throwing: err)
-                            }
-                        default:
-                            break
                         }
+                        listener.newConnectionHandler = { [weak self] conn in
+                            self?.acceptLocalConnectionLocked(conn)
+                        }
+                        listener.start(queue: self.queue)
+                    } catch {
+                        self.finishStartLocked(.failure(error))
                     }
-                    listener.newConnectionHandler = { [weak self] conn in
-                        self?.acceptLocalConnectionLocked(conn)
-                    }
-                    listener.start(queue: self.queue)
-                } catch {
-                    cont.resume(throwing: error)
                 }
             }
-        }
+        }, onCancel: {
+            self.queue.async { [weak self] in
+                self?.closeLocked()
+            }
+        })
     }
 
     private func acceptLocalConnectionLocked(_ conn: NWConnection) {

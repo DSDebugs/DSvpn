@@ -184,9 +184,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     }
                 }
 
-                started = Date()
+                let startedAt = Date()
+                started = startedAt
                 var state = ActiveTunnelState(sessionID: (config["sessionID"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID(),
-                    startedAt: started!, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
+                    startedAt: startedAt, endpoint: endpoint, settings: preferences, automatic: config["automatic"] as? Bool ?? true)
                 state.tunOpenCount = tunOpenCount
                 state.routingRevision = policy.revision
                 try runtimeStore.save(state)

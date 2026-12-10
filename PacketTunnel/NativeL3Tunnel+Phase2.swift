@@ -54,6 +54,7 @@ extension NativeL3Tunnel {
         var inFlightByTxID: [UInt16: PendingQuery] = [:]
         var rxTLSBuf = Data()
         var lastActivity: TimeInterval
+        var handshakeTimer: DispatchSourceTimer?
         var closed = false
 
         init(localPort: UInt16, exitFlowID: UInt64, listener: NWListener, now: TimeInterval) {
@@ -63,9 +64,15 @@ extension NativeL3Tunnel {
             self.lastActivity = now
         }
 
+        func stopHandshakeTimer() {
+            handshakeTimer?.cancel()
+            handshakeTimer = nil
+        }
+
         func cancel() {
             closed = true
             isTLSReady = false
+            stopHandshakeTimer()
             tlsClient?.cancel(); tlsClient = nil
             acceptedRaw?.cancel(); acceptedRaw = nil
             listener.cancel()
@@ -175,15 +182,23 @@ extension NativeL3Tunnel {
         let sni = inTunnelDoTSNI
 
         listener.newConnectionHandler = { [weak self, weak session] rawConn in
-            guard let self, let session, !session.closed else { rawConn.cancel(); return }
+            guard let self, let session, !session.closed, session.acceptedRaw == nil else { rawConn.cancel(); return }
             session.acceptedRaw = rawConn
+            session.listener.cancel()
             rawConn.stateUpdateHandler = { [weak self, weak session] state in
                 guard let self, let session else { return }
                 if case .ready = state {
                     if !session.pendingFromTunnel.isEmpty {
                         let buffered = session.pendingFromTunnel
                         session.pendingFromTunnel.removeAll(keepingCapacity: true)
-                        rawConn.send(content: buffered, completion: .contentProcessed { _ in })
+                        rawConn.send(content: buffered, completion: .contentProcessed { [weak self, weak session] err in
+                            guard err != nil, let self, let session, !session.closed else { return }
+                            self.queue.async {
+                                if self.inTunnelDoTSession === session {
+                                    self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                                }
+                            }
+                        })
                     }
                     self.readRawFromDoTSessionLoopback(session: session, rawConn: rawConn)
                 }
@@ -209,6 +224,7 @@ extension NativeL3Tunnel {
                     switch tlsState {
                     case .ready:
                         session.isTLSReady = true
+                        session.stopHandshakeTimer()
                         session.lastActivity = ProcessInfo.processInfo.systemUptime
                         let queued = session.queuedQueries
                         session.queuedQueries.removeAll(keepingCapacity: true)
@@ -227,6 +243,22 @@ extension NativeL3Tunnel {
                 self.teardownPersistentDoTSessionLocked(fallbackPending: true)
             }
         }
+        // Short-lived 30ms handshake pump eliminates 250ms timer jitter during cold-start DoT TLS 1.3 handshake.
+        let hsTimer = DispatchSource.makeTimerSource(queue: queue)
+        hsTimer.schedule(deadline: .now() + .milliseconds(30), repeating: .milliseconds(30), leeway: .milliseconds(5))
+        hsTimer.setEventHandler { [weak self, weak session] in
+            guard let self, let session, !session.closed, !session.isTLSReady else {
+                session?.stopHandshakeTimer()
+                return
+            }
+            if let handle = self.handle, let udp = self.udpSession {
+                var toNet: [Data] = []
+                self.pumpInTunnelStackLocked(handle: handle, outgoing: &toNet)
+                if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
+            }
+        }
+        hsTimer.resume()
+        session.handshakeTimer = hsTimer
         listener.start(queue: queue)
         return session
     }
@@ -235,6 +267,10 @@ extension NativeL3Tunnel {
         rawConn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self, weak session] data, _, isComplete, error in
             guard let self, let session, !session.closed else { return }
             if let data, !data.isEmpty {
+                guard session.pendingToTunnel.count + data.count <= 131_072 else {
+                    self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                    return
+                }
                 session.pendingToTunnel.append(data)
                 if let handle = self.handle, let udp = self.udpSession {
                     var toNet: [Data] = []
@@ -285,14 +321,14 @@ extension NativeL3Tunnel {
             if pending.qtype == 1 {
                 if let realIP = Self.firstARecordIPv4(from: dnsPayload) {
                     completeProxyDNSResolutionLocked(qname: pending.qname, realIP: realIP, handle: handle, toNetwork: &toNetwork)
-                } else {
-                    pendingProxyDNAT.removeValue(forKey: pending.qname)
+                } else if let dropped = pendingProxyDNAT.removeValue(forKey: pending.qname) {
+                    sendRSTsForDroppedPendingDNATLocked(dropped)
                 }
             } else if pending.qtype == 28 {
                 if let realV6 = Self.firstAAAARecordIPv6(from: dnsPayload) {
                     completeProxyDNSv6ResolutionLocked(qname: pending.qname, realIPv6: realV6, handle: handle, toNetwork: &toNetwork)
-                } else {
-                    pendingProxyDNATv6.removeValue(forKey: pending.qname)
+                } else if let dropped = pendingProxyDNATv6.removeValue(forKey: pending.qname) {
+                    sendRSTsForDroppedPendingDNATv6Locked(dropped)
                 }
             }
         }
@@ -314,11 +350,17 @@ extension NativeL3Tunnel {
         var toNet: [Data] = []
         for q in orphaned {
             if privacyMode != .strict, q.qtype == 1, pendingProxyDNAT[q.qname] != nil {
-                enqueueInTunnelProxyDNSLocked(qname: q.qname, handle: handle, outgoing: &toNet)
+                enqueueInTunnelProxyDNSLocked(qname: q.qname, qtype: 1, handle: handle, outgoing: &toNet)
+            } else if privacyMode != .strict, q.qtype == 28, pendingProxyDNATv6[q.qname] != nil {
+                enqueueInTunnelProxyDNSLocked(qname: q.qname, qtype: 28, handle: handle, outgoing: &toNet)
             } else if q.qtype == 1 {
-                pendingProxyDNAT.removeValue(forKey: q.qname)
+                if let dropped = pendingProxyDNAT.removeValue(forKey: q.qname) {
+                    sendRSTsForDroppedPendingDNATLocked(dropped)
+                }
             } else {
-                pendingProxyDNATv6.removeValue(forKey: q.qname)
+                if let dropped = pendingProxyDNATv6.removeValue(forKey: q.qname) {
+                    sendRSTsForDroppedPendingDNATv6Locked(dropped)
+                }
             }
         }
         if !toNet.isEmpty { sendNetworkDatagrams(toNet, via: udp) }
@@ -356,30 +398,95 @@ extension NativeL3Tunnel {
 
         let key = "\(proto):\(srcIP):\(srcPort):\(dstIP):\(dstPort)"
         if sniCheckedFlows.contains(key) { return .allow }
-        if sniCheckedFlows.count >= 512 {
-            let dropCount = min(256, sniCheckedOrder.count)
-            for oldKey in sniCheckedOrder.prefix(dropCount) {
-                sniCheckedFlows.remove(oldKey)
+
+        let now = ProcessInfo.processInfo.systemUptime
+        var hostBuf = [UInt8](repeating: 0, count: 256)
+        var hostLen = 0
+        var shouldMarkChecked = true
+
+        if isTCP {
+            let payloadLen = packet.count - payloadOffset
+            if var pending = sniReassemblyTCP.removeValue(forKey: key) {
+                let remaining = max(0, 4096 - pending.buf.count)
+                if remaining > 0 {
+                    let take = min(remaining, payloadLen)
+                    pending.buf.append(packet[payloadOffset..<(payloadOffset + take)])
+                }
+                pending.packets += 1
+                hostLen = pending.buf.withUnsafeBytes { buf -> Int in
+                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return dsvpn_l4_sniff_host(base, pending.buf.count, &hostBuf, hostBuf.count)
+                }
+                let expectedEnd: Int = (pending.buf.count >= 5) ? (5 + ((Int(pending.buf[3]) << 8) | Int(pending.buf[4]))) : 0
+                if hostLen == 0 && pending.packets < 3 && pending.buf.count < 4096 && expectedEnd > pending.buf.count {
+                    sniReassemblyTCP[key] = pending
+                    shouldMarkChecked = false
+                }
+            } else {
+                hostLen = packet.withUnsafeBytes { buf -> Int in
+                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return dsvpn_l4_sniff_host(base.advanced(by: payloadOffset), payloadLen, &hostBuf, hostBuf.count)
+                }
+                // Post-quantum TLS ClientHello (e.g. X25519MLKEM768) often spans 2 TCP segments; buffer up to 4 KiB / 3 pkts.
+                if hostLen == 0 && payloadLen >= 5 && packet[payloadOffset] == 0x16 && packet[payloadOffset + 1] == 0x03 {
+                    let recordLen = (Int(packet[payloadOffset + 3]) << 8) | Int(packet[payloadOffset + 4])
+                    if 5 + recordLen > payloadLen && recordLen <= 16_384 {
+                        if sniReassemblyTCP.count >= 32,
+                           let oldest = sniReassemblyTCP.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                            sniReassemblyTCP.removeValue(forKey: oldest)
+                        }
+                        let take = min(4096, payloadLen)
+                        sniReassemblyTCP[key] = (Data(packet[payloadOffset..<(payloadOffset + take)]), 1, now)
+                        shouldMarkChecked = false
+                    }
+                }
             }
-            sniCheckedOrder.removeFirst(dropCount)
-            if sniCheckedFlows.count >= 512 {
-                sniCheckedFlows.removeAll(keepingCapacity: true)
-                sniCheckedOrder.removeAll(keepingCapacity: true)
+        } else {
+            let payloadLen = packet.count - payloadOffset
+            if var pending = sniReassemblyQUIC.removeValue(forKey: key) {
+                pending.packets += 1
+                var maxLen = pending.maxLen
+                let rc = packet.withUnsafeBytes { buf -> Int in
+                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                    return pending.buf.withUnsafeMutableBufferPointer { cbuf in
+                        dsvpn_l4_quic_reassemble_sni(base.advanced(by: payloadOffset), payloadLen, cbuf.baseAddress, cbuf.count, &maxLen, &hostBuf, hostBuf.count)
+                    }
+                }
+                pending.maxLen = maxLen
+                if rc > 0 {
+                    hostLen = rc
+                } else if rc == 0 && pending.packets < 3 && pending.maxLen < 4096 {
+                    sniReassemblyQUIC[key] = pending
+                    shouldMarkChecked = false
+                }
+            } else {
+                // Fast single-packet check first; only allocate 4 KiB reassembly buffer if valid truncated QUIC Initial.
+                let firstByte = packet[payloadOffset]
+                if (firstByte & 0xC0) == 0xC0 {
+                    var cbuf = [UInt8](repeating: 0, count: 4096)
+                    var maxLen = 0
+                    let rc = packet.withUnsafeBytes { buf -> Int in
+                        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                        return cbuf.withUnsafeMutableBufferPointer { cb in
+                            dsvpn_l4_quic_reassemble_sni(base.advanced(by: payloadOffset), payloadLen, cb.baseAddress, cb.count, &maxLen, &hostBuf, hostBuf.count)
+                        }
+                    }
+                    if rc > 0 {
+                        hostLen = rc
+                    } else if rc == 0 && maxLen > 0 && maxLen < 4096 {
+                        if sniReassemblyQUIC.count >= 32,
+                           let oldest = sniReassemblyQUIC.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                            sniReassemblyQUIC.removeValue(forKey: oldest)
+                        }
+                        sniReassemblyQUIC[key] = (cbuf, maxLen, 1, now)
+                        shouldMarkChecked = false
+                    }
+                }
             }
         }
-        sniCheckedFlows.insert(key)
-        sniCheckedOrder.append(key)
 
-        var hostBuf = [UInt8](repeating: 0, count: 256)
-        let hostLen = packet.withUnsafeBytes { buf -> Int in
-            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            let ptr = base.advanced(by: payloadOffset)
-            let len = packet.count - payloadOffset
-            if isTCP {
-                return dsvpn_l4_sniff_host(ptr, len, &hostBuf, hostBuf.count)
-            } else {
-                return dsvpn_l4_sniff_quic_sni(ptr, len, &hostBuf, hostBuf.count)
-            }
+        if shouldMarkChecked {
+            markSNIFlowCheckedLocked(key)
         }
         guard hostLen > 0, let sniffedHost = String(bytes: hostBuf.prefix(hostLen), encoding: .utf8) else { return .allow }
         guard let match = filter.matchDomainForSNI(sniffedHost) else { return .allow }
@@ -398,7 +505,7 @@ extension NativeL3Tunnel {
             filter.recordExternalEvent(
                 proto: protoLabel, host: sniffedHost, port: dstPort, ip: Self.ipString(dstIP),
                 action: .direct, detail: "SNI-\(match.kind)", bytes: UInt64(packet.count),
-                note: isTCP ? "SNI 纠偏直连" : "QUIC SNI 纠偏直连"
+                note: isTCP ? "SNI 纠偏(后续直连)" : "QUIC SNI 纠偏直连"
             )
             if !isTCP {
                 return .steerDirectUDP(host: sniffedHost, dstIP: dstIP, dstPort: dstPort, ihl: ihl)
@@ -409,5 +516,37 @@ extension NativeL3Tunnel {
         }
     }
 
-    // MARK: - 4. In-Tunnel Double-Hop Exit SOCKS5 Proxy (WARP -> Self-Hosted Exit VPS)
+    private func markSNIFlowCheckedLocked(_ key: String) {
+        if sniCheckedFlows.count >= 512 {
+            let dropCount = min(256, sniCheckedOrder.count)
+            for oldKey in sniCheckedOrder.prefix(dropCount) {
+                sniCheckedFlows.remove(oldKey)
+            }
+            sniCheckedOrder.removeFirst(dropCount)
+            if sniCheckedFlows.count >= 512 {
+                sniCheckedFlows.removeAll(keepingCapacity: true)
+                sniCheckedOrder.removeAll(keepingCapacity: true)
+            }
+        }
+        sniCheckedFlows.insert(key)
+        sniCheckedOrder.append(key)
+    }
+
+    func flushExpiredSNIReassemblyLocked() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !sniReassemblyTCP.isEmpty {
+            let expired = sniReassemblyTCP.compactMap { (k, v) in (now - v.createdAt >= 5.0) ? k : nil }
+            for k in expired {
+                sniReassemblyTCP.removeValue(forKey: k)
+                markSNIFlowCheckedLocked(k)
+            }
+        }
+        if !sniReassemblyQUIC.isEmpty {
+            let expired = sniReassemblyQUIC.compactMap { (k, v) in (now - v.createdAt >= 5.0) ? k : nil }
+            for k in expired {
+                sniReassemblyQUIC.removeValue(forKey: k)
+                markSNIFlowCheckedLocked(k)
+            }
+        }
+    }
 }

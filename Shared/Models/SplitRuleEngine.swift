@@ -204,6 +204,125 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
     }
 }
 
+enum CustomRuleMatchType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case suffix, exact, keyword, ip
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .suffix: return "域名后缀"
+        case .exact: return "精确域名"
+        case .keyword: return "关键词"
+        case .ip: return "IP / CIDR"
+        }
+    }
+}
+
+struct CustomSplitRuleEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var id: UUID = UUID()
+    var pattern: String
+    var matchType: CustomRuleMatchType
+    var action: RuleAction
+}
+
+enum CustomSplitRuleHelper {
+    private static let multiPartSuffixes: Set<String> = [
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "org.hk", "edu.hk", "gov.hk",
+        "com.tw", "org.tw", "edu.tw", "gov.tw", "idv.tw",
+        "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "com.sg", "org.sg", "edu.sg", "gov.sg",
+        "co.kr", "or.kr", "go.kr", "ac.kr",
+        "com.br", "com.mx", "com.in", "co.in", "co.nz", "co.za"
+    ]
+
+    static func detectIPv4(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(":") else { return false }
+        return IPv4CIDR(cidrString: trimmed) != nil
+    }
+
+    static func isIPv6Literal(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.contains(":") && !trimmed.contains("://")
+    }
+
+    static func normalizePattern(_ raw: String, matchType: CustomRuleMatchType) throws -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            throw WARPError.message("规则内容不能为空。")
+        }
+        switch matchType {
+        case .ip:
+            if text.contains(":") {
+                throw WARPError.message("当前分流索引仅支持 IPv4 或 IPv4 CIDR（如 1.2.3.4 或 10.0.0.0/8）。")
+            }
+            guard let cidr = IPv4CIDR(cidrString: text) else {
+                throw WARPError.message("IP / CIDR 格式无效：\(text)")
+            }
+            return cidr.prefix == 32 ? cidr.addressString : "\(cidr.addressString)/\(cidr.prefix)"
+        case .keyword:
+            let kw = text.lowercased()
+            guard !kw.contains(where: \.isWhitespace), kw.utf8.count <= 253 else {
+                throw WARPError.message("关键词格式无效：\(text)")
+            }
+            return kw
+        case .suffix, .exact:
+            if let range = text.range(of: "://") {
+                if let host = URLComponents(string: text)?.host, !host.isEmpty {
+                    text = host
+                } else {
+                    text = String(text[range.upperBound...])
+                }
+            }
+            if let slash = text.firstIndex(of: "/") {
+                text = String(text[..<slash])
+            }
+            if let colon = text.firstIndex(of: ":") {
+                text = String(text[..<colon])
+            }
+            while text.hasPrefix("*.") { text.removeFirst(2) }
+            while text.hasPrefix(".") { text.removeFirst() }
+            while text.hasSuffix(".") { text.removeLast() }
+            text = text.lowercased()
+            guard !text.isEmpty, text.utf8.count <= 253, !text.contains(where: \.isWhitespace) else {
+                throw WARPError.message("域名格式无效：\(raw)")
+            }
+            if IPv4CIDR(cidrString: text) != nil {
+                throw WARPError.message("检测到 IP 地址 \(text)，请将匹配方式切换为「IP / CIDR」。")
+            }
+            let labels = text.split(separator: ".", omittingEmptySubsequences: false)
+            let valid = labels.allSatisfy { label in
+                !label.isEmpty && label.count <= 63 && label.first != "-" && label.last != "-"
+                    && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+            }
+            guard valid else {
+                throw WARPError.message("域名格式无效：\(raw)")
+            }
+            return text
+        }
+    }
+
+    /// Extracts eTLD+1 root domain for log quick-add (e.g. `api.openai.com` -> `openai.com`, `api.bbc.co.uk` -> `bbc.co.uk`).
+    /// Returns `nil` if `host` is an IP, single-label name, or already the root domain itself.
+    static func extractRootDomain(from rawHost: String) -> String? {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty, !host.contains(":"), IPv4CIDR(cidrString: host) == nil else { return nil }
+        let parts = host.split(separator: ".").map(String.init)
+        guard parts.count >= 3 else { return nil }
+        let lastTwo = parts.suffix(2).joined(separator: ".")
+        let root: String
+        if multiPartSuffixes.contains(lastTwo) {
+            guard parts.count >= 4 else { return nil }
+            root = parts.suffix(3).joined(separator: ".")
+        } else {
+            root = lastTwo
+        }
+        return root == host ? nil : root
+    }
+}
+
 struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
     var id: UUID
     var name: String
@@ -217,16 +336,96 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
     var ipCount: Int
     var domainCount: Int
     var lastError: String?
+    var isCustom: Bool
+    var customEntries: [CustomSplitRuleEntry]
 
-    var totalRuleCount: Int { ipCount + domainCount }
+    init(
+        id: UUID,
+        name: String,
+        url: String,
+        action: RuleAction,
+        enabled: Bool,
+        updateInterval: RuleUpdateInterval,
+        customIntervalHours: Int,
+        isBuiltIn: Bool,
+        lastUpdatedAt: Date?,
+        ipCount: Int,
+        domainCount: Int,
+        lastError: String?,
+        isCustom: Bool = false,
+        customEntries: [CustomSplitRuleEntry] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.action = action
+        self.enabled = enabled
+        self.updateInterval = updateInterval
+        self.customIntervalHours = customIntervalHours
+        self.isBuiltIn = isBuiltIn
+        self.lastUpdatedAt = lastUpdatedAt
+        self.ipCount = ipCount
+        self.domainCount = domainCount
+        self.lastError = lastError
+        self.isCustom = isCustom
+        self.customEntries = customEntries
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        action = try c.decode(RuleAction.self, forKey: .action)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        updateInterval = try c.decode(RuleUpdateInterval.self, forKey: .updateInterval)
+        customIntervalHours = try c.decode(Int.self, forKey: .customIntervalHours)
+        isBuiltIn = try c.decode(Bool.self, forKey: .isBuiltIn)
+        lastUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdatedAt)
+        ipCount = try c.decode(Int.self, forKey: .ipCount)
+        domainCount = try c.decode(Int.self, forKey: .domainCount)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        isCustom = try c.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
+        customEntries = try c.decodeIfPresent([CustomSplitRuleEntry].self, forKey: .customEntries) ?? []
+    }
+
+    var totalRuleCount: Int { isCustom ? customEntries.count : (ipCount + domainCount) }
+
+    var hasMixedActions: Bool {
+        guard isCustom else { return false }
+        return Set(customEntries.map(\.action)).count > 1
+    }
+
+    var effectivePrimaryAction: RuleAction {
+        guard isCustom, let first = customEntries.first else { return action }
+        return first.action
+    }
 
     var isDueForUpdate: Bool {
-        guard enabled, let interval = updateInterval.seconds(customHours: customIntervalHours) else { return false }
+        guard !isCustom, enabled, let interval = updateInterval.seconds(customHours: customIntervalHours) else { return false }
         guard let lastUpdatedAt else { return true }
         return Date().timeIntervalSince(lastUpdatedAt) >= interval
     }
 
     var summarySubtitle: String {
+        if isCustom {
+            let total = customEntries.count
+            if hasMixedActions {
+                let proxyCount = customEntries.filter { $0.action == .proxy }.count
+                let directCount = customEntries.filter { $0.action == .direct }.count
+                let rejectCount = customEntries.filter { $0.action == .reject }.count
+                var parts: [String] = []
+                if proxyCount > 0 { parts.append("代理 \(proxyCount)") }
+                if directCount > 0 { parts.append("直连 \(directCount)") }
+                if rejectCount > 0 { parts.append("拒绝 \(rejectCount)") }
+                return "\(total) 条规则 · \(parts.joined(separator: " / "))"
+            }
+            return "\(total) 条规则 · 本地生效"
+        }
         let countText: String
         if ipCount > 0 && domainCount > 0 {
             countText = "\(ipCount + domainCount) 条规则"
@@ -241,6 +440,8 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         }
         return "\(countText) · \(updateInterval.shortDescription(customHours: customIntervalHours))"
     }
+
+    static let logCustomGroupID       = UUID(uuidString: "C101A001-7B22-4B39-A9D0-112233445566")!
 
     static let presetAdBlockID        = UUID(uuidString: "B101A001-7B22-4B39-A9D0-112233445566")!
     static let presetAIRulesID        = UUID(uuidString: "B101A002-7B22-4B39-A9D0-112233445566")!
@@ -695,10 +896,65 @@ final class SplitRuleStore: @unchecked Sendable {
     func compileAndPublish(config: SplitRuleConfig) throws -> CompiledPacketFilter {
         lock.lock(); defer { lock.unlock() }
         let enabled = config.subscriptions.filter(\.enabled)
-        guard enabled.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
         var intervals = Array(repeating: [(UInt32, UInt32)](), count: 3), claimed: [(UInt32, UInt32)] = []
         var groups: [SplitDomainGroup] = [], names: [String?] = [nil, nil, nil], records = 0, keywords = 0, sourceBytes = 0
         for sub in enabled {
+            if sub.isCustom {
+                // Compile custom entries in strict user order:
+                // - Adjacent domain entries with the same action are run-length grouped into one SplitDomainGroup
+                // - IPv4 CIDR entries subtract against claimed intervals in exact entry order
+                var runAction: RuleAction?
+                var runExact: [String] = []
+                var runSuffix: [String] = []
+                var runKeyword: [String] = []
+
+                func flushDomainRun() throws {
+                    guard let action = runAction, !(runExact.isEmpty && runSuffix.isEmpty && runKeyword.isEmpty) else {
+                        runAction = nil; runExact.removeAll(); runSuffix.removeAll(); runKeyword.removeAll()
+                        return
+                    }
+                    groups.append(SplitDomainGroup(action: action, exact: runExact, suffix: runSuffix, keyword: runKeyword))
+                    guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
+                    runAction = nil; runExact.removeAll(); runSuffix.removeAll(); runKeyword.removeAll()
+                }
+
+                for entry in sub.customEntries {
+                    let slot = entry.action == .direct ? 0 : entry.action == .proxy ? 1 : 2
+                    if names[slot] == nil { names[slot] = sub.name }
+                    switch entry.matchType {
+                    case .ip:
+                        guard let cidr = IPv4CIDR(cidrString: entry.pattern), cidr.prefix <= 32 else { continue }
+                        records += 1
+                        guard records <= SplitRuleIndex.maxRules else { throw SplitRuleIndex.Failure.budget }
+                        let effective = IPv4CIDR.subtract(IPv4CIDR.normalizedIntervals(from: [cidr]), removing: claimed)
+                        intervals[slot].append(contentsOf: effective)
+                        claimed = IPv4CIDR.mergeIntervals(claimed + effective)
+                    case .exact, .suffix, .keyword:
+                        let normalized = entry.pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        guard !normalized.isEmpty, normalized.utf8.count <= 253 else { continue }
+                        if let current = runAction, current != entry.action {
+                            try flushDomainRun()
+                        }
+                        runAction = entry.action
+                        records += 1
+                        sourceBytes += normalized.utf8.count + 4
+                        switch entry.matchType {
+                        case .exact: runExact.append(normalized)
+                        case .suffix: runSuffix.append(normalized)
+                        case .keyword:
+                            runKeyword.append(normalized)
+                            keywords += 1
+                        case .ip: break
+                        }
+                        guard records <= SplitRuleIndex.maxRules, keywords <= SplitRuleIndex.maxKeywords, sourceBytes <= SplitRuleIndex.maxBytes else {
+                            throw SplitRuleIndex.Failure.budget
+                        }
+                    }
+                }
+                try flushDomainRun()
+                continue
+            }
+
             let slot = sub.action == .direct ? 0 : sub.action == .proxy ? 1 : 2
             let parsed = try parsedChecked(id: sub.id)
             if parsed == nil, sub.totalRuleCount > 0 { throw SplitRuleIndex.Failure.invalid }
@@ -717,6 +973,7 @@ final class SplitRuleStore: @unchecked Sendable {
             if names[slot] == nil { names[slot] = sub.name }
             if let p = parsed, p.domainCount > 0 {
                 groups.append(SplitDomainGroup(action: sub.action, exact: p.exactDomains, suffix: p.domainSuffixes, keyword: p.domainKeywords))
+                guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
             }
         }
         var compiled = CompiledPacketFilter.make(finalAction: config.finalAction, ips: intervals.map { IPv4CIDR.compactIntervals($0, maxCount: .max) }, groups: groups, names: names, revision: "")

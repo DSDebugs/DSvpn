@@ -135,7 +135,7 @@ struct TrafficStatsView: View {
             .padding(.top, 12)
             .padding(.bottom, 28)
         }
-        .background(isDark ? Color.black : Color(.systemGroupedBackground))
+        .background(SettingsBentoBackground())
         .scrollIndicators(.hidden)
         .navigationTitle(t("流量统计"))
         .navigationBarTitleDisplayMode(.inline)
@@ -466,8 +466,12 @@ struct TrafficStatsSettingsView: View {
         }
     }
 
-    @State private var pendingClear: ClearAction?
-    @State private var validationError: String?
+    private enum ActiveAlert {
+        case clear(ClearAction)
+        case validation(String)
+    }
+
+    @State private var activeAlert: ActiveAlert?
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
@@ -526,7 +530,7 @@ struct TrafficStatsSettingsView: View {
                                 title: t("月度结算日"),
                                 choices: Array(1...28),
                                 selection: setting(\.trafficBillingDay)
-                            ) { "每月 \($0) 日" }
+                            ) { "\(t("每月")) \($0) \(t("日"))" }
                         } label: {
                             HStack(spacing: 12) {
                                 SettingsGlassBadge(systemName: "calendar", tint: .orange)
@@ -534,7 +538,7 @@ struct TrafficStatsSettingsView: View {
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(Color(.label))
                                 Spacer(minLength: 10)
-                                Text("每月 \(model.settings.trafficBillingDay) 日")
+                                Text("\(t("每月")) \(model.settings.trafficBillingDay) \(t("日"))")
                                     .font(.subheadline)
                                     .foregroundStyle(Color(.secondaryLabel))
                                     .lineLimit(1)
@@ -566,19 +570,19 @@ struct TrafficStatsSettingsView: View {
                     // Section 2: 数据清理
                     SettingsBentoSection(title: t("数据清理")) {
                         destructiveRow(title: t("仅清除今日流量"), icon: "trash") {
-                            pendingClear = .today
+                            activeAlert = .clear(.today)
                         }
 
                         SettingsHairlineDivider()
 
                         destructiveRow(title: t("重置本月统计"), icon: "arrow.counterclockwise") {
-                            pendingClear = .month
+                            activeAlert = .clear(.month)
                         }
 
                         SettingsHairlineDivider()
 
                         destructiveRow(title: t("清空全部历史记录"), icon: "trash.slash") {
-                            pendingClear = .all
+                            activeAlert = .clear(.all)
                         }
                     }
                 }
@@ -591,30 +595,37 @@ struct TrafficStatsSettingsView: View {
         .navigationTitle(t("流量统计设置"))
         .navigationBarTitleDisplayMode(.inline)
         .alert(
-            pendingClear.map { t($0.title) } ?? "",
-            isPresented: Binding(get: { pendingClear != nil }, set: { if !$0 { pendingClear = nil } })
+            {
+                switch activeAlert {
+                case .clear(let action): return t(action.title)
+                case .validation: return t("设置提示")
+                case nil: return ""
+                }
+            }(),
+            isPresented: Binding(get: { activeAlert != nil }, set: { if !$0 { activeAlert = nil } })
         ) {
-            Button(t("取消"), role: .cancel) { pendingClear = nil }
-            Button(t("确认清除"), role: .destructive) {
-                if let action = pendingClear {
+            switch activeAlert {
+            case .clear(let action):
+                Button(t("取消"), role: .cancel) { activeAlert = nil }
+                Button(t("确认清除"), role: .destructive) {
                     switch action {
                     case .today: model.clearTodayTraffic()
                     case .month: model.clearCurrentMonthTraffic()
                     case .all: model.clearAllTraffic()
                     }
+                    activeAlert = nil
                 }
-                pendingClear = nil
+            case .validation:
+                Button(t("好")) { activeAlert = nil }
+            case nil:
+                EmptyView()
             }
         } message: {
-            Text(pendingClear.map { t($0.message) } ?? "")
-        }
-        .alert(
-            t("设置提示"),
-            isPresented: Binding(get: { validationError != nil }, set: { if !$0 { validationError = nil } })
-        ) {
-            Button(t("好")) { validationError = nil }
-        } message: {
-            Text(validationError ?? "")
+            switch activeAlert {
+            case .clear(let action): Text(t(action.message))
+            case .validation(let msg): Text(msg)
+            case nil: Text("")
+            }
         }
         .preferredColorScheme(model.settings.theme.colorScheme)
     }
@@ -649,7 +660,7 @@ struct TrafficStatsSettingsView: View {
                 var value = model.settings
                 value[keyPath: keyPath] = newValue
                 guard value != model.settings else { return }
-                do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
+                do { try model.applySettings(value) } catch { activeAlert = .validation(error.localizedDescription) }
             }
         )
     }

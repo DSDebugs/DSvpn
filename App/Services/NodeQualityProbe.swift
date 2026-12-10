@@ -11,7 +11,7 @@ final class NodeQualityProbe: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: AppIdentity.traceQueueLabel)
-    private let connection: NWConnection
+    private let connection: NWConnection?
     private var continuation: CheckedContinuation<TraceOutcome, Error>?
     private var timer: DispatchWorkItem?
     private var cancelled = false
@@ -30,8 +30,12 @@ final class NodeQualityProbe: @unchecked Sendable {
             let policy = SecPolicyCreateSSL(true, hostname as CFString)
             complete(SecTrustSetPolicies(reference, policy) == errSecSuccess && SecTrustEvaluateWithError(reference, nil))
         }, queue)
-        connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
-                                  using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+        if let nwPort = NWEndpoint.Port(rawValue: port) {
+            connection = NWConnection(host: "127.0.0.1", port: nwPort,
+                                      using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+        } else {
+            connection = nil
+        }
     }
 
     func run(timeout: TimeInterval) async throws -> Int32 {
@@ -53,6 +57,7 @@ final class NodeQualityProbe: @unchecked Sendable {
 
     private func start(_ callback: CheckedContinuation<TraceOutcome, Error>, timeout: TimeInterval) {
         guard !cancelled else { callback.resume(throwing: CancellationError()); return }
+        guard let connection else { callback.resume(throwing: Failure.transport); return }
         continuation = callback
         started = ProcessInfo.processInfo.systemUptime
         let timer = DispatchWorkItem { [weak self] in self?.finish(.failure(Failure.transport)) }
@@ -64,7 +69,8 @@ final class NodeQualityProbe: @unchecked Sendable {
             case .ready:
                 if self.handshakeOnly { self.succeed(location: nil); return }
                 let request = "GET /cdn-cgi/trace HTTP/1.0\r\nHost: one.one.one.one\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
-                self.connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
+                connection.send(content: Data(request.utf8), completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
                     if let error { self.finish(.failure(error)) } else { self.read() }
                 })
             case .failed(let error), .waiting(let error): self.finish(.failure(error))
@@ -75,8 +81,9 @@ final class NodeQualityProbe: @unchecked Sendable {
     }
 
     private func read() {
-        guard continuation != nil else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, complete, error in
+        guard continuation != nil, let connection else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
+            guard let self else { return }
             if let data { self.response.append(data) }
             if self.response.count > 32_768 { self.finish(.failure(Failure.invalidResponse)); return }
             if complete, Self.verified(self.response) {
@@ -99,7 +106,7 @@ final class NodeQualityProbe: @unchecked Sendable {
         return ConnectionLocation(trace: body)
     }
 
-    private static func responseBody(_ response: Data) -> Data? {
+    fileprivate static func responseBody(_ response: Data) -> Data? {
         guard let boundary = response.range(of: Data("\r\n\r\n".utf8)),
               let headers = String(data: response[..<boundary.lowerBound], encoding: .utf8),
               headers.hasPrefix("HTTP/1.0 200 ") || headers.hasPrefix("HTTP/1.1 200 ") else { return nil }
@@ -125,8 +132,250 @@ final class NodeQualityProbe: @unchecked Sendable {
         guard let callback = continuation else { return }
         continuation = nil
         timer?.cancel()
-        connection.stateUpdateHandler = nil
-        connection.cancel()
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
         callback.resume(with: result)
+    }
+}
+
+/// Reusable warm HTTP/1.1 Keep-Alive TLS session over a single `RustWARPProbeBridge` port.
+/// Eliminates redundant TCP + TLS 1.3 handshakes on round 2/3 of WARP exit verification while
+/// falling back cleanly to a fresh `NodeQualityProbe` if the server closes the connection early.
+final class NodeQualityProbeSession: @unchecked Sendable {
+    private let port: UInt16
+    private let queue = DispatchQueue(label: AppIdentity.traceQueueLabel + ".session")
+    private var connection: NWConnection?
+    private var isReady = false
+    private var closed = false
+    private var buffer = Data()
+    private var continuation: CheckedContinuation<NodeQualityProbe.TraceOutcome, Error>?
+    private var timer: DispatchWorkItem?
+    private var started: TimeInterval = 0
+
+    init(port: UInt16) {
+        self.port = port
+    }
+
+    deinit {
+        // Tear down directly in deinit without forming [weak self], which would crash Swift runtime.
+        timer?.cancel()
+        timer = nil
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+        let cont = continuation
+        continuation = nil
+        cont?.resume(throwing: CancellationError())
+    }
+
+    func close() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.closed = true
+            self.teardownLocked(error: CancellationError())
+        }
+    }
+
+    func runWithLocation(timeout: TimeInterval) async throws -> NodeQualityProbe.TraceOutcome {
+        do {
+            return try await runKeepAlive(timeout: timeout)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            // Seamless fallback to a fresh one-shot probe if keep-alive was reset by peer.
+            return try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
+        }
+    }
+
+    private func runKeepAlive(timeout: TimeInterval) async throws -> NodeQualityProbe.TraceOutcome {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { cont in
+                queue.async { [weak self] in
+                    guard let self, !self.closed else {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    self.startRequestLocked(cont, timeout: timeout)
+                }
+            }
+        }, onCancel: {
+            self.queue.async { [weak self] in
+                self?.teardownLocked(error: CancellationError())
+            }
+        })
+    }
+
+    private func startRequestLocked(_ cont: CheckedContinuation<NodeQualityProbe.TraceOutcome, Error>, timeout: TimeInterval) {
+        continuation = cont
+        started = ProcessInfo.processInfo.systemUptime
+        buffer.removeAll(keepingCapacity: true)
+
+        let t = DispatchWorkItem { [weak self] in
+            self?.teardownLocked(error: NodeQualityProbe.Failure.transport)
+        }
+        timer?.cancel()
+        timer = t
+        queue.asyncAfter(deadline: .now() + timeout, execute: t)
+
+        if let conn = connection, isReady {
+            sendHTTPRequestLocked(on: conn)
+            return
+        }
+
+        let tls = NWProtocolTLS.Options()
+        let hostname = "one.one.one.one"
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+            let reference = sec_trust_copy_ref(trust).takeRetainedValue()
+            let policy = SecPolicyCreateSSL(true, hostname as CFString)
+            complete(SecTrustSetPolicies(reference, policy) == errSecSuccess && SecTrustEvaluateWithError(reference, nil))
+        }, queue)
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            teardownLocked(error: NodeQualityProbe.Failure.transport)
+            return
+        }
+        let conn = NWConnection(host: "127.0.0.1", port: nwPort,
+                                using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
+        connection = conn
+        isReady = false
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self, self.connection === conn else { return }
+            switch state {
+            case .ready:
+                self.isReady = true
+                if self.continuation != nil {
+                    self.sendHTTPRequestLocked(on: conn)
+                }
+            case .failed(let err), .waiting(let err):
+                self.teardownLocked(error: err)
+            case .cancelled:
+                self.teardownLocked(error: NodeQualityProbe.Failure.transport)
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func sendHTTPRequestLocked(on conn: NWConnection) {
+        let req = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\nCache-Control: no-cache\r\n\r\n"
+        conn.send(content: Data(req.utf8), completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.teardownLocked(error: error)
+                return
+            }
+            self.receiveLoopLocked(on: conn)
+        })
+    }
+
+    private func receiveLoopLocked(on conn: NWConnection) {
+        guard continuation != nil, connection === conn else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self, self.connection === conn else { return }
+            if let data, !data.isEmpty {
+                self.buffer.append(data)
+            }
+            if self.buffer.count > 32_768 {
+                self.teardownLocked(error: NodeQualityProbe.Failure.invalidResponse)
+                return
+            }
+            if let parsed = self.tryExtractResponseLocked(isComplete: isComplete) {
+                switch parsed {
+                case .success(let body, let keepAlive):
+                    guard LiveNodeProbe.confirmsWARP(body) else {
+                        self.teardownLocked(error: NodeQualityProbe.Failure.invalidResponse)
+                        return
+                    }
+                    let elapsed = max(1, Int32((ProcessInfo.processInfo.systemUptime - self.started) * 1000))
+                    let outcome = NodeQualityProbe.TraceOutcome(latencyMS: elapsed, location: ConnectionLocation(trace: body))
+                    self.finishRequestSuccessLocked(outcome, keepAlive: keepAlive)
+                case .failure(let err):
+                    self.teardownLocked(error: err)
+                }
+                return
+            }
+            if let error {
+                self.teardownLocked(error: error)
+                return
+            }
+            if isComplete {
+                self.teardownLocked(error: NodeQualityProbe.Failure.invalidResponse)
+                return
+            }
+            self.receiveLoopLocked(on: conn)
+        }
+    }
+
+    private enum ParseResult {
+        case success(Data, keepAlive: Bool)
+        case failure(Error)
+    }
+
+    private func tryExtractResponseLocked(isComplete: Bool) -> ParseResult? {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let boundary = buffer.range(of: sep) else {
+            return isComplete ? .failure(NodeQualityProbe.Failure.invalidResponse) : nil
+        }
+        guard let headerStr = String(data: buffer[..<boundary.lowerBound], encoding: .utf8),
+              headerStr.hasPrefix("HTTP/1.1 200 ") || headerStr.hasPrefix("HTTP/1.0 200 ") else {
+            return .failure(NodeQualityProbe.Failure.invalidResponse)
+        }
+        let lines = headerStr.split(separator: "\r\n")
+        var contentLength: Int?
+        var connectionClose = false
+        for line in lines.dropFirst() {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces))
+            } else if lower.hasPrefix("connection:") && lower.contains("close") {
+                connectionClose = true
+            }
+        }
+        let bodyStart = boundary.upperBound
+        let available = buffer.endIndex - bodyStart
+        if let contentLength {
+            guard available >= contentLength else {
+                return isComplete ? .failure(NodeQualityProbe.Failure.invalidResponse) : nil
+            }
+            let body = Data(buffer[bodyStart..<(bodyStart + contentLength)])
+            buffer.removeFirst(bodyStart - buffer.startIndex + contentLength)
+            return .success(body, keepAlive: !connectionClose && !isComplete)
+        }
+        if isComplete {
+            let body = Data(buffer[bodyStart...])
+            buffer.removeAll(keepingCapacity: true)
+            return .success(body, keepAlive: false)
+        }
+        return nil
+    }
+
+    private func finishRequestSuccessLocked(_ outcome: NodeQualityProbe.TraceOutcome, keepAlive: Bool) {
+        timer?.cancel()
+        timer = nil
+        let cont = continuation
+        continuation = nil
+        if !keepAlive {
+            connection?.stateUpdateHandler = nil
+            connection?.cancel()
+            connection = nil
+            isReady = false
+        }
+        cont?.resume(returning: outcome)
+    }
+
+    private func teardownLocked(error: Error) {
+        timer?.cancel()
+        timer = nil
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+        isReady = false
+        buffer.removeAll(keepingCapacity: false)
+        let cont = continuation
+        continuation = nil
+        cont?.resume(throwing: error)
     }
 }

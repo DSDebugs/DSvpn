@@ -156,3 +156,45 @@ pub unsafe extern "C" fn dsvpn_l4_sniff_quic_sni(
     bytes.len()
 }
 
+/// Merges a QUIC Initial packet's CRYPTO frames into caller-owned `crypto_buf` and extracts SNI if complete.
+/// Returns >0 (SNI byte length) on match, 0 if valid Initial fragment merged but SNI incomplete, -1 if not a QUIC Initial.
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_l4_quic_reassemble_sni(
+    udp_payload: *const u8,
+    payload_len: usize,
+    crypto_buf: *mut u8,
+    crypto_cap: usize,
+    crypto_max: *mut usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> isize {
+    if udp_payload.is_null()
+        || crypto_buf.is_null()
+        || crypto_max.is_null()
+        || out_buf.is_null()
+        || payload_len < 64
+        || crypto_cap < 64
+        || out_cap == 0
+    {
+        return -1;
+    }
+    let data = slice::from_raw_parts(udp_payload, payload_len.min(4096));
+    let cbuf = slice::from_raw_parts_mut(crypto_buf, crypto_cap.min(4096));
+    let cmax = &mut *crypto_max;
+    if *cmax > cbuf.len() {
+        *cmax = cbuf.len();
+    }
+    match crate::quic_sni::reassemble_quic_initial_sni(data, cbuf, cmax) {
+        Err(()) => -1,
+        Ok(None) => 0,
+        Ok(Some(host)) => {
+            let bytes = host.as_bytes();
+            if bytes.len() > out_cap {
+                return -1;
+            }
+            let out = slice::from_raw_parts_mut(out_buf, out_cap);
+            out[..bytes.len()].copy_from_slice(bytes);
+            bytes.len() as isize
+        }
+    }
+}

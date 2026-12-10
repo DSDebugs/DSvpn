@@ -136,14 +136,17 @@ final class VPNModel {
     @ObservationIgnored let caches = NodeCacheStore()
     @ObservationIgnored let checkpoints = OptimizationCheckpointStore()
     @ObservationIgnored var preparationTask: Task<Void, Never>?
+    @ObservationIgnored var secondaryProtocolTask: Task<Void, Never>?
     @ObservationIgnored var restartOptimizationAfterDisconnect = false
     @ObservationIgnored var generation = UUID()
     @ObservationIgnored var pendingAutoConnect: UUID?
     @ObservationIgnored var taskKind: WARPProtocol?
     @ObservationIgnored var taskFamily: IPAddressFamily?
     @ObservationIgnored var taskPreference: UserSettings.ProtocolPreference?
+    @ObservationIgnored var syncingPersonalAccount = false
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored var diagnosticsReportTask: Task<String, Never>?
+    @ObservationIgnored var settingsDebounceTask: Task<Void, Never>?
     @ObservationIgnored let offlineSettingsRoot: URL? = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--test-offline-ui") {
@@ -164,10 +167,16 @@ final class VPNModel {
         pathMonitor?.cancel()
         trafficPollTask?.cancel()
         preparationTask?.cancel()
+        secondaryProtocolTask?.cancel()
+        settingsDebounceTask?.cancel()
         measurementTask?.cancel()
         switchingTask?.cancel()
         connectionTask?.cancel()
         diagnosticsReportTask?.cancel()
+        routingSyncTask?.cancel()
+        splitPublishTask?.cancel()
+        splitRefreshTask?.cancel()
+        routingJob?.task.cancel()
         #if DEBUG
         testBackgroundDeadline?.cancel()
         #endif
@@ -292,6 +301,9 @@ final class VPNModel {
         if foreground, active, selected.kind != settings.tunnelProtocol {
             beginProtocolSwitch(to: settings.tunnelProtocol, previousSettings: settings.forProtocol(selected.kind))
         } else { startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization) }
+        if foreground && settings.accountMode == .personal {
+            Task { [weak self] in await self?.syncPersonalAccountStatusIfNeeded(force: false) }
+        }
     }
 
     func selectProtocol(_ kind: WARPProtocol) {
@@ -369,7 +381,6 @@ final class VPNModel {
                 }
             }
         }
-        if offlineSettingsRoot == nil { UserDefaults.standard.set(value.tunnelProtocol.rawValue, forKey: "selectedProtocol") }
         if connected, protocolChanged {
             beginProtocolSwitch(to: value.tunnelProtocol, previousSettings: old)
             return
@@ -396,7 +407,13 @@ final class VPNModel {
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
         }
         if changed || old.cacheLifetime != value.cacheLifetime || (preferenceChanged && value.protocolPreference == .auto) {
-            startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization)
+            settingsDebounceTask?.cancel()
+            let allowOpt = foreground && settings.autoConnectAfterOptimization
+            settingsDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self, !Task.isCancelled, !self.active else { return }
+                self.startPreparation(allowOptimization: allowOpt)
+            }
         }
     }
 
@@ -423,6 +440,7 @@ final class VPNModel {
         foreground = false
         watchdog.stop()
         stopTrafficPolling()
+        stopNetworkPathMonitor()
         guard scanning || measuring || connectionTask != nil || switching, backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Continue node preparation") { [weak self] in
             Task { @MainActor in self?.backgroundTimeExpired() }
@@ -534,13 +552,27 @@ final class VPNModel {
             let physIface = path.availableInterfaces.first(where: { $0.type == .wifi })?.name
                 ?? path.availableInterfaces.first(where: { $0.type == .cellular })?.name
                 ?? path.availableInterfaces.first(where: { $0.type == .wiredEthernet })?.name
+            let interfaceKey: String = path.status == .satisfied
+                ? Set(path.availableInterfaces
+                    .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet }
+                    .map(\.name))
+                    .sorted()
+                    .joined(separator: ",")
+                : ""
             Task { @MainActor [weak self] in
-                self?.networkTypeLabel = label
-                if let physIface { self?.currentPhysicalInterface = physIface }
+                guard let self else { return }
+                self.networkTypeLabel = label
+                if let physIface { self.currentPhysicalInterface = physIface }
+                if !interfaceKey.isEmpty { self.watchdog.handlePathUpdate(interfaceKey: interfaceKey) }
             }
         }
         monitor.start(queue: DispatchQueue(label: "com.DSVPN.ui.pathmonitor", qos: .utility))
         pathMonitor = monitor
+    }
+
+    func stopNetworkPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
     }
 
     func updateTrafficPolling() {
@@ -554,7 +586,6 @@ final class VPNModel {
             defer { self?.trafficPollTask = nil }
             while !Task.isCancelled {
                 guard let self, self.foreground, self.connected else { break }
-                TrafficStatsStore.shared.touchViewerHeartbeat()
                 if let data = try? await ProviderMessageClient.send(
                     Data("traffic".utf8),
                     timeout: 1.2,

@@ -13,6 +13,18 @@ final class FakeIPPool: @unchecked Sendable {
         var ipToDomain: [UInt32: String] = [:]
         var domainToIP: [String: UInt32] = [:]
         var ring: [UInt32] = []
+        var ringHead: Int = 0
+        var activeCount: Int { ring.count - ringHead }
+        mutating func popOldest() -> UInt32? {
+            guard ringHead < ring.count else { return nil }
+            let val = ring[ringHead]
+            ringHead += 1
+            if ringHead >= 1024 && ringHead * 2 >= ring.count {
+                ring.removeFirst(ringHead)
+                ringHead = 0
+            }
+            return val
+        }
     }
 
     static func isFakeIP(_ ip: UInt32) -> Bool {
@@ -45,8 +57,7 @@ final class FakeIPPool: @unchecked Sendable {
             }
             st.cursor = candidate >= Self.endIP ? Self.baseIP : candidate &+ 1
 
-            if st.ring.count >= Self.capacity {
-                let evicted = st.ring.removeFirst()
+            if st.activeCount >= Self.capacity, let evicted = st.popOldest() {
                 if let oldDomain = st.ipToDomain.removeValue(forKey: evicted) {
                     st.domainToIP.removeValue(forKey: oldDomain)
                 }
@@ -67,20 +78,24 @@ final class FakeIPPool: @unchecked Sendable {
 
 
     var count: Int {
-        lock.withLock { $0.ring.count }
+        lock.withLock { $0.activeCount }
     }
 
     @discardableResult
     func trimUnderPressure(maxEntries: Int) -> Int {
         let target = max(0, maxEntries)
         return lock.withLock { st in
-            guard st.ring.count > target else { return 0 }
-            let removeCount = st.ring.count - target
+            guard st.activeCount > target else { return 0 }
+            let removeCount = st.activeCount - target
             for _ in 0..<removeCount {
-                let evicted = st.ring.removeFirst()
-                if let oldDomain = st.ipToDomain.removeValue(forKey: evicted) {
+                if let evicted = st.popOldest(),
+                   let oldDomain = st.ipToDomain.removeValue(forKey: evicted) {
                     st.domainToIP.removeValue(forKey: oldDomain)
                 }
+            }
+            if st.ringHead > 0 {
+                st.ring.removeFirst(st.ringHead)
+                st.ringHead = 0
             }
             return removeCount
         }
@@ -91,6 +106,7 @@ final class FakeIPPool: @unchecked Sendable {
             st.ipToDomain.removeAll(keepingCapacity: true)
             st.domainToIP.removeAll(keepingCapacity: true)
             st.ring.removeAll(keepingCapacity: true)
+            st.ringHead = 0
         }
     }
 }
@@ -106,6 +122,18 @@ final class FakeIPv6Pool: @unchecked Sendable {
         var ipToDomain: [Data: String] = [:]
         var domainToIP: [String: Data] = [:]
         var ring: [Data] = []
+        var ringHead: Int = 0
+        var activeCount: Int { ring.count - ringHead }
+        mutating func popOldest() -> Data? {
+            guard ringHead < ring.count else { return nil }
+            let val = ring[ringHead]
+            ringHead += 1
+            if ringHead >= 1024 && ringHead * 2 >= ring.count {
+                ring.removeFirst(ringHead)
+                ringHead = 0
+            }
+            return val
+        }
     }
 
     static func isFakeIPv6(_ ip16: Data) -> Bool {
@@ -126,8 +154,7 @@ final class FakeIPv6Pool: @unchecked Sendable {
             bytes.append(UInt8((slot >> 8) & 0xFF))
             bytes.append(UInt8(slot & 0xFF))
             let addr = Data(bytes)
-            if st.ring.count >= Self.capacity {
-                let evicted = st.ring.removeFirst()
+            if st.activeCount >= Self.capacity, let evicted = st.popOldest() {
                 if let oldDomain = st.ipToDomain.removeValue(forKey: evicted) {
                     st.domainToIP.removeValue(forKey: oldDomain)
                 }
@@ -148,20 +175,24 @@ final class FakeIPv6Pool: @unchecked Sendable {
 
 
     var count: Int {
-        lock.withLock { $0.ring.count }
+        lock.withLock { $0.activeCount }
     }
 
     @discardableResult
     func trimUnderPressure(maxEntries: Int) -> Int {
         let target = max(0, maxEntries)
         return lock.withLock { st in
-            guard st.ring.count > target else { return 0 }
-            let removeCount = st.ring.count - target
+            guard st.activeCount > target else { return 0 }
+            let removeCount = st.activeCount - target
             for _ in 0..<removeCount {
-                let evicted = st.ring.removeFirst()
-                if let oldDomain = st.ipToDomain.removeValue(forKey: evicted) {
+                if let evicted = st.popOldest(),
+                   let oldDomain = st.ipToDomain.removeValue(forKey: evicted) {
                     st.domainToIP.removeValue(forKey: oldDomain)
                 }
+            }
+            if st.ringHead > 0 {
+                st.ring.removeFirst(st.ringHead)
+                st.ringHead = 0
             }
             return removeCount
         }
@@ -172,6 +203,7 @@ final class FakeIPv6Pool: @unchecked Sendable {
             st.ipToDomain.removeAll(keepingCapacity: true)
             st.domainToIP.removeAll(keepingCapacity: true)
             st.ring.removeAll(keepingCapacity: true)
+            st.ringHead = 0
         }
     }
 }

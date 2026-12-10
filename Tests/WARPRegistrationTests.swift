@@ -19,10 +19,10 @@ final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class WARPRegistrationTests: XCTestCase {
-    private func registrar() -> WARPRegistration {
+    private func registrar(maxRetries: Int = 2) -> WARPRegistration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [RegistrationURLProtocol.self]
-        return WARPRegistration(session: URLSession(configuration: configuration))
+        return WARPRegistration(session: URLSession(configuration: configuration), maxRetries: maxRetries)
     }
     private func response(kind: WARPProtocol, identity: Bool = true) throws -> Data {
         var value: [String: Any] = ["config": ["peers": [["public_key": WARPConfiguration.peerKey,
@@ -43,7 +43,10 @@ final class WARPRegistrationTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(store.load(.wg)).isRegistered)
     }
 
-    override func tearDown() { RegistrationURLProtocol.handler = nil }
+    override func tearDown() {
+        RegistrationURLProtocol.handler = nil
+        WARPRegistration.resetRateLimitCooldownForTesting()
+    }
 
     func testFailedEnrollmentResumesPatchWithoutAnotherPostOrKeyRotation() async throws {
         let store = MemoryAccounts()
@@ -56,12 +59,12 @@ final class WARPRegistrationTests: XCTestCase {
             return (200, try response(kind: .wg, identity: false))
         }
         do {
-            _ = try await registrar().ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
+            _ = try await registrar(maxRetries: 0).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
             XCTFail("first PATCH should fail")
         } catch {}
         let pending = try XCTUnwrap(store.load(.wg))
         XCTAssertEqual(pending.state, .enrolling)
-        let final = try await registrar().ensureRegistered(kind: .wg, existing: pending) { try store.save($0) }
+        let final = try await registrar(maxRetries: 0).ensureRegistered(kind: .wg, existing: pending) { try store.save($0) }
         XCTAssertTrue(final.isRegistered)
         XCTAssertEqual(final.privateKey, pending.privateKey)
         XCTAssertEqual(final.reserved, [1, 2, 3])
@@ -94,6 +97,85 @@ final class WARPRegistrationTests: XCTestCase {
         RegistrationURLProtocol.handler = { _ in XCTFail("unexpected registration request"); return (500, Data()) }
         let reused = try await registrar().ensureRegistered(kind: .wg, existing: account) { try store.save($0) }
         XCTAssertEqual(account, reused)
+    }
+
+    func testTransientPatch503RetriesAutomaticallyAndSucceeds() async throws {
+        let store = MemoryAccounts()
+        var patches = 0
+        RegistrationURLProtocol.handler = { [self] request in
+            if request.httpMethod == "POST" { return (200, try response(kind: .wg)) }
+            patches += 1
+            if patches == 1 { return (503, Data("{}".utf8)) }
+            return (200, try response(kind: .wg, identity: false))
+        }
+        let account = try await registrar(maxRetries: 2).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
+        XCTAssertTrue(account.isRegistered)
+        XCTAssertEqual(patches, 2)
+    }
+
+    func testWarpPlusRollbackRevokesGhostDeviceWhenLicenseBindFails() async throws {
+        var methods: [String] = []
+        RegistrationURLProtocol.handler = { [self] request in
+            methods.append(request.httpMethod!)
+            if request.httpMethod == "POST" { return (200, try response(kind: .awg)) }
+            if request.httpMethod == "PUT" { return (403, Data("{}".utf8)) }
+            if request.httpMethod == "DELETE" { return (204, Data()) }
+            return (200, Data())
+        }
+        do {
+            _ = try await registrar(maxRetries: 0).registerWarpPlus(licenseKey: "AAAAAAAA-BBBBBBBB-CCCCCCCC", kind: .awg)
+            XCTFail("Expected license bind failure")
+        } catch {}
+        XCTAssertEqual(methods, ["POST", "PUT", "DELETE"])
+    }
+
+    func testRateLimit429ActivatesCooldownForSubsequentPost() async throws {
+        WARPRegistration.resetRateLimitCooldownForTesting()
+        let store = MemoryAccounts()
+        var calls = 0
+        RegistrationURLProtocol.handler = { _ in
+            calls += 1
+            return (429, Data("{}".utf8))
+        }
+        do {
+            _ = try await registrar(maxRetries: 0).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
+            XCTFail("Expected 429 error")
+        } catch {}
+        do {
+            _ = try await registrar(maxRetries: 0).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
+            XCTFail("Expected cooldown rejection without network call")
+        } catch {}
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testSyncDeviceStatusDetectsRevocationAndConfigUpdates() async throws {
+        let store = MemoryAccounts()
+        RegistrationURLProtocol.handler = { [self] request in
+            if request.httpMethod == "POST" { return (200, try response(kind: .awg)) }
+            return (200, try response(kind: .awg, identity: false))
+        }
+        let account = try await registrar(maxRetries: 0).ensureRegistered(kind: .awg, existing: nil) { try store.save($0) }
+
+        RegistrationURLProtocol.handler = { _ in (401, Data("{}".utf8)) }
+        let revoked = try await registrar(maxRetries: 0).syncDeviceStatus(account)
+        XCTAssertEqual(revoked, .revoked(statusCode: 401))
+
+        RegistrationURLProtocol.handler = { _ in
+            let updated: [String: Any] = [
+                "config": [
+                    "peers": [["public_key": WARPConfiguration.peerKey]],
+                    "interface": ["addresses": ["v4": "172.16.0.99", "v6": "2606:4700:110::9999"]]
+                ]
+            ]
+            return (200, try JSONSerialization.data(withJSONObject: updated))
+        }
+        let synced = try await registrar(maxRetries: 0).syncDeviceStatus(account)
+        if case .active(let updatedAccount, let changed) = synced {
+            XCTAssertTrue(changed)
+            XCTAssertEqual(updatedAccount.ipv4, "172.16.0.99")
+        } else {
+            XCTFail("Expected active synced result")
+        }
     }
 
 }

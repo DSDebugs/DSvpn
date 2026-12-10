@@ -374,6 +374,7 @@ struct NodeAccountView: View {
             }
             .scrollIndicators(.hidden)
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(t("节点账号"))
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -564,7 +565,7 @@ private struct ManualCredentialSheet: View {
     }
 }
 
-// MARK: - Resolver Settings Sub-Page (Presets + Custom DoH/IP)
+// MARK: - Resolver Settings Sub-Page (Read-Only Built-In Presets + Managed Custom Entries)
 
 struct ResolverSettingsView: View {
     var model: VPNModel
@@ -578,143 +579,503 @@ struct ResolverSettingsView: View {
         let value: String
     }
 
+    private enum EditorTarget: Identifiable {
+        case create
+        case edit(UserSettings.CustomDNSEntry)
+
+        var id: String {
+            switch self {
+            case .create: return "create"
+            case .edit(let entry): return entry.id.uuidString
+            }
+        }
+    }
+
     private static let presets: [Preset] = [
         Preset(id: "quad9", title: "自动推荐 · Quad9 无日志", subtitle: "瑞士无日志加密解析，默认推荐", icon: "shield.fill", tint: DSTheme.sapphire, value: ""),
         Preset(id: "adguard", title: "AdGuard 去广告加密", subtitle: "https://dns.adguard-dns.com/dns-query", icon: "checkmark.shield.fill", tint: DSTheme.emerald, value: "https://dns.adguard-dns.com/dns-query"),
         Preset(id: "google", title: "Google 加密解析", subtitle: "https://dns.google/dns-query", icon: "network", tint: .teal, value: "https://dns.google/dns-query")
     ]
 
-    @State private var customInput: String
+    @State private var editorTarget: EditorTarget?
     @State private var errorMessage: String?
-    @State private var savedFeedback = false
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
     init(model: VPNModel) {
         self.model = model
-        _customInput = State(initialValue: model.settings.customDNS)
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
+
+    private var activeSelectedID: String {
+        let id = model.settings.selectedDNSID
+        if Self.presets.contains(where: { $0.id == id }) { return id }
+        if model.settings.customDNSEntries.contains(where: { $0.id.uuidString == id }) { return id }
+        let trimmed = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let preset = Self.presets.first(where: { $0.value == trimmed }) { return preset.id }
+        return "quad9"
+    }
 
     var body: some View {
         ZStack {
             SettingsBentoBackground()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
-                    SettingsBentoSection(title: t("常用无日志加密服务")) {
-                        ForEach(Array(Self.presets.enumerated()), id: \.element.id) { index, preset in
-                            let isSelected = model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines) == preset.value
-                            Button {
-                                customInput = preset.value
-                                save(preset.value)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    SettingsGlassBadge(systemName: preset.icon, tint: preset.tint)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(t(preset.title))
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(Color(.label))
-                                        Text(t(preset.subtitle))
-                                            .font(.caption)
-                                            .foregroundStyle(Color(.secondaryLabel))
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 10)
-                                    SettingsCheckCircle(selected: isSelected)
+            List {
+                // Section 1: Read-only built-in presets
+                Section {
+                    ForEach(Self.presets) { preset in
+                        let isSelected = activeSelectedID == preset.id
+                        Button {
+                            selectPreset(preset)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: preset.icon, tint: preset.tint)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(t(preset.title))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Text(t(preset.subtitle))
+                                        .font(.caption)
+                                        .foregroundStyle(Color(.secondaryLabel))
+                                        .lineLimit(1)
                                 }
-                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                                .background(isSelected ? DSTheme.sapphire.opacity(isDark ? 0.12 : 0.06) : Color.clear)
-                                .contentShape(Rectangle())
+                                Spacer(minLength: 10)
+                                SettingsCheckCircle(selected: isSelected)
                             }
-                            .buttonStyle(.plain)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(
+                            isSelected
+                                ? DSTheme.sapphire.opacity(isDark ? 0.14 : 0.07)
+                                : (isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                        )
+                    }
+                } header: {
+                    Text(t("常用无日志加密服务"))
+                        .font(.footnote.weight(.medium))
+                        .textCase(nil)
+                }
 
-                            if index < Self.presets.count - 1 {
-                                SettingsHairlineDivider()
+                // Section 2: Custom DNS entries with swipe & long-press edit/delete
+                Section {
+                    ForEach(model.settings.customDNSEntries) { entry in
+                        let isSelected = activeSelectedID == entry.id.uuidString
+                        Button {
+                            selectCustomEntry(entry)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "server.rack", tint: .indigo)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.name)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                        .lineLimit(1)
+                                    Text(entrySubtitle(entry))
+                                        .font(.caption)
+                                        .foregroundStyle(Color(.secondaryLabel))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 10)
+                                SettingsCheckCircle(selected: isSelected)
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(
+                            isSelected
+                                ? DSTheme.sapphire.opacity(isDark ? 0.14 : 0.07)
+                                : (isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                        )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                deleteCustomEntry(entry)
+                            } label: {
+                                Label(t("删除"), systemImage: "trash")
+                            }
+                            Button {
+                                editorTarget = .edit(entry)
+                            } label: {
+                                Label(t("编辑"), systemImage: "square.and.pencil")
+                            }
+                            .tint(DSTheme.sapphire)
+                        }
+                        .contextMenu {
+                            Button {
+                                editorTarget = .edit(entry)
+                            } label: {
+                                Label(t("编辑"), systemImage: "square.and.pencil")
+                            }
+                            Button(role: .destructive) {
+                                deleteCustomEntry(entry)
+                            } label: {
+                                Label(t("删除"), systemImage: "trash")
                             }
                         }
                     }
 
-                    SettingsBentoSection(
-                        title: t("自定义地址（支持 https:// 加密地址或 IP）"),
-                        footer: t("每行填写一个，最多 8 个；规则分流与全局模式都会生效。")
-                    ) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            TextField(t("留空自动使用无日志加密服务"), text: $customInput, axis: .vertical)
-                                .font(.system(.caption, design: .monospaced))
-                                .lineLimit(2...4)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .environment(\.layoutDirection, .leftToRight)
-                                .padding(12)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(isDark ? Color.black.opacity(0.28) : Color(.tertiarySystemGroupedBackground))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06), lineWidth: 0.8)
-                                        )
-                                )
-                                .accessibilityIdentifier("customDNSField")
-
-                            if let errorMessage {
-                                Text(errorMessage)
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                            } else if savedFeedback {
-                                Label(t(model.active ? "已保存，将在隧道内自动同步" : "解析地址已保存"), systemImage: "checkmark.circle.fill")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(DSTheme.emerald)
-                            }
-
-                            Button {
-                                save(customInput)
-                            } label: {
-                                Text(t("保存自定义解析地址"))
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(
-                                                LinearGradient(
-                                                    colors: [Color(red: 0.14, green: 0.56, blue: 1.0), DSTheme.sapphire],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                            )
-                                            .shadow(color: DSTheme.sapphire.opacity(0.28), radius: 8, y: 3)
-                                    )
-                            }
-                            .buttonStyle(.plain)
+                    Button {
+                        editorTarget = .create
+                    } label: {
+                        HStack(spacing: 6) {
+                            Spacer()
+                            Image(systemName: "plus.circle.fill")
+                            Text(t("添加自定义地址"))
+                            Spacer()
                         }
-                        .padding(16)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DSTheme.sapphire)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                    .accessibilityIdentifier("addCustomDNSButton")
+                } header: {
+                    Text(t("自定义解析服务"))
+                        .font(.footnote.weight(.medium))
+                        .textCase(nil)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                        Text(t("长按或左滑自定义项可编辑与删除；规则分流与全局模式都会生效。"))
+                            .font(.footnote)
+                            .foregroundStyle(Color(.secondaryLabel))
                     }
                 }
-                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
-                .padding(.top, SettingsBentoMetrics.topPadding)
-                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
-            .scrollIndicators(.hidden)
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
         }
         .navigationTitle(t("解析服务器"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    editorTarget = .create
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel(t("添加自定义地址"))
+            }
+        }
+        .sheet(item: $editorTarget) { target in
+            CustomDNSEditorSheet(
+                language: model.settings.language,
+                existingEntry: {
+                    if case .edit(let entry) = target { return entry }
+                    return nil
+                }()
+            ) { savedEntry in
+                upsertCustomEntry(savedEntry, isNew: {
+                    if case .create = target { return true }
+                    return false
+                }())
+            }
+            .preferredColorScheme(model.settings.theme.colorScheme)
+        }
         .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
-    private func save(_ raw: String) {
+    private func entrySubtitle(_ entry: UserSettings.CustomDNSEntry) -> String {
+        guard let first = entry.addresses.first else { return "" }
+        if entry.addresses.count > 1 {
+            return "\(first) · \(entry.addresses.count) \(t("个地址"))"
+        }
+        return first
+    }
+
+    private func selectPreset(_ preset: Preset) {
         var next = model.settings
-        next.customDNS = raw
+        next.selectedDNSID = preset.id
+        next.customDNS = preset.value
+        apply(next)
+    }
+
+    private func selectCustomEntry(_ entry: UserSettings.CustomDNSEntry) {
+        var next = model.settings
+        next.selectedDNSID = entry.id.uuidString
+        next.customDNS = entry.joinedValue
+        apply(next)
+    }
+
+    private func upsertCustomEntry(_ entry: UserSettings.CustomDNSEntry, isNew: Bool) {
+        var next = model.settings
+        if let idx = next.customDNSEntries.firstIndex(where: { $0.id == entry.id }) {
+            next.customDNSEntries[idx] = entry
+            if next.selectedDNSID == entry.id.uuidString {
+                next.customDNS = entry.joinedValue
+            }
+        } else {
+            next.customDNSEntries.append(entry)
+            if isNew {
+                next.selectedDNSID = entry.id.uuidString
+                next.customDNS = entry.joinedValue
+            }
+        }
+        apply(next)
+    }
+
+    private func deleteCustomEntry(_ entry: UserSettings.CustomDNSEntry) {
+        var next = model.settings
+        next.customDNSEntries.removeAll { $0.id == entry.id }
+        if next.selectedDNSID == entry.id.uuidString {
+            next.selectedDNSID = "quad9"
+            next.customDNS = ""
+        }
+        apply(next)
+    }
+
+    private func apply(_ next: UserSettings) {
         do {
             _ = try next.dnsServers()
             try model.applySettings(next)
             errorMessage = nil
-            savedFeedback = true
         } catch {
-            savedFeedback = false
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct CustomDNSEditorSheet: View {
+    private struct AddressRow: Identifiable {
+        let id = UUID()
+        var text: String
+    }
+
+    let language: UserSettings.AppLanguage
+    let existingEntry: UserSettings.CustomDNSEntry?
+    let onSave: (UserSettings.CustomDNSEntry) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var name: String
+    @State private var rows: [AddressRow]
+    @State private var invalidRowIDs: Set<UUID> = []
+    @State private var errorMessage: String?
+
+    private var isDark: Bool { colorScheme == .dark }
+    private func t(_ text: LocalizedText) -> String { text.localized(in: language) }
+
+    init(language: UserSettings.AppLanguage, existingEntry: UserSettings.CustomDNSEntry?, onSave: @escaping (UserSettings.CustomDNSEntry) -> Void) {
+        self.language = language
+        self.existingEntry = existingEntry
+        self.onSave = onSave
+        _name = State(initialValue: existingEntry?.name ?? "")
+        let initialRows = (existingEntry?.addresses ?? []).filter { !$0.isEmpty }.map { AddressRow(text: $0) }
+        _rows = State(initialValue: initialRows.isEmpty ? [AddressRow(text: "")] : Array(initialRows.prefix(8)))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                SettingsBentoBackground()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t("名称"))
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(Color(.secondaryLabel))
+                            TextField(t("例如：Cloudflare 安全解析"), text: $name)
+                                .font(.body)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                                .background(inputBackground(invalid: false))
+                                .accessibilityIdentifier("customDNSNameField")
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(t("解析地址"))
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                Spacer()
+                                Text("\(rows.count) / 8")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(Color(.secondaryLabel))
+                            }
+
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                                HStack(spacing: 10) {
+                                    TextField(t("https://、tls:// 或 IP 地址"), text: binding(for: row.id))
+                                        .font(.system(.callout, design: .monospaced))
+                                        .autocorrectionDisabled()
+                                        .textInputAutocapitalization(.never)
+                                        .environment(\.layoutDirection, .leftToRight)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 11)
+                                        .background(inputBackground(invalid: invalidRowIDs.contains(row.id)))
+                                        .accessibilityIdentifier(index == 0 ? "customDNSField" : "customDNSField_\(index)")
+
+                                    if rows.count > 1 {
+                                        Button {
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                rows.removeAll { $0.id == row.id }
+                                                invalidRowIDs.remove(row.id)
+                                            }
+                                        } label: {
+                                            Image(systemName: "minus.circle.fill")
+                                                .font(.title3)
+                                                .foregroundStyle(.red)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
+                            if rows.count < 8 {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        rows.append(AddressRow(text: ""))
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Spacer()
+                                        Image(systemName: "plus.circle")
+                                        Text(t("添加备用/引导地址"))
+                                        Spacer()
+                                    }
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(DSTheme.sapphire)
+                                    .padding(.vertical, 11)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(DSTheme.sapphire.opacity(isDark ? 0.12 : 0.06))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .strokeBorder(DSTheme.sapphire.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Text(t("支持 https://、tls:// 或 IP，最多添加 8 个"))
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+
+                        Button {
+                            validateAndSave()
+                        } label: {
+                            Text(t("保存"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [Color(red: 0.14, green: 0.56, blue: 1.0), DSTheme.sapphire],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
+                                        .shadow(color: DSTheme.sapphire.opacity(0.28), radius: 8, y: 3)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
+                    }
+                    .padding(20)
+                }
+                .scrollIndicators(.hidden)
+            }
+            .navigationTitle(t(existingEntry == nil ? "添加自定义地址" : "编辑自定义地址"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func binding(for id: UUID) -> Binding<String> {
+        Binding(
+            get: { rows.first(where: { $0.id == id })?.text ?? "" },
+            set: { newValue in
+                if let idx = rows.firstIndex(where: { $0.id == id }) {
+                    rows[idx].text = newValue
+                    invalidRowIDs.remove(id)
+                }
+            }
+        )
+    }
+
+    private func inputBackground(invalid: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(isDark ? Color.black.opacity(0.28) : Color(.tertiarySystemGroupedBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        invalid ? Color.red.opacity(0.85) : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
+                        lineWidth: invalid ? 1.2 : 0.8
+                    )
+            )
+    }
+
+    private func validateAndSave() {
+        invalidRowIDs.removeAll()
+        var firstError: String?
+        var nonEmpty: [String] = []
+        for row in rows {
+            let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            var probe = UserSettings()
+            probe.customDNS = trimmed
+            do {
+                _ = try probe.dnsServers()
+                nonEmpty.append(trimmed)
+            } catch {
+                invalidRowIDs.insert(row.id)
+                if firstError == nil { firstError = error.localizedDescription }
+            }
+        }
+        if let firstError {
+            errorMessage = firstError
+            return
+        }
+        do {
+            let validated = try UserSettings.validateDNSAddressList(nonEmpty)
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName: String
+            if !trimmedName.isEmpty {
+                resolvedName = trimmedName
+            } else if let first = validated.first, let host = URLComponents(string: first)?.host, !host.isEmpty {
+                resolvedName = host
+            } else {
+                resolvedName = validated.first ?? t("自定义解析")
+            }
+            let entry = UserSettings.CustomDNSEntry(
+                id: existingEntry?.id ?? UUID(),
+                name: resolvedName,
+                addresses: validated
+            )
+            onSave(entry)
+            dismiss()
+        } catch {
             errorMessage = error.localizedDescription
         }
     }

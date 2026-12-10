@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import os
 
 @MainActor
 enum VPNConnectionAwaiter {
@@ -22,20 +23,26 @@ enum VPNConnectionAwaiter {
 enum ProviderMessageClient {
     typealias Transport = (Data, @escaping (Data?) -> Void) throws -> Void
     static func send(_ data: Data, timeout: TimeInterval = 20, using transport: Transport) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            let response = PendingProviderResponse(continuation)
-            response.deadline = Task {
-                do { try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000)) } catch { return }
-                response.finish(.failure(WARPError.message("隧道响应超时。")))
-            }
-            do {
-                try transport(data) { data in
-                    Task { @MainActor in
-                        response.finish(data.map(Result.success) ?? .failure(WARPError.message("隧道未返回响应。")))
-                    }
+        let response = PendingProviderResponse()
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                response.attach(continuation)
+                let deadlineTask = Task {
+                    do { try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000)) } catch { return }
+                    response.finish(.failure(WARPError.message("隧道响应超时。")))
                 }
-            } catch { response.finish(.failure(error)) }
-        }
+                response.setDeadline(deadlineTask)
+                do {
+                    try transport(data) { reply in
+                        response.finish(reply.map(Result.success) ?? .failure(WARPError.message("隧道未返回响应。")))
+                    }
+                } catch {
+                    response.finish(.failure(error))
+                }
+            }
+        }, onCancel: {
+            response.finish(.failure(CancellationError()))
+        })
     }
 }
 
@@ -48,15 +55,55 @@ enum DisconnectedPreparation {
     }
 }
 
-@MainActor
-private final class PendingProviderResponse {
-    private var continuation: CheckedContinuation<Data, Error>?
-    var deadline: Task<Void, Never>?
-    init(_ continuation: CheckedContinuation<Data, Error>) { self.continuation = continuation }
+private final class PendingProviderResponse: Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<Data, Error>?
+        var pendingResult: Result<Data, Error>?
+        var completed = false
+        var deadline: Task<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func attach(_ continuation: CheckedContinuation<Data, Error>) {
+        let immediate: Result<Data, Error>? = state.withLock { st in
+            if st.completed, let result = st.pendingResult {
+                st.pendingResult = nil
+                return result
+            }
+            st.continuation = continuation
+            return nil
+        }
+        if let immediate {
+            continuation.resume(with: immediate)
+        }
+    }
+
+    func setDeadline(_ task: Task<Void, Never>) {
+        let shouldCancel = state.withLock { st -> Bool in
+            if st.completed { return true }
+            st.deadline = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
     func finish(_ result: Result<Data, Error>) {
-        guard let continuation else { return }
-        self.continuation = nil
-        deadline?.cancel(); deadline = nil
-        continuation.resume(with: result)
+        let (continuation, deadline): (CheckedContinuation<Data, Error>?, Task<Void, Never>?) = state.withLock { st in
+            guard !st.completed else { return (nil, nil) }
+            st.completed = true
+            let cont = st.continuation
+            st.continuation = nil
+            let dl = st.deadline
+            st.deadline = nil
+            if cont == nil {
+                st.pendingResult = result
+            }
+            return (cont, dl)
+        }
+        deadline?.cancel()
+        continuation?.resume(with: result)
     }
 }

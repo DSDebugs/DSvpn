@@ -148,6 +148,7 @@ struct NodePickerSheet: View {
                 }
             }
         }
+        .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
     // MARK: - Live Exit Summary Card

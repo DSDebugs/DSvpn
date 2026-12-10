@@ -160,7 +160,7 @@ extension VPNModel {
 
                     if let best = bestCandidate,
                        best.endpoint != original.endpoint,
-                       baselineUDP == nil || best.delay < baselineUDP! {
+                       baselineUDP.map({ best.delay < $0 }) ?? true {
                         do {
                             let state = try await self.hotSwitch(to: best.endpoint, automatic: original.automatic, measurementCache: cached)
                             self.acceptRuntime(state, preservingVerification: false)
@@ -309,6 +309,10 @@ extension VPNModel {
         if (force && !connected) || cache?.kind != kind || cache?.addressFamily != family {
             if !connected { cache = nil; results = [:]; endpoints = [] }
         }
+        settingsDebounceTask?.cancel()
+        settingsDebounceTask = nil
+        secondaryProtocolTask?.cancel()
+        secondaryProtocolTask = nil
         let previous = preparationTask
         previous?.cancel()
         pendingAutoConnect = nil
@@ -374,6 +378,20 @@ extension VPNModel {
             scanning = false
             endBackgroundExecution()
             await connectAfterOptimizationIfReady()
+            if let secondary = deferredSecondaryProtocol,
+               !connected,
+               !busy,
+               generation == ticket,
+               addressFamily == family,
+               settings.automaticProtocolSelection {
+                scheduleSilentSecondaryPreparation(
+                    kind: secondary,
+                    family: family,
+                    configuration: configuration,
+                    force: force,
+                    ticket: ticket
+                )
+            }
         }
     }
 
@@ -436,8 +454,7 @@ extension VPNModel {
                 if settings.tunnelProtocol != winner {
                     settings.tunnelProtocol = winner
                     try? settings.save(root: offlineSettingsRoot)
-                    if offlineSettingsRoot == nil { UserDefaults.standard.set(winner.rawValue, forKey: "selectedProtocol") }
-                }
+                    }
                 if !connected, selected.kind != winner { selected = WARPEndpoint.placeholder(for: settings) }
                 cache = saved; apply(saved)
                 scanning = false; resumablePreparation = false
@@ -465,8 +482,7 @@ extension VPNModel {
                 if settings.tunnelProtocol != readyKind {
                     settings.tunnelProtocol = readyKind
                     try? settings.save(root: offlineSettingsRoot)
-                    if offlineSettingsRoot == nil { UserDefaults.standard.set(readyKind.rawValue, forKey: "selectedProtocol") }
-                }
+                        }
                 if selected.kind != readyKind { selected = WARPEndpoint.placeholder(for: settings) }
                 cache = saved; apply(saved)
                 preloadedKind = readyKind
@@ -475,6 +491,10 @@ extension VPNModel {
             cache = nil; results = [:]; endpoints = []
         }
 
+        settingsDebounceTask?.cancel()
+        settingsDebounceTask = nil
+        secondaryProtocolTask?.cancel()
+        secondaryProtocolTask = nil
         let previous = preparationTask
         previous?.cancel()
         pendingAutoConnect = nil
@@ -507,6 +527,7 @@ extension VPNModel {
             var failedProtocols: [WARPProtocol] = []
             var lastError: Error?
             var cancelledOrBudget = false
+            var deferredSecondaryProtocol: WARPProtocol?
 
             for (idx, stepKind) in protocolsToPrepare.enumerated() {
                 if Task.isCancelled || generation != ticket { cancelledOrBudget = true; break }
@@ -538,6 +559,13 @@ extension VPNModel {
                         apply(ready.cache)
                     }
                     Diagnostics.record("dual-auto step=\(idx + 1)/\(protocolsToPrepare.count) protocol=\(stepKind.rawValue) cache=\(ready.reusedCache ? "hit" : "saved")", process: "app")
+                    // Primary-First: once the first protocol succeeds in a 2-step dual-auto run,
+                    // finish immediately so the user can connect without waiting for the second protocol,
+                    // and defer the second protocol to a silent low-priority background task.
+                    if idx == 0 && protocolsToPrepare.count == 2 {
+                        deferredSecondaryProtocol = protocolsToPrepare[1]
+                        break
+                    }
                 } catch {
                     guard generation == ticket else { cancelledOrBudget = true; break }
                     if Task.isCancelled || error is CancellationError {
@@ -587,8 +615,7 @@ extension VPNModel {
                 if settings.tunnelProtocol != winner {
                     settings.tunnelProtocol = winner
                     try? settings.save(root: offlineSettingsRoot)
-                    if offlineSettingsRoot == nil { UserDefaults.standard.set(winner.rawValue, forKey: "selectedProtocol") }
-                }
+                    }
                 if selected.kind != winner { selected = WARPEndpoint.placeholder(for: settings) }
                 if let winnerCache = try? caches.load(for: winnerConfig) {
                     cache = winnerCache
@@ -655,6 +682,67 @@ extension VPNModel {
         }
     }
 
+    private func scheduleSilentSecondaryPreparation(
+        kind: WARPProtocol,
+        family: IPAddressFamily,
+        configuration: UserSettings,
+        force: Bool,
+        ticket: UUID
+    ) {
+        secondaryProtocolTask?.cancel()
+        secondaryProtocolTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self,
+                  !Task.isCancelled,
+                  self.generation == ticket,
+                  !self.connected,
+                  !self.busy,
+                  !self.scanning,
+                  self.addressFamily == family,
+                  self.settings.automaticProtocolSelection else { return }
+
+            let stepConfig = configuration.forProtocol(kind).connectionSettings
+            let preparation = NodePreparation(
+                accounts: self.accounts,
+                caches: self.caches,
+                registration: WARPRegistration(),
+                optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: self.checkpoints, userInitiated: false),
+                family: family,
+                settings: stepConfig,
+                checkpoints: self.checkpoints
+            )
+            do {
+                let ready = try await preparation.prepare(kind: kind, force: force) { _ in }
+                guard !Task.isCancelled,
+                      self.generation == ticket,
+                      !self.connected,
+                      !self.busy,
+                      !self.scanning,
+                      self.addressFamily == family,
+                      self.settings.automaticProtocolSelection else { return }
+
+                let winner = self.bestCachedProtocol(family: family)
+                Diagnostics.record("dual-auto silent-secondary protocol=\(kind.rawValue) cache=\(ready.reusedCache ? "hit" : "saved") winner=\(winner.rawValue)", process: "app")
+                if winner == kind, self.automaticSelection {
+                    if self.settings.tunnelProtocol != winner {
+                        self.settings.tunnelProtocol = winner
+                        try? self.settings.save(root: self.offlineSettingsRoot)
+                        }
+                    if self.selected.kind != winner { self.selected = WARPEndpoint.placeholder(for: self.settings) }
+                    self.cache = ready.cache
+                    self.apply(ready.cache)
+                }
+                let summary = self.dualComparisonSummary(winner: winner, family: family, failed: [])
+                self.message = summary
+                self.progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: summary)
+            } catch {
+                if !(Task.isCancelled || error is CancellationError) {
+                    Diagnostics.record("dual-auto silent-secondary protocol=\(kind.rawValue) skipped: \(error.localizedDescription)", process: "app")
+                }
+            }
+        }
+    }
+
     func dualComparisonSummary(winner: WARPProtocol, family: IPAddressFamily, failed: [WARPProtocol]) -> LocalizedText {
         let awgLat = lowestLatency(for: .awg, family: family)
         let wgLat = lowestLatency(for: .wg, family: family)
@@ -698,8 +786,7 @@ extension VPNModel {
         if settings.tunnelProtocol != keepKind {
             settings.tunnelProtocol = keepKind
             try? settings.save(root: offlineSettingsRoot)
-            if offlineSettingsRoot == nil { UserDefaults.standard.set(keepKind.rawValue, forKey: "selectedProtocol") }
-        }
+            }
         if selected.kind != keepKind { selected = WARPEndpoint.placeholder(for: settings) }
         if let existingCache = try? caches.load(for: keepConfig) {
             if !existingCache.results.contains(where: { $0.endpoint == benchmark.endpoint }),

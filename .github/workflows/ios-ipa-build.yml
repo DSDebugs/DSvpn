@@ -57,7 +57,6 @@ jobs:
 
       - name: Run Unit Tests (iOS Simulator)
         id: unit_tests
-        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail

@@ -326,6 +326,7 @@ extension ContentView {
                             .matchedGeometryEffect(id: "routingActivePill", in: routingSwitchNamespace)
                     }
                 }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .sensoryFeedback(.selection, trigger: model.settings.routing.mode)

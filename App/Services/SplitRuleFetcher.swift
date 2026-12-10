@@ -32,9 +32,24 @@ enum SplitRuleFetcher {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         // Bounded streaming: the byte limit is enforced while the body arrives, so an
         // oversized or endless response can never be fully buffered first.
-        return try await withCheckedThrowingContinuation { continuation in
-            BoundedRuleDownload(limit: maxBytes) { continuation.resume(with: $0) }.start(request: request)
-        }
+        let holder = LockedBox<BoundedRuleDownload?>(nil)
+        return try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let download = BoundedRuleDownload(limit: maxBytes) { result in
+                    holder.set(nil)
+                    continuation.resume(with: result)
+                }
+                holder.set(download)
+                if Task.isCancelled {
+                    download.cancel()
+                } else {
+                    download.start(request: request)
+                }
+            }
+        }, onCancel: {
+            holder.get()?.cancel()
+        })
     }
 
     static func fetchAndParse(urlString: String) async throws -> ParsedRuleSet {
@@ -53,6 +68,9 @@ enum SplitRuleFetcher {
                 downloaded = try await downloadBounded(url: candidate)
                 break
             } catch {
+                if Task.isCancelled || error is CancellationError {
+                    throw CancellationError()
+                }
                 lastError = error
             }
         }
@@ -503,7 +521,7 @@ enum SplitRuleFetcher {
 /// Streams a rule subscription body while enforcing a hard byte ceiling.
 /// Uses a data delegate rather than `URLSession.bytes`, because consuming that
 /// AsyncSequence element-by-element suspends once per byte.
-private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate {
+private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let limit: Int
     private let completion: (Result<Data, Error>) -> Void
     private var session: URLSession?
@@ -523,8 +541,19 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate {
         config.timeoutIntervalForResource = 45
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        lock.lock()
+        if settled {
+            lock.unlock()
+            session.invalidateAndCancel()
+            return
+        }
         self.session = session
+        lock.unlock()
         session.dataTask(with: request).resume()
+    }
+
+    func cancel() {
+        settle(.failure(CancellationError()))
     }
 
     private var tooLarge: Error { WARPError.message("规则文件超过 15 MB 限制。") }
