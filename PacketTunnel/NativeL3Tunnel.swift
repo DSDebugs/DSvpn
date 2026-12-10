@@ -721,7 +721,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 self.handleDirectTCPv6Locked(host: host, targetIPv6: targetIPv6, targetPort: targetPort, packet: origPacket)
                                 didIngestL4 = true
                                 continue
-                            case .proxyFakeIP(let qname, let fakeIP, let proto, let srcPort, let dstPort, let origPacket, let ihl):
+                            case .proxyFakeIP(let qname, let fakeIP, let proto, let srcPort, let dstPort, let origPacket, _):
                                 guard let rewritten = self.resolveOrQueueProxyFakeIPLocked(
                                     qname: qname, fakeIP: fakeIP, proto: proto,
                                     srcPort: srcPort, dstPort: dstPort, packet: origPacket,

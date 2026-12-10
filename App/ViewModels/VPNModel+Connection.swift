@@ -443,7 +443,7 @@ extension VPNModel {
         trace = ""
         let preferences = settings.connectionSettings
         guard endpoint.matches(preferences) else { throw WARPError.message("隧道设置与节点不匹配。") }
-        var redactedPreferences = preferences
+        let redactedPreferences = preferences
         let manager = self.manager ?? NETunnelProviderManager()
         let config = NETunnelProviderProtocol()
         config.providerBundleIdentifier = WARPConfiguration.providerID

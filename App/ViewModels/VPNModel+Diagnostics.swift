@@ -215,12 +215,6 @@ extension VPNModel {
 }
 
 extension VPNModel {
-}
-
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-
     static func redactSensitiveJSON(_ data: Data) -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: data) else {
             return String(decoding: data, as: UTF8.self)
@@ -233,7 +227,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 
     private static let sensitiveDiagnosticKeys: Set<String> = [
-        "exitproxypassword", "password", "privatekey", "token", "licensekey", "jwt", "secret"
+        "password", "privatekey", "token", "licensekey", "jwt", "secret"
     ]
 
     private static func redactObject(_ value: Any) -> Any {
@@ -258,4 +252,9 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
         }
         return value
     }
+}
+
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
