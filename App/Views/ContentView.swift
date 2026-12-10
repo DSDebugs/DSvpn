@@ -667,7 +667,7 @@ private struct PreparationStepTrack: View {
     }
 
     @ViewBuilder
-    private func privacyModeActivePill(option: PrivacyProtectionMode, isDark: Bool, pillTint: Color) -> some View {
+    private func privacyModeActivePill(option: UserSettings.PrivacyProtectionMode, isDark: Bool, pillTint: Color) -> some View {
         let topColor: Color = (isDark && option != .off) ? pillTint.opacity(0.85) : pillTint
         let bottomColor: Color = (isDark && option != .off) ? pillTint.opacity(0.55) : pillTint
         let strokeColor: Color = isDark
