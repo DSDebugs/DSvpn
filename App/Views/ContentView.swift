@@ -510,35 +510,7 @@ struct ContentView: View {
 
             HStack(spacing: 2) {
                 ForEach(UserSettings.PrivacyProtectionMode.allCases) { option in
-                    let isSelected = mode == option
-                    let pillTint: Color = {
-                        switch option {
-                        case .off: return isDark ? Color.white.opacity(0.18) : Color(.systemBackground)
-                        case .standard: return DSTheme.sapphire
-                        case .strict: return .orange
-                        }
-                    }()
-                    Button {
-                        guard !isSelected else { return }
-                        var value = model.settings
-                        value.privacyMode = option
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                            try? model.applySettings(value)
-                        }
-                    } label: {
-                        Text(t(LocalizedText(option.label)))
-                            .font(.caption.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? (option == .off && !isDark ? .primary : .white) : .secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background {
-                                if isSelected {
-                                    privacyModeActivePill(option: option, isDark: isDark, pillTint: pillTint)
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .sensoryFeedback(.selection, trigger: model.settings.privacyMode)
+                    privacyModeOptionButton(option: option, isSelected: mode == option)
                 }
             }
             .padding(3)
@@ -558,6 +530,40 @@ struct ContentView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
+    }
+
+    private func privacyModeOptionButton(option: UserSettings.PrivacyProtectionMode, isSelected: Bool) -> some View {
+        let pillTint: Color = {
+            switch option {
+            case .off: return isDark ? Color.white.opacity(0.18) : Color(.systemBackground)
+            case .standard: return DSTheme.sapphire
+            case .strict: return Color.orange
+            }
+        }()
+        let labelColor: Color = isSelected
+            ? (option == .off && !isDark ? Color.primary : Color.white)
+            : Color.secondary
+        return Button {
+            guard !isSelected else { return }
+            var value = model.settings
+            value.privacyMode = option
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                try? model.applySettings(value)
+            }
+        } label: {
+            Text(t(LocalizedText(option.label)))
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(labelColor)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background {
+                    if isSelected {
+                        privacyModeActivePill(option: option, isDark: isDark, pillTint: pillTint)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: model.settings.privacyMode)
     }
 
     @ViewBuilder
