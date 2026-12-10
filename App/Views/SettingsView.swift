@@ -827,6 +827,48 @@ private struct CacheDurationSelectionView: View {
         }
     }
 
+
+    private func cacheStatusCard(at now: Date) -> some View {
+        let ratio = max(0, min(1, model.cacheRemainingRatio(at: now)))
+        let statusText = model.cacheExpiryShortText(at: now)
+        let nodeCount = model.cache?.results.count ?? 0
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                SettingsGlassBadge(systemName: "clock.fill", tint: .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("当前缓存状态"))
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                    Text(nodeCount > 0 ? "\(statusText) · \(t("已缓存")) \(nodeCount) \(t("条线路"))" : statusText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(.label))
+                        .monospacedDigit()
+                }
+                Spacer()
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [.orange, .purple],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(ratio > 0 ? 8 : 0, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 5)
+        }
+        .padding(16)
+        .background(SettingsBentoCardSurface())
+    }
+
     var body: some View {
         ZStack {
             SettingsBentoBackground()
@@ -834,45 +876,7 @@ private struct CacheDurationSelectionView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
                     TimelineView(.everyMinute) { context in
-                        let now = context.date
-                        let ratio = max(0, min(1, model.cacheRemainingRatio(at: now)))
-                        let statusText = model.cacheExpiryShortText(at: now)
-                        let nodeCount = model.cache?.candidates.count ?? 0
-
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "clock.fill", tint: .orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t("当前缓存状态"))
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                    Text(nodeCount > 0 ? "\(statusText) · \(t("已缓存")) \(nodeCount) \(t("条线路"))" : statusText)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(.label))
-                                        .monospacedDigit()
-                                }
-                                Spacer()
-                            }
-
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
-                                    Capsule()
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [.orange, .purple],
-                                                startPoint: .leading,
-                                                endPoint: .trailing
-                                            )
-                                        )
-                                        .frame(width: max(ratio > 0 ? 8 : 0, geo.size.width * ratio))
-                                }
-                            }
-                            .frame(height: 5)
-                        }
-                        .padding(16)
-                        .background(SettingsBentoCardSurface())
+                        cacheStatusCard(at: context.date)
                     }
 
                     SettingsBentoSection(title: t("有效期设置")) {

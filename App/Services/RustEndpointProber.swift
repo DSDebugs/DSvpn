@@ -72,7 +72,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
         let fd: Int32
         do {
-            fd = try Self.makeConnectedUDPSocket(host: endpoint.host, port: endpoint.port)
+            fd = try Self.makeConnectedUDPSocket(host: endpoint.host, port: UInt16(endpoint.port))
         } catch {
             dsvpn_l4_free(l4)
             dsvpn_l3_free(l3)
@@ -346,8 +346,8 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         defer { freeaddrinfo(res) }
         let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
         guard fd >= 0 else { throw WARPError.message("无法创建探测 UDP 套接字。") }
-        var nonBlock: Int32 = 1
-        _ = ioctl(fd, FIONBIO, &nonBlock)
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         guard Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else {
             Darwin.close(fd)
             throw WARPError.message("探测 UDP 套接字连接失败。")

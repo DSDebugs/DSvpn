@@ -247,14 +247,14 @@ struct DiagnosticsView: View {
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     private var connectionStatusLabel: String {
-        if model.active { return t("已连接") }
-        if model.busy { return t("连接中") }
+        if model.connected { return t("已连接") }
+        if model.active { return t("连接中") }
         return t("未连接")
     }
 
     private var connectionStatusTint: Color {
-        if model.active { return DSTheme.emerald }
-        if model.busy { return .orange }
+        if model.connected { return DSTheme.emerald }
+        if model.active { return .orange }
         return Color(.secondaryLabel)
     }
 
@@ -292,7 +292,7 @@ struct DiagnosticsView: View {
                             )
                             overviewTile(
                                 title: t("缓存状态"),
-                                value: "\(model.cache?.candidates.count ?? 0) \(t("条线路"))",
+                                value: "\(model.cache?.results.count ?? 0) \(t("条线路"))",
                                 icon: "clock.fill",
                                 tint: .orange
                             )

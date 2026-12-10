@@ -130,7 +130,7 @@ struct SettingsBentoSection<Content: View>: View {
     init(
         title: String? = nil,
         footer: String? = nil,
-        @ViewBuilder content: () -> Content
+        @ViewBuilder content: @escaping () -> Content
     ) {
         self.title = title
         self.footer = footer
