@@ -64,12 +64,12 @@ enum EndpointProbe {
                     let batchSize = min(6, max(needed * 2, 4), state.pending.count)
                     let batch = Array(state.pending.prefix(batchSize))
                     let baseCount = state.completed.count
-                    try await withRustBridges(batch, account: account) { ports in
+                    try await withRustBridges(batch, account: account) { bridges in
                         try await withThrowingTaskGroup(of: Bool.self) { group in
                             for (offset, endpoint) in batch.enumerated() {
-                                let port = ports[offset]
+                                let (bridge, port) = bridges[offset]
                                 group.addTask {
-                                    try await retest(endpoint, port: port, settings: settings, deadline: deadline, count: baseCount + offset,
+                                    try await retest(endpoint, bridge: bridge, port: port, settings: settings, deadline: deadline, count: baseCount + offset,
                                         targetCount: targetCount, journal: journal, progress: progress)
                                 }
                             }
@@ -90,7 +90,7 @@ enum EndpointProbe {
         return state.completed
     }
 
-    private static func retest(_ endpoint: WARPEndpoint, port: UInt16, settings: UserSettings, deadline: TimeInterval, count: Int,
+    private static func retest(_ endpoint: WARPEndpoint, bridge: RustWARPProbeBridge, port: UInt16, settings: UserSettings, deadline: TimeInterval, count: Int,
         targetCount: Int, journal: OptimizationJournal,
         progress: @Sendable (PreparationUpdate) async -> Void) async throws -> Bool {
         let tier = settings.strength
@@ -114,7 +114,8 @@ enum EndpointProbe {
         }
         try Task.checkCancellation()
         try await journal.finish(result, endpoint: endpoint)
-        Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)", process: "probe")
+        let suffix = result == nil ? " (\(bridge.diagnosticSummary))" : ""
+        Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)\(suffix)", process: "probe")
         if let result { await progress(.sample(result)) }
         return result != nil
     }
@@ -135,9 +136,9 @@ enum EndpointProbe {
             try Task.checkCancellation()
             let wave = Array(nodes.dropFirst(offset).prefix(workers))
             await started(wave)
-            try await withRustBridges(wave, account: account) { ports in
+            try await withRustBridges(wave, account: account) { bridges in
                 try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
-                    for (endpoint, port) in zip(wave, ports) {
+                    for (endpoint, (_, port)) in zip(wave, bridges) {
                         group.addTask {
                             var outcome = try? await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: Double(settings.probeTimeout))
                             if outcome == nil {
@@ -156,18 +157,15 @@ enum EndpointProbe {
     }
 
     private static func withRustBridges<T>(_ nodes: [WARPEndpoint], account: WARPAccount,
-        body: ([UInt16]) async throws -> T) async throws -> T {
-        var bridges: [RustWARPProbeBridge] = []
-        var ports: [UInt16] = []
-        bridges.reserveCapacity(nodes.count)
-        ports.reserveCapacity(nodes.count)
-        defer { bridges.forEach { $0.close() } }
+        body: ([(RustWARPProbeBridge, UInt16)]) async throws -> T) async throws -> T {
+        var pairs: [(RustWARPProbeBridge, UInt16)] = []
+        pairs.reserveCapacity(nodes.count)
+        defer { pairs.forEach { $0.0.close() } }
         for node in nodes {
-            let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: node, account: account)
-            bridges.append(bridge)
-            ports.append(port)
+            let pair = try await RustWARPProbeBridge.start(endpoint: node, account: account)
+            pairs.append(pair)
         }
-        return try await body(ports)
+        return try await body(pairs)
     }
 
     struct Handshake {

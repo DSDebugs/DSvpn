@@ -107,6 +107,9 @@ enum FastHandshakeScreener {
                 let sentAt = ProcessInfo.processInfo.systemUptime
                 sendInitiation(fd: fd, kind: endpoint.kind, initPacket: initPkt)
                 slots.append(Slot(endpoint: endpoint, fd: fd, handle: handle, initPacket: initPkt, sentAt: sentAt))
+                if slots.count % 4 == 0 {
+                    Darwin.usleep(200)
+                }
             }
 
             guard !slots.isEmpty else { return [] }

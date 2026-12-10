@@ -7,7 +7,7 @@ import Network
 /// local 127.0.0.1 TCP port forwarding directly to `1.1.1.1:443` inside the WARP tunnel.
 /// Completely replaces legacy Go/Mihomo for foreground node latency & exit-location probing.
 final class RustWARPProbeBridge: @unchecked Sendable {
-    // 1.1.1.1 serves www.cloudflare.com /cdn-cgi/trace over HTTPS (TLS SNI www.cloudflare.com).
+    // 1.1.1.1 serves one.one.one.one /cdn-cgi/trace over HTTPS (TLS SNI one.one.one.one).
     private static let traceTargetIPv4: UInt32 = 0x0101_0101
     private static let traceTargetPort: UInt16 = 443
     private static let awgI1Suffix: [UInt8] = [
@@ -29,6 +29,12 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     private var localConn: NWConnection?
     private var tcpFlowID: UInt64 = 0
     private var pendingFromLocal = Data()
+    private var sentLocalEOF = false
+    private var handshakeCompleted = false
+    private var handshakeStartedAt: TimeInterval = 0
+    private var handshakeRetriesSent = 0
+    private var warpRxPackets = 0
+    private var warpTxPackets = 0
     private var warpLocalIP: UInt32 = 0xAC10_0002
     private var nextLocalPort: UInt16 = 52000
     private var scratchL3 = [UInt8](repeating: 0, count: 4096)
@@ -48,6 +54,12 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         close()
     }
 
+    var diagnosticSummary: String {
+        queue.sync {
+            "hs=\(handshakeCompleted ? 1 : 0) retries=\(handshakeRetriesSent) tx=\(warpTxPackets) rx=\(warpRxPackets)"
+        }
+    }
+
     /// Starts a pure-Rust WARP probe bridge and returns the bound `127.0.0.1` listener port.
     static func start(endpoint: WARPEndpoint, account: WARPAccount) async throws -> (bridge: RustWARPProbeBridge, port: UInt16) {
         guard let privData = Data(base64Encoded: account.privateKey), privData.count == 32,
@@ -58,11 +70,12 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         let r0: UInt8 = resBytes.count > 0 ? resBytes[0] : 0
         let r1: UInt8 = resBytes.count > 1 ? resBytes[1] : 0
         let r2: UInt8 = resBytes.count > 2 ? resBytes[2] : 0
+        let index = UInt32.random(in: 1...0x00FF_FFFF)
         let l3 = privData.withUnsafeBytes { privBuf -> OpaquePointer? in
             pubData.withUnsafeBytes { pubBuf in
                 guard let p1 = privBuf.bindMemory(to: UInt8.self).baseAddress,
                       let p2 = pubBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
-                return dsvpn_l3_new(p1, p2, 0, UInt32.random(in: 1...UInt32.max), r0, r1, r2)
+                return dsvpn_l3_new(p1, p2, 0, index, r0, r1, r2)
             }
         }
         guard let l3 else { throw WARPError.message("Rust BoringTun 实例创建失败。") }
@@ -156,6 +169,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
             tcpFlowID = 0
         }
         pendingFromLocal.removeAll(keepingCapacity: true)
+        sentLocalEOF = false
         localConn = conn
         nextLocalPort = nextLocalPort >= 58000 ? 52000 : (nextLocalPort &+ 1)
         tcpFlowID = dsvpn_l4_connect_tcp(l4, warpLocalIP, nextLocalPort, Self.traceTargetIPv4, Self.traceTargetPort)
@@ -212,6 +226,9 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
     private func initiateHandshakeLocked() {
         guard let l3 = l3Handle, udpFD >= 0 else { return }
+        if handshakeStartedAt == 0 {
+            handshakeStartedAt = ProcessInfo.processInfo.systemUptime
+        }
         if endpoint.kind == .awg {
             var i1 = [UInt8](repeating: 0, count: 2 + Self.awgI1Suffix.count)
             i1[0] = UInt8.random(in: 0...255)
@@ -241,6 +258,9 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         for _ in 0..<32 {
             let n = rxBuf.withUnsafeMutableBytes { Darwin.recv(udpFD, $0.baseAddress, 4096, 0) }
             if n <= 0 { break }
+            if rxBuf[0] == 2 {
+                handshakeCompleted = true
+            }
             var res = rxBuf.withUnsafeBufferPointer { src in
                 scratchL3.withUnsafeMutableBufferPointer { dst in
                     dsvpn_l3_decapsulate(l3, src.baseAddress, n, dst.baseAddress, cap)
@@ -253,12 +273,15 @@ final class RustWARPProbeBridge: @unchecked Sendable {
                 case DSVPN_L3_WRITE_TO_NETWORK:
                     if res.len > 0 {
                         _ = scratchL3.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, res.len, 0) }
+                        if res.len > 32 { warpTxPackets += 1 }
                     }
                     res = scratchL3.withUnsafeMutableBufferPointer { dst in
                         dsvpn_l3_decapsulate(l3, nil, 0, dst.baseAddress, cap)
                     }
                 case DSVPN_L3_WRITE_TO_TUNNEL_V4:
+                    handshakeCompleted = true
                     if res.len > 0 {
+                        warpRxPackets += 1
                         _ = scratchL3.withUnsafeBufferPointer { src in
                             dsvpn_l4_ingest_packet(l4, src.baseAddress, res.len)
                         }
@@ -275,6 +298,14 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
     private func tickLocked() {
         guard !closed, let l3 = l3Handle, udpFD >= 0 else { return }
+        if !handshakeCompleted, handshakeStartedAt > 0, handshakeRetriesSent < 3 {
+            let elapsed = ProcessInfo.processInfo.systemUptime - handshakeStartedAt
+            let nextThreshold = Double(handshakeRetriesSent + 1) * 0.75
+            if elapsed >= nextThreshold {
+                handshakeRetriesSent += 1
+                initiateHandshakeLocked()
+            }
+        }
         let cap = scratchL3.count
         let res = scratchL3.withUnsafeMutableBufferPointer { dst in
             dsvpn_l3_tick(l3, dst.baseAddress, cap)
@@ -298,14 +329,20 @@ final class RustWARPProbeBridge: @unchecked Sendable {
                 }
                 if sent > 0 { pendingFromLocal.removeFirst(sent) }
             }
-            let rcv = scratchL4.withUnsafeMutableBufferPointer { buf in
-                dsvpn_l4_tcp_recv(l4, tcpFlowID, buf.baseAddress, buf.count)
-            }
-            if rcv > 0, let conn = localConn {
-                let chunk = Data(scratchL4.prefix(rcv))
-                conn.send(content: chunk, completion: .contentProcessed { _ in })
-            } else if rcv == -2, let conn = localConn {
-                conn.send(content: nil, isComplete: true, completion: .contentProcessed { _ in })
+            while true {
+                let rcv = scratchL4.withUnsafeMutableBufferPointer { buf in
+                    dsvpn_l4_tcp_recv(l4, tcpFlowID, buf.baseAddress, buf.count)
+                }
+                if rcv > 0, let conn = localConn {
+                    let chunk = Data(scratchL4.prefix(rcv))
+                    conn.send(content: chunk, completion: .contentProcessed { _ in })
+                } else {
+                    if rcv == -2, !sentLocalEOF, let conn = localConn {
+                        sentLocalEOF = true
+                        conn.send(content: nil, isComplete: true, completion: .contentProcessed { _ in })
+                    }
+                    break
+                }
             }
             _ = dsvpn_l4_poll(l4, nowMs)
         }
@@ -323,6 +360,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
             }
             if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
                 _ = scratchL3.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, res.len, 0) }
+                if res.len > 32 { warpTxPackets += 1 }
             }
         }
     }
@@ -348,6 +386,8 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         guard fd >= 0 else { throw WARPError.message("无法创建探测 UDP 套接字。") }
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         guard Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else {
             Darwin.close(fd)
             throw WARPError.message("探测 UDP 套接字连接失败。")
@@ -356,7 +396,8 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     }
 
     private static func parseIPv4(_ s: String) -> UInt32? {
-        let parts = s.split(separator: ".").compactMap { UInt8($0) }
+        let raw = s.split(separator: "/").first.map(String.init) ?? s
+        let parts = raw.split(separator: ".").compactMap { UInt8($0) }
         guard parts.count == 4 else { return nil }
         return (UInt32(parts[0]) << 24) | (UInt32(parts[1]) << 16) | (UInt32(parts[2]) << 8) | UInt32(parts[3])
     }

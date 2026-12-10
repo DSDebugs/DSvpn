@@ -2,7 +2,7 @@ import Foundation
 import Network
 import Security
 
-/// A new TLS connection for each measurement, through a fixed-destination Mihomo listener.
+/// A new TLS connection for each measurement, through a pure-Rust WARP probe bridge to 1.1.1.1:443.
 final class NodeQualityProbe: @unchecked Sendable {
     enum Failure: Error { case transport, invalidResponse }
     struct TraceOutcome: Sendable {
@@ -22,7 +22,7 @@ final class NodeQualityProbe: @unchecked Sendable {
     init(port: UInt16, handshakeOnly: Bool) {
         self.handshakeOnly = handshakeOnly
         let tls = NWProtocolTLS.Options()
-        let hostname = "www.cloudflare.com"
+        let hostname = "one.one.one.one"
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
         sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
@@ -63,7 +63,7 @@ final class NodeQualityProbe: @unchecked Sendable {
             switch state {
             case .ready:
                 if self.handshakeOnly { self.succeed(location: nil); return }
-                let request = "GET /cdn-cgi/trace HTTP/1.0\r\nHost: www.cloudflare.com\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
+                let request = "GET /cdn-cgi/trace HTTP/1.0\r\nHost: one.one.one.one\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
                 self.connection.send(content: Data(request.utf8), completion: .contentProcessed { error in
                     if let error { self.finish(.failure(error)) } else { self.read() }
                 })

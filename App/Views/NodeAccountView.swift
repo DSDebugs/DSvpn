@@ -59,10 +59,12 @@ struct NodeAccountView: View {
                                 Button {
                                     guard model.settings.accountMode != mode else { return }
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    do {
-                                        try model.setAccountMode(mode)
-                                    } catch {
-                                        statusAlert = error.localizedDescription
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        do {
+                                            try model.setAccountMode(mode)
+                                        } catch {
+                                            statusAlert = error.localizedDescription
+                                        }
                                     }
                                 } label: {
                                     Text(t(LocalizedText(mode.label)))
@@ -103,6 +105,7 @@ struct NodeAccountView: View {
                     .background(cardSurface)
                 }
 
+                if model.settings.accountMode == .personal {
                 // Bound Personal Account Status Card (if logged in)
                 if let acct = model.personalAccount, acct.isRegistered {
                     VStack(alignment: .leading, spacing: 8) {
@@ -323,7 +326,9 @@ struct NodeAccountView: View {
                     .padding(16)
                     .background(cardSurface)
                 }
+                }
             }
+                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: model.settings.accountMode)
                 .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
                 .padding(.top, SettingsBentoMetrics.topPadding)
                 .padding(.bottom, SettingsBentoMetrics.bottomPadding)
