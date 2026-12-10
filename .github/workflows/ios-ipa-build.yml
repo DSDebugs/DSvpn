@@ -15,6 +15,9 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Enable Continue-After-Errors in Xcode
+        run: defaults write com.apple.dt.Xcode PBXBuildsContinueAfterErrors -bool YES
+
       - name: Cache RustL3 Cargo Dependencies
         uses: actions/cache@v4
         with:
@@ -28,6 +31,7 @@ jobs:
             rust-l3-${{ runner.os }}-
 
       - name: Run Rust Core Unit Tests
+        id: rust_tests
         shell: bash
         run: |
           set -o pipefail
@@ -35,6 +39,7 @@ jobs:
           cargo test --manifest-path RustL3/Cargo.toml -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
 
       - name: Build Native Rust L3/L4 Core (Device & Simulator)
+        id: rust_build
         shell: bash
         run: |
           set -o pipefail
@@ -43,6 +48,7 @@ jobs:
           bash Scripts/build_rust_l3.sh aarch64-apple-ios-sim 2>&1 | tee build/logs/rust-l3-sim.log
 
       - name: Generate Xcode Project
+        id: bootstrap
         shell: bash
         run: |
           set -o pipefail
@@ -50,6 +56,8 @@ jobs:
           bash Scripts/bootstrap.sh 2>&1 | tee build/logs/bootstrap.log
 
       - name: Run Unit Tests (iOS Simulator)
+        id: unit_tests
+        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
@@ -72,6 +80,8 @@ jobs:
             test 2>&1 | tee build/logs/xcodebuild-test.log
 
       - name: Build Unsigned Release App
+        id: release_build
+        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
@@ -89,6 +99,7 @@ jobs:
             build 2>&1 | tee build/logs/xcodebuild.log
 
       - name: Package Unsigned IPA
+        if: steps.unit_tests.outcome == 'success' && steps.release_build.outcome == 'success'
         shell: bash
         run: |
           set -o pipefail
@@ -100,6 +111,7 @@ jobs:
           ls -lh build/DSVPN-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
+        if: steps.unit_tests.outcome == 'success' && steps.release_build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: DSVPN-unsigned-ipa
@@ -107,7 +119,7 @@ jobs:
           if-no-files-found: error
 
       - name: Collect Build Error Summary
-        if: failure()
+        if: failure() || steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success'
         shell: bash
         run: |
           mkdir -p build/logs
@@ -116,20 +128,29 @@ jobs:
             echo "Commit: ${{ github.sha }}"
             echo "Ref: ${{ github.ref }}"
             echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Unit Tests Outcome: ${{ steps.unit_tests.outcome }}"
+            echo "Release Build Outcome: ${{ steps.release_build.outcome }}"
             echo ""
-            for lf in build/logs/xcodebuild.log build/logs/xcodebuild-test.log build/logs/bootstrap.log build/logs/rust-l3-test.log build/logs/rust-l3-device.log build/logs/rust-l3-sim.log; do
+            for lf in build/logs/xcodebuild-test.log build/logs/xcodebuild.log build/logs/bootstrap.log build/logs/rust-l3-test.log build/logs/rust-l3-device.log build/logs/rust-l3-sim.log; do
               if [ -f "$lf" ]; then
-                echo "--- $lf ---"
-                grep -n -C 3 -E "error:|fatal error:|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*|ld: |Undefined symbol" "$lf" || tail -n 80 "$lf"
+                echo "=== $lf (All Errors & Failed Tests) ==="
+                grep -n -E "error:|fatal error:|ld: |Undefined symbol|Test Case .* failed|failed -|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*" "$lf" | awk '!seen[$0]++' || tail -n 60 "$lf"
+                echo ""
               fi
             done
           } > build/logs/error-summary.txt
 
       - name: Upload Build Error Logs Artifact
-        if: failure()
+        if: failure() || steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success'
         uses: actions/upload-artifact@v4
         with:
           name: DSVPN-build-error-logs
           path: build/logs/
           retention-days: 14
           if-no-files-found: ignore
+
+      - name: Fail Job If Tests or Release Build Failed
+        if: steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success'
+        run: |
+          echo "Unit tests: ${{ steps.unit_tests.outcome }}, Release build: ${{ steps.release_build.outcome }}" >&2
+          exit 1
