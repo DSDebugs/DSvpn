@@ -288,7 +288,8 @@ extension NativeL3Tunnel {
             return
         }
 
-        if directTCPFlows.count >= 256, let oldest = directTCPFlows.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
+        while directTCPFlows.count >= Self.maxDirectTCPFlows,
+              let oldest = directTCPFlows.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
             closeDirectTCPFlowLocked(flowID: oldest, abort: true)
         }
 
@@ -413,6 +414,8 @@ extension NativeL3Tunnel {
 
         // 2. Pump App -> Server bytes from smoltcp into NWTCPConnection
         let activeIDs = Array(directTCPFlows.keys)
+        let perFlowWriteLimit = isLowMemoryMode ? 65_536 : 131_072
+        var totalPendingWriteBytes = directTCPFlows.values.reduce(0) { $0 + $1.pendingWrite.count }
         var needSecondPoll = false
         for flowID in activeIDs {
             guard let flow = directTCPFlows[flowID] else { continue }
@@ -423,9 +426,9 @@ extension NativeL3Tunnel {
                     startDirectTCPReadLocked(flow: flow)
                 }
             }
-            // Backpressure: pause reading from smoltcp if remote write queue already holds >= 512 KiB.
+            // Backpressure: cap per-flow (128 KiB / 64 KiB under pressure) and global (2 MiB) write buffers.
             let n: Int
-            if flow.pendingWrite.count < 524_288 {
+            if flow.pendingWrite.count < perFlowWriteLimit && totalPendingWriteBytes < 2_097_152 {
                 let bufCap = l4Scratch.count
                 n = l4Scratch.withUnsafeMutableBufferPointer { buf in
                     dsvpn_l4_tcp_recv(l4Stack, flowID, buf.baseAddress, bufCap)
@@ -436,6 +439,7 @@ extension NativeL3Tunnel {
             if n > 0 {
                 let chunk = Data(l4Scratch.prefix(n))
                 flow.pendingWrite.append(chunk)
+                totalPendingWriteBytes += n
                 flow.lastActive = ProcessInfo.processInfo.systemUptime
                 statsLock.withLock {
                     $0.tx &+= UInt64(n)
@@ -722,6 +726,7 @@ extension NativeL3Tunnel {
         proxyRevDNAT.removeAll(keepingCapacity: true)
         directDNSCache.removeAll(keepingCapacity: true)
         sniCheckedFlows.removeAll(keepingCapacity: true)
+        sniCheckedOrder.removeAll(keepingCapacity: true)
         resetPhase2StateLocked()
     }
 

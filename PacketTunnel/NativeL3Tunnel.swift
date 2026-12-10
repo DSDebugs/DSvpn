@@ -36,6 +36,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
     weak var provider: NEPacketTunnelProvider?
     let queue = DispatchQueue(label: "com.DSVPN.l3.engine", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<UInt8>()
     let statsLock = OSAllocatedUnfairLock(initialState: (rx: UInt64(0), tx: UInt64(0), pIn: UInt64(0), pOut: UInt64(0), lastRx: TimeInterval(0), lastTx: TimeInterval(0)))
 
     var handle: OpaquePointer?
@@ -143,6 +144,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var nextProxyDNSTxID: UInt16 = 1
     var nextProxyDNSPort: UInt16 = 45000
     var sniCheckedFlows = Set<String>()
+    var sniCheckedOrder: [String] = []
+    var isLowMemoryMode = false
     var privacyMode: UserSettings.PrivacyProtectionMode = .standard
     var proxyDoHURL: URL? = URL(string: UserSettings.defaultProxyDoHURL)
     var directDoHURL: URL? = URL(string: UserSettings.defaultDirectDoHURL)
@@ -182,6 +185,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private static let idleThresholdSeconds: TimeInterval = 3.0
     static let protoV4 = NSNumber(value: AF_INET)
     static let protoV6 = NSNumber(value: AF_INET6)
+    static let maxDirectTCPFlows = 96
     static let maxDirectUDPFlows = 128
     static let directUDPIdleTimeout: TimeInterval = 60
 
@@ -197,6 +201,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
     init(provider: NEPacketTunnelProvider) {
         self.provider = provider
+        self.queue.setSpecific(key: queueKey, value: 1)
     }
 
     deinit {
@@ -378,6 +383,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     func exitSleepAndWake(reason: String = "wake") {
         queue.async { [weak self] in
             guard let self, self.running else { return }
+            self.isLowMemoryMode = false
             if let st = self.l4Stack { dsvpn_l4_set_low_memory(st, 0) }
             if let st = self.inTunnelStack { dsvpn_l4_set_low_memory(st, 0) }
             self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
@@ -477,9 +483,14 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     func stop() {
-        queue.sync {
-            self.running = false
-            self.teardownLocked()
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            running = false
+            teardownLocked()
+        } else {
+            queue.sync {
+                self.running = false
+                self.teardownLocked()
+            }
         }
     }
 
@@ -618,7 +629,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     self.pollL4AndPumpLocked()
                     self.flushExpiredDirectTCPFlowsLocked()
                 }
-                if !self.pendingProxyDNAT.isEmpty || !self.inFlightProxyDNS.isEmpty {
+                if !self.pendingProxyDNAT.isEmpty || !self.pendingProxyDNATv6.isEmpty || !self.inFlightProxyDNS.isEmpty {
                     self.flushExpiredProxyDNATLocked()
                 }
                 if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
@@ -632,6 +643,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                    self.directUDPSessions.isEmpty,
                    self.pendingDirectDNS.isEmpty,
                    self.pendingProxyDNAT.isEmpty,
+                   self.pendingProxyDNATv6.isEmpty,
                    self.inFlightProxyDNS.isEmpty {
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - self.lastPacketActivityUptime >= Self.idleThresholdSeconds {

@@ -182,6 +182,15 @@ extension VPNModel {
     func performAutoFailover() async {
         guard connected, settings.autoFailover, automaticSelection, !switching, !measuring, let cache else { return }
         let previous = runtimeState
+        if let diskState = try? ActiveTunnelStore().load(),
+           let previous,
+           diskState.sessionID == previous.sessionID,
+           diskState.revision > previous.revision {
+            acceptRuntime(diskState)
+            if (try? await LiveNodeProbe.verify(settings: effectiveSettings, minimumTimeout: 8)) != nil {
+                return
+            }
+        }
         let alternatives = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements)
             .filter { $0 != selected }
         guard !alternatives.isEmpty else { return }

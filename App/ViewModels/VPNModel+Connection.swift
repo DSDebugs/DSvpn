@@ -42,7 +42,8 @@ extension VPNModel {
         switchingTargetID = endpoint.id
         nodeSwitchError = nil
         invalidateVerification()
-        switchingTask = Task { [self] in
+        switchingTask = Task { [weak self] in
+            guard let self else { return }
             defer {
                 switching = false
                 switchingTargetID = nil
@@ -70,7 +71,8 @@ extension VPNModel {
         guard !switching else { return }
         let running = effectiveSettings
         switching = true; invalidateVerification(); message = "正在检查 \(kind.label) 本地缓存"
-        switchingTask = Task { [self] in
+        switchingTask = Task { [weak self] in
+            guard let self else { return }
             var disconnectingForPreparation = false
             do {
                 if let cached = try CachedTunnelTarget.load(kind: kind, running: running, latest: settings, accounts: accounts, caches: caches),
@@ -303,7 +305,8 @@ extension VPNModel {
     func verifyRestoredTunnel() {
         guard hasLoadedVPNStatus, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil,
               let runtime = runtimeState else { return }
-        connectionTask = Task { [self] in
+        connectionTask = Task { [weak self] in
+            guard let self else { return }
             defer { connectionTask = nil; endBackgroundExecution() }
             do {
                 // Nudge PacketTunnel to rebuild UDP socket & handshake after device sleep/wake.
@@ -412,7 +415,8 @@ extension VPNModel {
         userInitiatedConnectPending = true
         stoppingConnection = false
         authorizingVPN = true
-        connectionTask = Task { [self] in
+        connectionTask = Task { [weak self] in
+            guard let self else { return }
             if needsInitialSplitRuleSync {
                 connectionProgress = "正在同步分流规则"
                 _ = await refreshAllSplitRules(onlyDue: true)

@@ -158,6 +158,20 @@ final class VPNModel {
     @ObservationIgnored private var testBackgroundDeadline: Task<Void, Never>?
     #endif
     @ObservationIgnored var initialized = false
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        pathMonitor?.cancel()
+        trafficPollTask?.cancel()
+        preparationTask?.cancel()
+        measurementTask?.cancel()
+        switchingTask?.cancel()
+        connectionTask?.cancel()
+        diagnosticsReportTask?.cancel()
+        #if DEBUG
+        testBackgroundDeadline?.cancel()
+        #endif
+    }
     @ObservationIgnored var foreground = true
     @ObservationIgnored var taskFingerprint: String?
     @ObservationIgnored var taskCacheLifetime: TimeInterval?
@@ -541,7 +555,6 @@ final class VPNModel {
             while !Task.isCancelled {
                 guard let self, self.foreground, self.connected else { break }
                 TrafficStatsStore.shared.touchViewerHeartbeat()
-                self.reloadPersistedTraffic()
                 if let data = try? await ProviderMessageClient.send(
                     Data("traffic".utf8),
                     timeout: 1.2,

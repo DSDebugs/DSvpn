@@ -356,8 +356,19 @@ extension NativeL3Tunnel {
 
         let key = "\(proto):\(srcIP):\(srcPort):\(dstIP):\(dstPort)"
         if sniCheckedFlows.contains(key) { return .allow }
-        if sniCheckedFlows.count >= 512 { sniCheckedFlows.removeAll(keepingCapacity: true) }
+        if sniCheckedFlows.count >= 512 {
+            let dropCount = min(256, sniCheckedOrder.count)
+            for oldKey in sniCheckedOrder.prefix(dropCount) {
+                sniCheckedFlows.remove(oldKey)
+            }
+            sniCheckedOrder.removeFirst(dropCount)
+            if sniCheckedFlows.count >= 512 {
+                sniCheckedFlows.removeAll(keepingCapacity: true)
+                sniCheckedOrder.removeAll(keepingCapacity: true)
+            }
+        }
         sniCheckedFlows.insert(key)
+        sniCheckedOrder.append(key)
 
         var hostBuf = [UInt8](repeating: 0, count: 256)
         let hostLen = packet.withUnsafeBytes { buf -> Int in

@@ -120,8 +120,12 @@ extension NativeL3Tunnel {
 
         let flags = packet[53]
         guard (flags & 0x02) != 0 && (flags & 0x10) == 0 else { return }
-        guard directTCPFlows.count < 200, let targetHost = host, !targetHost.isEmpty,
+        guard let targetHost = host, !targetHost.isEmpty,
               let nwPort = NWEndpoint.Port(rawValue: targetPort) else { return }
+        while directTCPFlows.count >= Self.maxDirectTCPFlows,
+              let oldest = directTCPFlows.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
+            closeDirectTCPFlowLocked(flowID: oldest, abort: true)
+        }
 
         let flowID = targetIPv6.withUnsafeBytes { buf -> UInt64 in
             guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }

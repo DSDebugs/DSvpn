@@ -34,18 +34,11 @@ extension NativeL3Tunnel {
         let maxFakeIPs: Int = isCritical ? 256 : 1024
         let maxLogs: Int = isCritical ? 20 : 60
         let maxDirectUDP: Int = isCritical ? 16 : 64
+        let maxRevDNAT: Int = isCritical ? 128 : 512
 
-        // 0. Downshift Rust smoltcp TCP buffer size (64 KiB -> 16 KiB) for new connections under memory pressure.
-        if let appStack = l4Stack {
-            dsvpn_l4_set_low_memory(appStack, 1)
-            _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP)
-        }
-        if let tunnelStack = inTunnelStack {
-            dsvpn_l4_set_low_memory(tunnelStack, 1)
-            _ = dsvpn_l4_purge_under_pressure(tunnelStack, 1)
-        }
+        isLowMemoryMode = true
 
-        // 1. Evict oldest direct TCP flows in Swift+Rust lockstep so no NWTCPConnection/NWConnection leaks.
+        // 1. Evict oldest direct TCP flows in Swift first (cancels NWTCPConnection/NWConnection AND aborts Rust socket in lockstep).
         if directTCPFlows.count > maxDirectTCP {
             let sorted = directTCPFlows.values.sorted { $0.lastActive < $1.lastActive }
             let excess = directTCPFlows.count - maxDirectTCP
@@ -54,9 +47,7 @@ extension NativeL3Tunnel {
             }
         }
 
-        // 2. Evict oldest double-hop flows in Swift+Rust lockstep (releases inTunnelLocalPorts; never touches DoT flow).
-
-        // 3. Evict excess direct UDP NAT sessions.
+        // 2. Evict excess direct UDP NAT sessions.
         while directUDPSessions.count > maxDirectUDP {
             if let oldestKey = directUDPMeta.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
                 directUDPSessions.removeValue(forKey: oldestKey)?.cancel()
@@ -66,12 +57,13 @@ extension NativeL3Tunnel {
             }
         }
 
-        // 4. Shrink DNS / SNI / DNAT caches and tear down idle DoT session only when truly idle.
+        // 3. Shrink DNS / SNI / DNAT / Reverse-DNAT caches and tear down idle DoT session before purging Rust stacks.
         if isCritical {
             directDNSCache.removeAll(keepingCapacity: false)
             proxyDNSCache.removeAll(keepingCapacity: false)
             proxyDNSv6Cache.removeAll(keepingCapacity: false)
             sniCheckedFlows.removeAll(keepingCapacity: false)
+            sniCheckedOrder.removeAll(keepingCapacity: false)
             pendingProxyDNAT.removeAll(keepingCapacity: false)
             pendingProxyDNATv6.removeAll(keepingCapacity: false)
             if let session = inTunnelDoTSession,
@@ -85,7 +77,32 @@ extension NativeL3Tunnel {
             proxyDNSv6Cache = proxyDNSv6Cache.filter { $0.value.expiresAt > now }
             if sniCheckedFlows.count > 256 {
                 sniCheckedFlows.removeAll(keepingCapacity: false)
+                sniCheckedOrder.removeAll(keepingCapacity: false)
             }
+        }
+
+        if proxyRevDNAT.count > maxRevDNAT {
+            let dropCount = proxyRevDNAT.count - maxRevDNAT
+            for key in proxyRevDNAT.sorted(by: { $0.value.lastUsed < $1.value.lastUsed }).prefix(dropCount).map(\.key) {
+                proxyRevDNAT.removeValue(forKey: key)
+            }
+        }
+        if proxyRevDNATv6.count > maxRevDNAT {
+            let dropCount = proxyRevDNATv6.count - maxRevDNAT
+            for key in proxyRevDNATv6.sorted(by: { $0.value.lastUsed < $1.value.lastUsed }).prefix(dropCount).map(\.key) {
+                proxyRevDNATv6.removeValue(forKey: key)
+            }
+        }
+
+        // 4. Downshift Rust smoltcp TCP buffer size (64 KiB -> 16 KiB) and purge any remaining closed/orphaned Rust sockets & queues.
+        if let appStack = l4Stack {
+            dsvpn_l4_set_low_memory(appStack, 1)
+            _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP)
+        }
+        if let tunnelStack = inTunnelStack {
+            dsvpn_l4_set_low_memory(tunnelStack, 1)
+            let keepInTunnel = inTunnelDoTSession == nil ? 0 : 1
+            _ = dsvpn_l4_purge_under_pressure(tunnelStack, keepInTunnel)
         }
 
         if let filter = filterLock.withLock({ $0 }) {

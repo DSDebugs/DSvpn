@@ -58,6 +58,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let maxLogEntries = 200
     private let maxDNSCache = 256
     private let maxDirectIPSet = 235
+    private let maxDirectIPCandidateHits = 1024
     private let directIPEvictHits = 3
 
     init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = []) {
@@ -166,6 +167,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 st.directIPCandidateHits.removeValue(forKey: ip)
                 changed = true
             } else {
+                if st.directIPCandidateHits[ip] == nil && st.directIPCandidateHits.count >= maxDirectIPCandidateHits {
+                    st.directIPCandidateHits.removeAll(keepingCapacity: true)
+                }
                 st.directIPCandidateHits[ip] = hits
             }
         }
@@ -234,6 +238,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if !st.fakeIPv6DecisionCache.isEmpty {
                 freed += st.fakeIPv6DecisionCache.count
                 st.fakeIPv6DecisionCache.removeAll(keepingCapacity: false)
+            }
+            if !st.directIPCandidateHits.isEmpty {
+                freed += st.directIPCandidateHits.count
+                st.directIPCandidateHits.removeAll(keepingCapacity: false)
             }
             return freed
         }
