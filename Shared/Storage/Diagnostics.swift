@@ -63,13 +63,74 @@ enum Diagnostics {
 
     static func read(_ process: String) -> String {
         lock.lock(); defer { lock.unlock() }
+        return readUnlocked(process)
+    }
+
+    static func readMerged(_ processes: [String]) -> String {
+        lock.lock(); defer { lock.unlock() }
+        var entries: [(timestamp: String, order: Int, text: String)] = []
+        var order = 0
+        for process in processes {
+            let content = readUnlocked(process)
+            guard !content.isEmpty else { continue }
+            var currentTS = ""
+            var currentLines: [String] = []
+            for rawLine in content.split(separator: "\n", omittingEmptySubsequences: true) {
+                let line = String(rawLine)
+                if let ts = isoTimestampPrefix(line) {
+                    if !currentLines.isEmpty {
+                        entries.append((currentTS, order, currentLines.joined(separator: "\n")))
+                        order += 1
+                        currentLines.removeAll(keepingCapacity: true)
+                    }
+                    currentTS = ts
+                    currentLines.append(line)
+                } else {
+                    currentLines.append(line)
+                }
+            }
+            if !currentLines.isEmpty {
+                entries.append((currentTS, order, currentLines.joined(separator: "\n")))
+                order += 1
+            }
+        }
+        entries.sort {
+            if $0.timestamp != $1.timestamp {
+                if $0.timestamp.isEmpty { return false }
+                if $1.timestamp.isEmpty { return true }
+                return $0.timestamp < $1.timestamp
+            }
+            return $0.order < $1.order
+        }
+        return entries.map(\.text).joined(separator: "\n")
+    }
+
+    private static func readUnlocked(_ process: String) -> String {
         guard let root = try? WARPConfiguration.container() else { return "" }
         let archive = (try? String(contentsOf: root.appendingPathComponent("\(process).log.1"), encoding: .utf8)) ?? ""
         let current = (try? String(contentsOf: root.appendingPathComponent("\(process).log"), encoding: .utf8)) ?? ""
         let combined = archive + current
         if combined.utf8.count > Int(maxBytes) {
-            return String(combined.suffix(Int(maxBytes)))
+            let tail = String(combined.suffix(Int(maxBytes)))
+            if let nl = tail.firstIndex(of: "\n") {
+                return String(tail[tail.index(after: nl)...])
+            }
+            return tail
         }
         return combined
+    }
+
+    private static func isoTimestampPrefix(_ line: String) -> String? {
+        guard line.count >= 20 else { return nil }
+        let idx4 = line.index(line.startIndex, offsetBy: 4)
+        let idx7 = line.index(line.startIndex, offsetBy: 7)
+        let idx10 = line.index(line.startIndex, offsetBy: 10)
+        let idx13 = line.index(line.startIndex, offsetBy: 13)
+        let idx16 = line.index(line.startIndex, offsetBy: 16)
+        let idx19 = line.index(line.startIndex, offsetBy: 19)
+        let idx20 = line.index(line.startIndex, offsetBy: 20)
+        guard line[idx4] == "-", line[idx7] == "-", line[idx10] == "T",
+              line[idx13] == ":", line[idx16] == ":", line[idx19] == "Z" else { return nil }
+        return String(line[..<idx20])
     }
 }

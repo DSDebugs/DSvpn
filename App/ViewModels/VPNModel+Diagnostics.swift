@@ -132,7 +132,7 @@ extension VPNModel {
                     text += "Checkpoint: " + String(decoding: data, as: UTF8.self) + "\n"
                 }
             }
-            let logs = ["app", "probe", "tunnel"].map(Diagnostics.read).joined(separator: "\n")
+            let logs = Diagnostics.readMerged(["app", "probe", "tunnel"])
             return (text, logs)
         }
         let provider = await providerDiagnostics()

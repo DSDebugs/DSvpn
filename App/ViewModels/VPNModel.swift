@@ -129,8 +129,10 @@ final class VPNModel {
     var cache: NodeCache?
     @ObservationIgnored var manager: NETunnelProviderManager?
     var personalAccount: WARPAccount? = KeychainAccountStore(slot: .personal).loadSafe(.awg)
+    var savedPersonalAccounts: [WARPAccount] = PersonalAccountLibraryStore().loadAllSafe()
     var accounts: KeychainAccountStore { KeychainAccountStore.forSettings(effectiveSettings) }
     @ObservationIgnored let personalAccounts = KeychainAccountStore(slot: .personal)
+    @ObservationIgnored let personalAccountLibrary = PersonalAccountLibraryStore()
     @ObservationIgnored let caches = NodeCacheStore()
     @ObservationIgnored let checkpoints = OptimizationCheckpointStore()
     @ObservationIgnored var preparationTask: Task<Void, Never>?
@@ -275,7 +277,7 @@ final class VPNModel {
         }
         if foreground, active, selected.kind != settings.tunnelProtocol {
             beginProtocolSwitch(to: settings.tunnelProtocol, previousSettings: settings.forProtocol(selected.kind))
-        } else { startPreparation(allowOptimization: foreground) }
+        } else { startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization) }
     }
 
     func selectProtocol(_ kind: WARPProtocol) {
@@ -380,7 +382,7 @@ final class VPNModel {
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
         }
         if changed || old.cacheLifetime != value.cacheLifetime || (preferenceChanged && value.protocolPreference == .auto) {
-            startPreparation()
+            startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization)
         }
     }
 
@@ -398,7 +400,7 @@ final class VPNModel {
         }
         if offlineSettingsRoot == nil { networkAccessPrimer.start() }
         if pendingAutoConnect == generation { Task { await connectAfterOptimizationIfReady() } }
-        else { startPreparation() }
+        else { startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization) }
         verifyRestoredTunnel()
         updateWatchdog()
         updateTrafficPolling()

@@ -275,8 +275,111 @@ struct KeychainAccountStore: AccountStoring {
         for s in [AccountSlot.anonymous, AccountSlot.personal] {
             try KeychainAccountStore(slot: s).deleteSlot()
         }
+        try PersonalAccountLibraryStore().clear()
         if let dir = try? WARPConfiguration.container().appendingPathComponent("warp-accounts", isDirectory: true) {
             try? FileManager.default.removeItem(at: dir)
+        }
+    }
+}
+
+struct PersonalAccountLibraryStore: Sendable {
+    private let storageKey = "personal.library"
+    private let fallbackFilename = "personal-library.json"
+
+    private func keychainQuery() -> [String: Any]? {
+        guard let group = AppIdentity.effectiveKeychainGroup else { return nil }
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: AppIdentity.keychainService,
+            kSecAttrAccount as String: storageKey,
+            kSecAttrAccessGroup as String: group
+        ]
+    }
+
+    private func fallbackURL() throws -> URL {
+        let dir = try WARPConfiguration.container().appendingPathComponent("warp-accounts", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication, .posixPermissions: 0o700]
+        )
+        return dir.appendingPathComponent(fallbackFilename)
+    }
+
+    func loadAllSafe() -> [WARPAccount] {
+        (try? loadAll()) ?? []
+    }
+
+    func loadAll() throws -> [WARPAccount] {
+        if var request = keychainQuery() {
+            request[kSecReturnData as String] = true
+            request[kSecMatchLimit as String] = kSecMatchLimitOne
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(request as CFDictionary, &item)
+            if status == errSecSuccess, let data = item as? Data {
+                return try JSONDecoder().decode([WARPAccount].self, from: data)
+            }
+            if status != errSecItemNotFound && status != errSecMissingEntitlement {
+                throw WARPError.message("无法读取个人账号列表（钥匙串 \(status)）。")
+            }
+        }
+        let url = try fallbackURL()
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode([WARPAccount].self, from: data)
+    }
+
+    private func saveAll(_ accounts: [WARPAccount]) throws {
+        let data = try JSONEncoder().encode(accounts)
+        if let query = keychainQuery() {
+            var attributes = query
+            attributes[kSecValueData as String] = data
+            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            SecItemDelete(query as CFDictionary)
+            let status = SecItemAdd(attributes as CFDictionary, nil)
+            if status == errSecSuccess {
+                return
+            }
+            if status != errSecMissingEntitlement {
+                throw WARPError.message("无法保存个人账号列表（钥匙串 \(status)）。")
+            }
+        }
+        let url = try fallbackURL()
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    @discardableResult
+    func upsert(_ account: WARPAccount) throws -> [WARPAccount] {
+        var list = (try? loadAll()) ?? []
+        list.removeAll { existing in
+            if existing.fingerprint == account.fingerprint { return true }
+            if !account.id.isEmpty && existing.id == account.id { return true }
+            if existing.privateKey == account.privateKey && existing.origin == account.origin { return true }
+            return false
+        }
+        list.insert(account, at: 0)
+        try saveAll(list)
+        return list
+    }
+
+    @discardableResult
+    func remove(fingerprint: String) throws -> [WARPAccount] {
+        var list = (try? loadAll()) ?? []
+        list.removeAll { $0.fingerprint == fingerprint }
+        try saveAll(list)
+        return list
+    }
+
+    func clear() throws {
+        if let query = keychainQuery() {
+            let status = SecItemDelete(query as CFDictionary)
+            if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement {
+                throw WARPError.message("无法清除个人账号列表（钥匙串 \(status)）。")
+            }
+        }
+        if let url = try? fallbackURL() {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 }

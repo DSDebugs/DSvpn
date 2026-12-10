@@ -372,7 +372,7 @@ extension VPNModel {
             Diagnostics.record("VPN status=\(statusLabel)", process: "app")
             if [.invalid, .disconnected].contains(status) {
                 trace = ""
-                if foreground && !switching && connectionTask == nil && !authorizingVPN { startPreparation() }
+                if foreground && !switching && connectionTask == nil && !authorizingVPN { startPreparation(allowOptimization: settings.autoConnectAfterOptimization) }
             }
         }
         verifyRestoredTunnel()
@@ -420,7 +420,7 @@ extension VPNModel {
             defer {
                 authorizingVPN = false; connectionTask = nil; connectionProgress = nil
                 endBackgroundExecution()
-                if !active && errorMessage == nil { startPreparation() }
+                if !active && errorMessage == nil { startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization) }
             }
             do {
                 try await startTunnel(to: first, automatic: automatic)

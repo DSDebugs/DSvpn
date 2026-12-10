@@ -25,6 +25,7 @@ struct NodeAccountView: View {
     @State private var busy = false
     @State private var statusAlert: String?
     @State private var showLogoutConfirm = false
+    @State private var accountPendingLogout: WARPAccount?
     @State private var showManualImport = false
     @State private var authHelper = CloudflareAccessAuth()
     @Environment(\.colorScheme) private var colorScheme
@@ -106,34 +107,72 @@ struct NodeAccountView: View {
                 }
 
                 if model.settings.accountMode == .personal {
-                // Bound Personal Account Status Card (if logged in)
-                if let acct = model.personalAccount, acct.isRegistered {
+                // Saved Personal Accounts List (supports multiple coexisting accounts & switching)
+                if !model.savedPersonalAccounts.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        sectionHeader("当前专属账号")
-                        HStack(spacing: 12) {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.title2)
-                                .foregroundStyle(.green)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(acct.accountLabel.isEmpty ? t("已绑定专属账号") : acct.accountLabel)
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(Color(.label))
-                                Text(t(LocalizedText(acct.origin.label)) + " · " + acct.ipv4)
-                                    .font(.caption)
-                                    .foregroundStyle(Color(.secondaryLabel))
+                        sectionHeader("已保存的个人账号")
+                        VStack(spacing: 0) {
+                            ForEach(Array(model.savedPersonalAccounts.enumerated()), id: \.element.fingerprint) { idx, acct in
+                                let isCurrent = model.personalAccount?.fingerprint == acct.fingerprint
+                                HStack(spacing: 12) {
+                                    Button {
+                                        guard !isCurrent else { return }
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                            do {
+                                                try model.selectPersonalAccount(acct)
+                                            } catch {
+                                                statusAlert = error.localizedDescription
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                                                .font(.title3)
+                                                .foregroundStyle(isCurrent ? .green : Color(.tertiaryLabel))
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(acct.accountLabel.isEmpty ? t("已绑定专属账号") : acct.accountLabel)
+                                                        .font(.body.weight(.semibold))
+                                                        .foregroundStyle(Color(.label))
+                                                        .lineLimit(1)
+                                                    if isCurrent {
+                                                        Text(t("使用中"))
+                                                            .font(.caption2.weight(.semibold))
+                                                            .foregroundStyle(.green)
+                                                            .padding(.horizontal, 7)
+                                                            .padding(.vertical, 2)
+                                                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                                                    }
+                                                }
+                                                Text(t(LocalizedText(acct.origin.label)) + " · " + acct.ipv4)
+                                                    .font(.caption)
+                                                    .foregroundStyle(Color(.secondaryLabel))
+                                            }
+                                            Spacer(minLength: 4)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(busy || model.active)
+
+                                    Button(t("退出登录")) {
+                                        accountPendingLogout = acct
+                                        showLogoutConfirm = true
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.red)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(Color.red.opacity(0.14)))
+                                    .disabled(busy || model.active)
+                                }
+                                .padding(16)
+                                if idx < model.savedPersonalAccounts.count - 1 {
+                                    Divider().padding(.leading, 48)
+                                }
                             }
-                            Spacer()
-                            Button(t("退出登录")) {
-                                showLogoutConfirm = true
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.red.opacity(0.14)))
-                            .disabled(busy || model.active)
                         }
-                        .padding(16)
                         .background(cardSurface)
                     }
                 }
@@ -346,16 +385,31 @@ struct NodeAccountView: View {
         }
         .confirmationDialog(t("退出专属账号"), isPresented: $showLogoutConfirm, titleVisibility: .visible) {
             Button(t("仅本机退出"), role: .destructive) {
-                Task { await performLogout(revokeRemote: false) }
+                let target = accountPendingLogout
+                accountPendingLogout = nil
+                Task { await performLogout(target, revokeRemote: false) }
             }
-            if let acct = model.personalAccount, acct.origin != .imported, !acct.token.isEmpty {
+            if let acct = accountPendingLogout ?? model.personalAccount, acct.origin != .imported, !acct.token.isEmpty {
                 Button(t("退出并注销 Cloudflare 后台设备"), role: .destructive) {
-                    Task { await performLogout(revokeRemote: true) }
+                    let target = accountPendingLogout
+                    accountPendingLogout = nil
+                    Task { await performLogout(target, revokeRemote: true) }
                 }
             }
-            Button(t("取消"), role: .cancel) {}
+            Button(t("取消"), role: .cancel) {
+                accountPendingLogout = nil
+            }
         } message: {
-            Text(t("退出后将自动切回「自动获取」模式。"))
+            if let target = accountPendingLogout,
+               model.savedPersonalAccounts.count > 1 {
+                if model.personalAccount?.fingerprint == target.fingerprint {
+                    Text(t("移除当前账号后将自动切换到其他已保存账号。"))
+                } else {
+                    Text(t("将从本机已保存账号列表中移除该账号。"))
+                }
+            } else {
+                Text(t("退出后将自动切回「自动获取」模式。"))
+            }
         }
         .alert(t("账号提示"), isPresented: Binding(get: { statusAlert != nil }, set: { if !$0 { statusAlert = nil } })) {
             Button(t("好")) { statusAlert = nil }
@@ -421,11 +475,15 @@ struct NodeAccountView: View {
         }
     }
 
-    private func performLogout(revokeRemote: Bool) async {
+    private func performLogout(_ target: WARPAccount?, revokeRemote: Bool) async {
         busy = true
         defer { busy = false }
         do {
-            try await model.logoutPersonalAccount(revokeRemote: revokeRemote)
+            if let target {
+                try await model.removePersonalAccount(target, revokeRemote: revokeRemote)
+            } else {
+                try await model.logoutPersonalAccount(revokeRemote: revokeRemote)
+            }
         } catch {
             statusAlert = error.localizedDescription
         }
