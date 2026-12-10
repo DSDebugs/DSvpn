@@ -22,14 +22,7 @@ extension ContentView {
     private var accountBadgeMeta: (label: String, tint: Color) {
         if model.settings.accountMode == .personal {
             if let acct = model.personalAccount, acct.isRegistered {
-                switch acct.origin {
-                case .warpPlus:
-                    return ("WARP+", .orange)
-                case .zeroTrust:
-                    return ("Zero Trust", DSTheme.sapphire)
-                case .imported, .anonymous:
-                    return ("个人账号", DSTheme.sapphire)
-                }
+                return ("个人账号", DSTheme.sapphire)
             }
             return ("未登录", .orange)
         }

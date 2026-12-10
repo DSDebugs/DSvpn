@@ -34,6 +34,7 @@ struct SettingsView: View {
     @State private var exportFormat: NodeExportFormat = .clash
     @State private var exportCount = 0
     @State private var exportCopied = false
+    @State private var exportCopyResetTask: Task<Void, Never>?
     @State private var exportAvailabilityError: String?
 
     private var isDark: Bool { colorScheme == .dark }
@@ -506,6 +507,12 @@ struct SettingsView: View {
             let payload = try model.exportCachedNodes(kind: model.settings.tunnelProtocol, family: exportFamily, format: activeExportFormat)
             UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: payload.text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
             exportCopied = true
+            exportCopyResetTask?.cancel()
+            exportCopyResetTask = Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                exportCopied = false
+            }
         } catch {
             validationError = error.localizedDescription
             refreshExportCount()

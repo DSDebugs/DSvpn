@@ -241,6 +241,7 @@ struct DiagnosticsView: View {
     @State private var exporting = false
     @State private var exportError: String?
     @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
@@ -313,6 +314,12 @@ struct DiagnosticsView: View {
                                     options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
                                 )
                                 copied = true
+                                copyResetTask?.cancel()
+                                copyResetTask = Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    guard !Task.isCancelled else { return }
+                                    copied = false
+                                }
                             } label: {
                                 Text(t(copied ? "已复制" : "复制全部"))
                                     .font(.caption.weight(.semibold))
@@ -349,6 +356,12 @@ struct DiagnosticsView: View {
                         if let report {
                             UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: report]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
                             copied = true
+                                copyResetTask?.cancel()
+                                copyResetTask = Task {
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    guard !Task.isCancelled else { return }
+                                    copied = false
+                                }
                         }
                     } label: {
                         Label(t("复制到剪贴板"), systemImage: "doc.on.doc")
