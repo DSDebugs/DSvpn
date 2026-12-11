@@ -177,7 +177,13 @@ extension VPNModel {
     }
 
     /// Quick-adds or overrides a single rule from SplitRuleLogView into the unified `日志自定义规则` group.
-    func addRuleFromSplitLog(pattern: String, matchType: CustomRuleMatchType, action: RuleAction) async -> (ok: Bool, message: String) {
+    func addRuleFromSplitLog(
+        pattern: String,
+        matchType: CustomRuleMatchType,
+        action: RuleAction,
+        originalAction: RuleAction? = nil,
+        originalDetail: String? = nil
+    ) async -> (ok: Bool, message: String) {
         let normalized: String
         do {
             normalized = try CustomSplitRuleHelper.normalizePattern(pattern, matchType: matchType)
@@ -217,13 +223,18 @@ extension VPNModel {
                 isCustom: true,
                 customEntries: [newEntry]
             )
-            // Place at top so log overrides immediately beat URL subscriptions.
-            splitRuleConfig.subscriptions.insert(group, at: 0)
+            // Place all custom rules at the bottom of the rule list (right above FINAL fallback).
+            splitRuleConfig.subscriptions.append(group)
         }
         if let issue = await persistAndApplySplitRules().value {
             return (false, issue)
         }
+        let mayShadow = (originalDetail != nil && originalDetail != "FINAL" && originalAction != nil && originalAction != action)
+            && (splitRuleConfig.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) ?? 0) > 0
         if connected && settings.routing.mode == .split {
+            if mayShadow {
+                return (true, "已将 \(normalized) 设为\(action.label)（若被上方规则先命中，可上移优先级）")
+            }
             return (true, "已将 \(normalized) 设为\(action.label)并生效")
         }
         if settings.routing.mode == .global {
@@ -235,6 +246,9 @@ extension VPNModel {
     func upsertSplitSubscription(_ sub: RuleSubscription) {
         if let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == sub.id }) {
             splitRuleConfig.subscriptions[idx] = sub
+        } else if !sub.isCustom, let firstCustomIdx = splitRuleConfig.subscriptions.firstIndex(where: \.isCustom) {
+            // Keep URL subscriptions above custom rules so custom rules stay at the bottom (above FINAL).
+            splitRuleConfig.subscriptions.insert(sub, at: firstCustomIdx)
         } else {
             splitRuleConfig.subscriptions.append(sub)
         }

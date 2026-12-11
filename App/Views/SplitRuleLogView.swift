@@ -167,7 +167,7 @@ struct SplitRuleLogView: View {
                 },
                 onQuickAddRule: { pattern, matchType, action in
                     Task {
-                        let res = await model.addRuleFromSplitLog(pattern: pattern, matchType: matchType, action: action)
+                        let res = await model.addRuleFromSplitLog(pattern: pattern, matchType: matchType, action: action, originalAction: entry.action, originalDetail: entry.ruleDetail)
                         selectedEntry = nil
                         showToast(res.message)
                     }
@@ -361,7 +361,7 @@ struct SplitRuleLogView: View {
                 Section {
                     Button {
                         Task {
-                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .proxy)
+                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .proxy, originalAction: entry.action, originalDetail: entry.ruleDetail)
                             showToast(res.message)
                         }
                     } label: {
@@ -369,7 +369,7 @@ struct SplitRuleLogView: View {
                     }
                     Button {
                         Task {
-                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .direct)
+                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .direct, originalAction: entry.action, originalDetail: entry.ruleDetail)
                             showToast(res.message)
                         }
                     } label: {
@@ -377,7 +377,7 @@ struct SplitRuleLogView: View {
                     }
                     Button(role: .destructive) {
                         Task {
-                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .reject)
+                            let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .reject, originalAction: entry.action, originalDetail: entry.ruleDetail)
                             showToast(res.message)
                         }
                     } label: {
@@ -566,7 +566,8 @@ private struct SplitRuleLogDetailSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            ScrollView {
+                VStack(spacing: 16) {
                 // Header
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -655,11 +656,12 @@ private struct SplitRuleLogDetailSheet: View {
                     .buttonStyle(.plain)
                 }
 
-                Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 8)
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .background(Color(.systemGroupedBackground))
             .navigationTitle(t("请求详情"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

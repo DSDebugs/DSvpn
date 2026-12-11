@@ -545,7 +545,7 @@ struct ParsedRuleSet: Codable, Sendable {
 }
 
 struct SplitRuleConfig: Codable, Equatable, Sendable {
-    static let currentPresetSeedVersion = 6
+    static let currentPresetSeedVersion = 7
 
     var subscriptions: [RuleSubscription]
     var finalAction: RuleAction
@@ -899,6 +899,14 @@ final class SplitRuleStore: @unchecked Sendable {
                         config.subscriptions[i].lastUpdatedAt = nil
                         config.subscriptions[i].lastError = nil
                     }
+                }
+            }
+            if previousSeedVersion < 7 {
+                // v3.0.78: keep all custom rules at the bottom of the rule list (right above FINAL fallback)
+                // so AdBlock and built-in subscriptions run before custom rules by default.
+                if let first = config.subscriptions.first, first.id == RuleSubscription.logCustomGroupID {
+                    let moved = config.subscriptions.removeFirst()
+                    config.subscriptions.append(moved)
                 }
             }
             config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion

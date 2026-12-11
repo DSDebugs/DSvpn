@@ -4,7 +4,7 @@ import os
 
 @MainActor
 enum VPNConnectionAwaiter {
-    static func wait(timeout: TimeInterval = 30, status: () -> NEVPNStatus, refresh: () -> Void) async throws {
+    static func wait(timeout: TimeInterval = 30, pollIntervalNanoseconds: UInt64 = 100_000_000, status: () -> NEVPNStatus, refresh: () -> Void) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var started = false
         while true {
@@ -14,7 +14,7 @@ enum VPNConnectionAwaiter {
             if [.connecting, .reasserting].contains(current) { started = true }
             if started && [.disconnected, .invalid].contains(current) { throw WARPError.message("无法建立 VPN 隧道。") }
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw WARPError.message("等待 VPN 连接超时。") }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
         }
     }
 }

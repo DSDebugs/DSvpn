@@ -287,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.75")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.78")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -423,5 +423,36 @@ final class HardeningV30Tests: XCTestCase {
         let overseas = migrated.subscriptions.first(where: { $0.id == RuleSubscription.presetOverseasProxyID })
         XCTAssertEqual(overseas?.url, "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt")
         XCTAssertNil(overseas?.lastUpdatedAt)
+    }
+
+    func testPresetSeedV7MovesTopLogCustomGroupToBottomAboveFinal() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-seed-v7-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var legacy = SplitRuleConfig.default()
+        legacy.presetSeedVersion = 6
+        let logGroup = RuleSubscription(
+            id: RuleSubscription.logCustomGroupID,
+            name: "日志自定义规则",
+            url: "",
+            action: .proxy,
+            enabled: true,
+            updateInterval: .manual,
+            customIntervalHours: 24,
+            isBuiltIn: false,
+            lastUpdatedAt: Date(),
+            ipCount: 0,
+            domainCount: 1,
+            lastError: nil,
+            isCustom: true,
+            customEntries: [CustomSplitRuleEntry(pattern: "example.com", matchType: .suffix, action: .proxy)]
+        )
+        legacy.subscriptions.insert(logGroup, at: 0)
+        let store = SplitRuleStore(home: tmp)
+        try store.saveConfigChecked(legacy)
+        let migrated = store.loadConfig()
+        XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
+        XCTAssertEqual(migrated.subscriptions.last?.id, RuleSubscription.logCustomGroupID)
+        XCTAssertEqual(migrated.subscriptions.first?.id, RuleSubscription.presetAdBlockID)
     }
 }

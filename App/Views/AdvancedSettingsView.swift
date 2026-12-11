@@ -449,15 +449,14 @@ struct DiagnosticsView: View {
         } message: {
             Text(exportError ?? "")
         }
-        .confirmationDialog(
+        .alert(
             t("清除全部诊断日志？"),
-            isPresented: $confirmClearLogs,
-            titleVisibility: .visible
+            isPresented: $confirmClearLogs
         ) {
+            Button(t("取消"), role: .cancel) {}
             Button(t("清除日志"), role: .destructive) {
                 Task { await performClearLogs() }
             }
-            Button(t("取消"), role: .cancel) {}
         } message: {
             Text(t("将清空主程序、优选与隧道的历史日志，不影响当前连接与节点缓存。"))
         }
