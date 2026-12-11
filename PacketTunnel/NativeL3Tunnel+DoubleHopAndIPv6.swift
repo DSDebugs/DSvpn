@@ -44,7 +44,14 @@ extension NativeL3Tunnel {
                         guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                         return dsvpn_l4_tcp_send(stack, session.exitFlowID, base, buf.count)
                     }
-                    if sent > 0 { session.pendingToTunnel.removeFirst(sent) }
+                    if sent > 0 {
+                        session.pendingToTunnel.removeFirst(sent)
+                        if session.pendingToTunnel.isEmpty {
+                            session.pendingToTunnel = Data()
+                        } else if session.pendingToTunnel.startIndex >= 4096 {
+                            session.pendingToTunnel = Data(session.pendingToTunnel)
+                        }
+                    }
                 }
                 let n = l4Scratch.withUnsafeMutableBufferPointer { buf in
                     dsvpn_l4_tcp_recv(stack, session.exitFlowID, buf.baseAddress, buf.count)

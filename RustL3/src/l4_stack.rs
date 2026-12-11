@@ -17,6 +17,7 @@ struct TunDevice {
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
     free_pool: Vec<Vec<u8>>,
+    rx_free_pool: Vec<Vec<u8>>,
     mtu: usize,
 }
 
@@ -26,6 +27,7 @@ impl TunDevice {
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
             free_pool: Vec::with_capacity(MAX_BUF_POOL),
+            rx_free_pool: Vec::with_capacity(MAX_BUF_POOL),
             mtu,
         }
     }
@@ -33,8 +35,9 @@ impl TunDevice {
     #[inline]
     fn alloc_copy(&mut self, data: &[u8]) -> Vec<u8> {
         let mut buf = self
-            .free_pool
+            .rx_free_pool
             .pop()
+            .or_else(|| self.free_pool.pop())
             .unwrap_or_else(|| Vec::with_capacity(data.len().max(1500)));
         buf.clear();
         buf.extend_from_slice(data);
@@ -50,14 +53,22 @@ impl TunDevice {
     }
 }
 
-struct TunRxToken(Vec<u8>);
+struct TunRxToken<'a> {
+    buf: Vec<u8>,
+    rx_free_pool: &'a mut Vec<Vec<u8>>,
+}
 
-impl RxToken for TunRxToken {
-    fn consume<R, F>(self, f: F) -> R
+impl<'a> RxToken for TunRxToken<'a> {
+    fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        let res = f(&self.buf);
+        if self.rx_free_pool.len() < MAX_BUF_POOL && self.buf.capacity() <= 4096 {
+            self.buf.clear();
+            self.rx_free_pool.push(self.buf);
+        }
+        res
     }
 }
 
@@ -89,13 +100,16 @@ impl<'a> TxToken for TunTxToken<'a> {
 }
 
 impl Device for TunDevice {
-    type RxToken<'a> = TunRxToken where Self: 'a;
+    type RxToken<'a> = TunRxToken<'a> where Self: 'a;
     type TxToken<'a> = TunTxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let pkt = self.rx_queue.pop_front()?;
         Some((
-            TunRxToken(pkt),
+            TunRxToken {
+                buf: pkt,
+                rx_free_pool: &mut self.rx_free_pool,
+            },
             TunTxToken {
                 tx_queue: &mut self.tx_queue,
                 free_pool: &mut self.free_pool,

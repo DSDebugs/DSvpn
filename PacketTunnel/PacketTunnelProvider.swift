@@ -321,7 +321,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func startSwitchDirectoryWatcher() {
         switchDirWatcher?.cancel()
         switchDirWatcher = nil
-        guard let dir = try? WARPConfiguration.container() else { return }
+        guard let dir = try? TunnelSwitchCommandStore.shared.switchDirectoryURL() else { return }
         let fd = open(dir.path, O_EVTONLY)
         guard fd >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename], queue: queue)

@@ -142,12 +142,20 @@ final class TunnelSwitchCommandStore: @unchecked Sendable {
     private let lock = NSLock()
     private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
 
+    func switchDirectoryURL() throws -> URL {
+        let dir = try WARPConfiguration.container().appendingPathComponent("ipc-switch", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
     private func requestURL() throws -> URL {
-        try WARPConfiguration.container().appendingPathComponent("switch-request.json")
+        try switchDirectoryURL().appendingPathComponent("switch-request.json")
     }
 
     private func replyURL() throws -> URL {
-        try WARPConfiguration.container().appendingPathComponent("switch-reply.json")
+        try switchDirectoryURL().appendingPathComponent("switch-reply.json")
     }
 
     func writeRequest(_ request: TunnelSwitchRequest) throws {

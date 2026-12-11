@@ -18,14 +18,18 @@ extension NativeL3Tunnel {
     }
 
     private func ensureDirectDNSSessionLocked() -> NWUDPSession? {
-        if let existing = directDNSSession, existing.state != .failed && existing.state != .cancelled {
-            return existing
+        if let existing = directDNSSession {
+            if existing.state != .failed && existing.state != .cancelled {
+                return existing
+            }
+            cancelUDPSession(existing)
+            directDNSSession = nil
         }
         guard let provider else { return nil }
         let remote = NWHostEndpoint(hostname: "223.5.5.5", port: "53")
         let dns = provider.createUDPSession(to: remote, from: nil)
-        dns.setReadHandler({ [weak self] datagrams, error in
-            guard let self, error == nil, let datagrams, !datagrams.isEmpty else { return }
+        dns.setReadHandler({ [weak self, weak dns] datagrams, error in
+            guard let self, let dns, error == nil, let datagrams, !datagrams.isEmpty else { return }
             self.queue.async {
                 autoreleasepool {
                     guard self.running, self.directDNSSession === dns, let provider = self.provider else { return }
@@ -75,6 +79,7 @@ extension NativeL3Tunnel {
     }
 
     func forwardDirectDNSLocked(qname: String, packet: Data, ihl: Int) {
+        guard privacyMode != .strict else { return }
         let dnsOffset = ihl + 8
         guard packet.count >= dnsOffset + 12 else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -428,6 +433,11 @@ extension NativeL3Tunnel {
             }
             if written <= 0 { break }
             flow.pendingToApp.removeFirst(written)
+            if flow.pendingToApp.isEmpty {
+                flow.pendingToApp = Data()
+            } else if flow.pendingToApp.startIndex >= 4096 {
+                flow.pendingToApp = Data(flow.pendingToApp)
+            }
         }
         if flow.pendingToApp.isEmpty && flow.eofFromServer {
             dsvpn_l4_tcp_close(l4Stack, flow.flowID)
@@ -566,7 +576,8 @@ extension NativeL3Tunnel {
     func flushExpiredDirectTCPFlowsLocked() {
         guard !directTCPFlows.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let expired = directTCPFlows.compactMap { (id, flow) in (now - flow.lastActive >= 60) ? id : nil }
+        let idleLimit: TimeInterval = isLowMemoryMode ? 60 : 180
+        let expired = directTCPFlows.compactMap { (id, flow) in (now - flow.lastActive >= idleLimit) ? id : nil }
         for id in expired {
             closeDirectTCPFlowLocked(flowID: id, abort: true)
         }

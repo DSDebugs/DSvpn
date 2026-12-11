@@ -96,8 +96,12 @@ enum TunnelNetworkSettings {
                         var v6BypassIncludes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map {
                             NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
                         }
+                        var addV6LocalExcludes = false
                         if preferences.addressFamily == .ipv6 {
                             v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
+                        } else if preferences.privacyMode != .off {
+                            v6BypassIncludes.append(NEIPv6Route.default())
+                            addV6LocalExcludes = true
                         }
                         if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
                             v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
@@ -106,6 +110,12 @@ enum TunnelNetworkSettings {
                                 NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
                             ] + endpointExclusions
                             v6Includes = v6BypassIncludes
+                            if addV6LocalExcludes {
+                                v6Excludes.append(contentsOf: [
+                                    NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
+                                    NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7)
+                                ])
+                            }
                             appliedKernelBypass = true
                         } else {
                             Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "TunnelNetworkSettings")

@@ -4,7 +4,7 @@ import Foundation
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.52"
+    static let fallbackVersion = "3.0.54"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -54,23 +54,31 @@ enum AppIdentity {
         return "\(effectiveBundleID).PacketTunnel"
     }
 
-    /// Resolves the active App Group from the signed provisioning profile first, then falls back to defaults.
-    static var effectiveAppGroup: String {
+    /// Resolves and caches the active App Group deterministically, prioritizing the bundle-matched group.
+    static let effectiveAppGroup: String = {
         let fm = FileManager.default
-        for candidate in EmbeddedProvisioning.current.appGroups {
-            if fm.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
-                return candidate
+        let derived = "group.\(effectiveBundleID)"
+        if fm.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
+            return derived
+        }
+        let provisioningGroups = EmbeddedProvisioning.current.appGroups
+        if let lastComp = effectiveBundleID.split(separator: ".").last.map(String.init), !lastComp.isEmpty {
+            if let matched = provisioningGroups.first(where: {
+                $0.hasSuffix(".\(lastComp)") && fm.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil
+            }) {
+                return matched
             }
         }
         if fm.containerURL(forSecurityApplicationGroupIdentifier: appGroup) != nil {
             return appGroup
         }
-        let derived = "group.\(effectiveBundleID)"
-        if fm.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
-            return derived
+        for candidate in provisioningGroups {
+            if fm.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+                return candidate
+            }
         }
-        return EmbeddedProvisioning.current.appGroups.first ?? appGroup
-    }
+        return provisioningGroups.first ?? appGroup
+    }()
 
     /// Resolves a valid Keychain Access Group matching the signed P12 Team ID and entitlements.
     static var effectiveKeychainGroup: String? {

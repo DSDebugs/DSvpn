@@ -627,7 +627,7 @@ extension VPNModel {
                !busy,
                generation == ticket,
                addressFamily == family,
-               settings.automaticProtocolSelection {
+               settings.protocolPreference == .auto {
                 scheduleSilentSecondaryPreparation(
                     kind: secondary,
                     family: family,
@@ -699,7 +699,7 @@ extension VPNModel {
                   !self.busy,
                   !self.scanning,
                   self.addressFamily == family,
-                  self.settings.automaticProtocolSelection else { return }
+                  self.settings.protocolPreference == .auto else { return }
 
             let stepConfig = configuration.forProtocol(kind).connectionSettings
             let preparation = NodePreparation(
@@ -719,7 +719,7 @@ extension VPNModel {
                       !self.busy,
                       !self.scanning,
                       self.addressFamily == family,
-                      self.settings.automaticProtocolSelection else { return }
+                      self.settings.protocolPreference == .auto else { return }
 
                 let winner = self.bestCachedProtocol(family: family)
                 Diagnostics.record("dual-auto silent-secondary protocol=\(kind.rawValue) cache=\(ready.reusedCache ? "hit" : "saved") winner=\(winner.rawValue)", process: "app")
@@ -840,7 +840,7 @@ extension VPNModel {
         results = Dictionary(cache.results.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, new in new })
         endpoints = cache.results.map(\.endpoint)
         measurements = NodeMeasurementStore().load(for: cache)
-        let stored = UserDefaults.standard.string(forKey: choiceKey)
+        let stored = AppGroupPreferences.shared.string(forKey: choiceKey)
         automaticSelection = stored == nil || stored == "auto"
         if !active {
             if let stored, stored != "auto", let manual = endpoints.first(where: { $0.id == stored }) {

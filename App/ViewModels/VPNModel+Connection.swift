@@ -11,7 +11,7 @@ extension VPNModel {
         nodeSwitchError = nil
         if scanning { preparationTask?.cancel(); scanning = false }
         if connected { beginNodeSwitch(to: first, automatic: true); return }
-        automaticSelection = true; UserDefaults.standard.set("auto", forKey: choiceKey)
+        automaticSelection = true; AppGroupPreferences.shared.set("auto", forKey: choiceKey)
         selected = first
     }
     func chooseNode(_ endpoint: WARPEndpoint) {
@@ -26,7 +26,7 @@ extension VPNModel {
             return
         }
         automaticSelection = false; selected = endpoint
-        UserDefaults.standard.set(endpoint.id, forKey: choiceKey)
+        AppGroupPreferences.shared.set(endpoint.id, forKey: choiceKey)
     }
 
     func beginNodeSwitch(to endpoint: WARPEndpoint, automatic: Bool) {
@@ -76,7 +76,7 @@ extension VPNModel {
             var disconnectingForPreparation = false
             do {
                 if let cached = try CachedTunnelTarget.load(kind: kind, running: running, latest: settings, accounts: accounts, caches: caches),
-                   let choice = CachedNodeChoice.resolve(cached, stored: UserDefaults.standard.string(forKey: nodeChoiceKey(kind,
+                   let choice = CachedNodeChoice.resolve(cached, stored: AppGroupPreferences.shared.string(forKey: nodeChoiceKey(kind,
                     family: cached.addressFamily)), measurements: NodeMeasurementStore().load(for: cached)) {
                     let candidates = choice.automatic
                         ? CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
@@ -161,7 +161,13 @@ extension VPNModel {
                 if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
                 let sameLiveTunnel = runtimeState?.sessionID == state.sessionID && runtimeState?.endpoint.id == state.endpoint.id
                 acceptRuntime(state, preservingVerification: sameLiveTunnel)
-            } else if routing == nil { await stopTunnelDisablingOnDemand() }
+            } else if let state = try? ActiveTunnelStore().load(), state.sessionID == request.sessionID, systemConnected {
+                if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
+                let sameLiveTunnel = runtimeState?.sessionID == state.sessionID && runtimeState?.endpoint.id == state.endpoint.id
+                acceptRuntime(state, preservingVerification: sameLiveTunnel)
+            } else if routing == nil, manager?.isOnDemandEnabled != true {
+                stopUnverifiedConnection(disableOnDemand: false)
+            }
             throw error
         }
     }
@@ -185,7 +191,7 @@ extension VPNModel {
     }
     func storeChoice(endpoint: WARPEndpoint, automatic: Bool) {
         automaticSelection = automatic
-        UserDefaults.standard.set(automatic ? "auto" : endpoint.id,
+        AppGroupPreferences.shared.set(automatic ? "auto" : endpoint.id,
             forKey: nodeChoiceKey(endpoint.kind, family: endpoint.family ?? addressFamily))
     }
     func acceptRuntime(_ state: ActiveTunnelState, preservingVerification: Bool = false) {
@@ -284,12 +290,16 @@ extension VPNModel {
 
     func stopUnverifiedConnection(disableOnDemand: Bool = true) {
         userInitiatedConnectPending = false
-        stoppingConnection = true
         watchdog.stop()
         connectionProgress = nil
         clearConnectionVerification()
-        guard let manager else { return }
+        guard let manager else {
+            stoppingConnection = false
+            return
+        }
         stopTask?.cancel()
+        let alreadyStopped = manager.connection.status == .disconnected || manager.connection.status == .invalid
+        stoppingConnection = !alreadyStopped
         if disableOnDemand && manager.isOnDemandEnabled {
             manager.isOnDemandEnabled = false
             manager.onDemandRules = nil
@@ -297,17 +307,40 @@ extension VPNModel {
                 defer { self?.stopTask = nil }
                 try? await manager.saveToPreferences()
                 guard !Task.isCancelled else { return }
-                manager.connection.stopVPNTunnel()
+                if !alreadyStopped {
+                    manager.connection.stopVPNTunnel()
+                    try? await Task.sleep(for: .seconds(5))
+                    if !Task.isCancelled, let self, self.stoppingConnection {
+                        self.stoppingConnection = false
+                        self.refreshStatus()
+                    }
+                } else {
+                    self?.stoppingConnection = false
+                }
+            }
+        } else if !alreadyStopped {
+            manager.connection.stopVPNTunnel()
+            stopTask = Task { @MainActor [weak self] in
+                defer { self?.stopTask = nil }
+                try? await Task.sleep(for: .seconds(5))
+                if !Task.isCancelled, let self, self.stoppingConnection {
+                    self.stoppingConnection = false
+                    self.refreshStatus()
+                }
             }
         } else {
             stopTask = nil
-            manager.connection.stopVPNTunnel()
+            stoppingConnection = false
         }
     }
 
     func verifyRestoredTunnel() {
-        guard hasLoadedVPNStatus, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil,
+        guard hasLoadedVPNStatus, isPhysicalNetworkSatisfied, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil,
               let runtime = runtimeState else { return }
+        if restoredVerifyFailCount > 0 {
+            let cooldown = min(60.0, 8.0 * pow(2.0, Double(min(restoredVerifyFailCount - 1, 3))))
+            guard ProcessInfo.processInfo.systemUptime - lastRestoredVerifyFailureUptime >= cooldown else { return }
+        }
         connectionTask = Task { [weak self] in
             guard let self else { return }
             defer { connectionTask = nil; endBackgroundExecution() }
@@ -328,9 +361,18 @@ extension VPNModel {
                         .filter { $0 != runtime.endpoint }
                 }
                 try await verifyCandidates(candidates, automatic: runtime.automatic)
+                restoredVerifyFailCount = 0
+                lastRestoredVerifyFailureUptime = 0
                 storeChoice(endpoint: selected, automatic: runtime.automatic)
             } catch {
-                if !Task.isCancelled { stopUnverifiedConnection(disableOnDemand: false); fail(error) }
+                if !Task.isCancelled {
+                    restoredVerifyFailCount += 1
+                    lastRestoredVerifyFailureUptime = ProcessInfo.processInfo.systemUptime
+                    if manager?.isOnDemandEnabled != true {
+                        stopUnverifiedConnection(disableOnDemand: false)
+                    }
+                    fail(error)
+                }
             }
         }
     }

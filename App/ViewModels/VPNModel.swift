@@ -81,6 +81,9 @@ final class VPNModel {
     @ObservationIgnored private var trafficPollTask: Task<Void, Never>?
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     @ObservationIgnored var currentPhysicalInterface: String?
+    @ObservationIgnored var isPhysicalNetworkSatisfied = true
+    @ObservationIgnored var lastRestoredVerifyFailureUptime: TimeInterval = 0
+    @ObservationIgnored var restoredVerifyFailCount = 0
     var preparingApp = false
     var hasLoadedVPNStatus = false
     var authorizingVPN = false
@@ -562,8 +565,10 @@ final class VPNModel {
                     .sorted()
                     .joined(separator: ",")
                 : ""
+            let satisfied = path.status == .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.isPhysicalNetworkSatisfied = satisfied
                 self.networkTypeLabel = label
                 if let physIface { self.currentPhysicalInterface = physIface }
                 if !interfaceKey.isEmpty { self.watchdog.handlePathUpdate(interfaceKey: interfaceKey) }

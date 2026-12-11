@@ -254,6 +254,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         queue.sync {
             self.sessionStateObs?.invalidate(); self.sessionStateObs = nil
             self.betterPathObs?.invalidate(); self.betterPathObs = nil
+            self.teardownPersistentDoTSessionLocked(fallbackPending: true)
             self.resetFlowBuffersLocked()
             if let old = self.handle {
                 dsvpn_l3_free(old)
@@ -477,6 +478,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
         sessionStateObs?.invalidate(); sessionStateObs = nil
         betterPathObs?.invalidate(); betterPathObs = nil
+        teardownPersistentDoTSessionLocked(fallbackPending: true)
         resetFlowBuffersLocked()
         if let old = handle {
             dsvpn_l3_free(old)
@@ -749,8 +751,12 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 localProtocols.append(af == AF_INET6 ? Self.protoV6 : Self.protoV4)
                                 continue
                             case .directDNS(let qname, let origPacket, let ihl):
-                                self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
-                                continue
+                                if self.privacyMode == .strict {
+                                    wirePacket = origPacket
+                                } else {
+                                    self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
+                                    continue
+                                }
                             case .directUDP(let host, let targetIP, let targetPort, let origPacket, let ihl):
                                 self.forwardDirectUDPLocked(host: host, targetIP: targetIP, targetPort: targetPort, packet: origPacket, ihl: ihl)
                                 continue

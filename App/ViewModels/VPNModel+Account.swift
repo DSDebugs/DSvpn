@@ -177,7 +177,7 @@ extension VPNModel {
         let syncKey = "personal-device-sync.\(account.fingerprint)"
         let now = Date().timeIntervalSince1970
         if !force {
-            let last = UserDefaults.standard.double(forKey: syncKey)
+            let last = AppGroupPreferences.shared.double(forKey: syncKey)
             if last > 0 && (now - last) < 86_400 { return }
         }
 
@@ -190,7 +190,7 @@ extension VPNModel {
             case .skipped:
                 break
             case .active(let updated, let changed):
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: syncKey)
+                AppGroupPreferences.shared.set(Date().timeIntervalSince1970, forKey: syncKey)
                 if changed, personalAccount?.fingerprint == account.fingerprint {
                     try? personalAccounts.save(updated.cloned(for: .awg))
                     try? personalAccounts.save(updated.cloned(for: .wg))

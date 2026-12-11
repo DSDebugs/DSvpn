@@ -8,6 +8,8 @@ import Security
 // MARK: - Phase 2 & 3 Engines: Persistent Multiplexed In-Tunnel DoT, QUIC+TCP SNI Steering, Double-Hop SOCKS5 (IP & Domain), IPv6 FakeIP L4
 
 extension NativeL3Tunnel {
+    private static let dotVerifyQueue = DispatchQueue(label: "com.DSVPN.dot.trust-verify", qos: .userInitiated)
+
 
     enum SNISniffDecision {
         case allow
@@ -222,7 +224,7 @@ extension NativeL3Tunnel {
                     let ref = sec_trust_copy_ref(trust).takeRetainedValue()
                     let policy = SecPolicyCreateSSL(true, sni as CFString)
                     complete(SecTrustSetPolicies(ref, policy) == errSecSuccess && SecTrustEvaluateWithError(ref, nil))
-                }, self.queue)
+                }, Self.dotVerifyQueue)
                 let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
                 let tlsConn = NWConnection(host: "127.0.0.1", port: port, using: params)
                 session.tlsClient = tlsConn
@@ -299,6 +301,10 @@ extension NativeL3Tunnel {
         tlsConn.receive(minimumIncompleteLength: 2, maximumLength: 8192) { [weak self, weak session] data, _, isComplete, error in
             guard let self, let session, !session.closed else { return }
             if let data, !data.isEmpty {
+                guard session.rxTLSBuf.count + data.count <= 131_072 else {
+                    self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                    return
+                }
                 session.rxTLSBuf.append(data)
                 session.lastActivity = ProcessInfo.processInfo.systemUptime
                 self.drainDoTResponseFramesLocked(session: session)
@@ -323,7 +329,9 @@ extension NativeL3Tunnel {
             guard session.rxTLSBuf.count >= 2 + expected else { break }
             let dnsPayload = Data(session.rxTLSBuf[(base + 2)..<(base + 2 + expected)])
             session.rxTLSBuf.removeFirst(2 + expected)
-            if !session.rxTLSBuf.isEmpty {
+            if session.rxTLSBuf.isEmpty {
+                session.rxTLSBuf = Data()
+            } else {
                 session.rxTLSBuf = Data(session.rxTLSBuf)
             }
 

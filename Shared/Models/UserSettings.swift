@@ -387,7 +387,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         if let data = try? Data(contentsOf: legacy), let preferences = try? JSONDecoder().decode(NetworkPreferences.self, from: data) {
             value.addressFamily = preferences.addressFamily
         }
-        if let raw = UserDefaults.standard.string(forKey: "selectedProtocol"), let kind = WARPProtocol(rawValue: raw) { value.tunnelProtocol = kind }
+        if let raw = AppGroupPreferences.shared.string(forKey: "selectedProtocol"), let kind = WARPProtocol(rawValue: raw) { value.tunnelProtocol = kind }
         try value.save(root: root)
         return value
     }

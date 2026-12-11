@@ -67,7 +67,7 @@ extension VPNModel {
         guard splitPublishTask == nil else { return }
         splitRuleConfig = SplitRuleStore.shared.loadConfig()
         publishedSplitRevision = try? SplitRuleStore.shared.currentRevision()
-        if publishedSplitRevision == nil || UserDefaults.standard.bool(forKey: Self.pendingSplitKey) {
+        if publishedSplitRevision == nil || AppGroupPreferences.shared.bool(forKey: Self.pendingSplitKey) {
             _ = persistAndApplySplitRules()
         }
     }
@@ -249,7 +249,7 @@ extension VPNModel {
         splitPublishID = id
         compilingSplitRules = true
         splitRuleIssue = nil
-        UserDefaults.standard.set(true, forKey: Self.pendingSplitKey)
+        AppGroupPreferences.shared.set(true, forKey: Self.pendingSplitKey)
         let task = Task<String?, Never> { [self] in
             _ = await previous?.value
             guard id == splitPublishID else { return "已由较新的规则更新替代" }
@@ -263,7 +263,7 @@ extension VPNModel {
                 }.value
                 if id == splitPublishID {
                     publishedSplitRevision = revision
-                    UserDefaults.standard.removeObject(forKey: Self.pendingSplitKey)
+                    AppGroupPreferences.shared.removeObject(forKey: Self.pendingSplitKey)
                     if connected && settings.routing.mode == .split { scheduleRoutingSync() }
                 }
                 return nil
