@@ -329,7 +329,10 @@ pub unsafe extern "C" fn dsvpn_l4_pop_packet(
         return 0;
     };
     if front.len() > dst_cap {
-        return -1;
+        if let Some(oversized) = st.device.tx_queue.pop_front() {
+            st.device.recycle(oversized);
+        }
+        return -2;
     }
     let Some(pkt) = st.device.tx_queue.pop_front() else {
         return 0;
@@ -590,6 +593,8 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
     }
     st.device.free_pool.clear();
     st.device.free_pool.shrink_to_fit();
+    st.device.rx_free_pool.clear();
+    st.device.rx_free_pool.shrink_to_fit();
     reclaimed
 }
 

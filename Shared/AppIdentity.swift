@@ -4,7 +4,7 @@ import Foundation
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.54"
+    static let fallbackVersion = "3.0.56"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -93,6 +93,9 @@ enum AppIdentity {
         }
         if let group = Bundle.main.object(forInfoDictionaryKey: "WARPKeychainGroup") as? String,
            !group.contains("$("), !group.isEmpty {
+            if let team = prov.teamID, !team.isEmpty, !group.hasPrefix("\(team).") {
+                return nil
+            }
             return group
         }
         return nil

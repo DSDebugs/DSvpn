@@ -227,6 +227,10 @@ struct KeychainAccountStore: AccountStoring {
                 return account
             }
             if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
+                if let mirrored = try? loadFromFallback(kind) {
+                    try? save(mirrored)
+                    return mirrored
+                }
                 throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
             }
         }
@@ -249,9 +253,7 @@ struct KeychainAccountStore: AccountStoring {
                 try? saveToFallback(account)
                 return
             }
-            if status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                throw WARPError.message("无法保存注册身份（钥匙串 \(status)）。")
-            }
+            // Any Keychain error under p12 resigning or background lock falls back to App Group mirror.
         }
         // Self-signed IPA without matching keychain-access-groups: persist safely in App Group container.
         try saveToFallback(account)
@@ -320,6 +322,12 @@ struct PersonalAccountLibraryStore: Sendable {
                 return try JSONDecoder().decode([WARPAccount].self, from: data)
             }
             if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
+                if let url = try? fallbackURL(),
+                   FileManager.default.fileExists(atPath: url.path),
+                   let data = try? Data(contentsOf: url),
+                   let mirrored = try? JSONDecoder().decode([WARPAccount].self, from: data) {
+                    return mirrored
+                }
                 throw WARPError.message("无法读取个人账号列表（钥匙串 \(status)）。")
             }
         }
@@ -349,9 +357,7 @@ struct PersonalAccountLibraryStore: Sendable {
                 try? writeFallback()
                 return
             }
-            if status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                throw WARPError.message("无法保存个人账号列表（钥匙串 \(status)）。")
-            }
+            // Fall back to App Group mirror on any Keychain write failure (e.g. p12 Team ID rotation).
         }
         try writeFallback()
     }

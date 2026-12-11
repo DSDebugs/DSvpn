@@ -70,17 +70,22 @@ struct ActiveTunnelState: Codable, Equatable, Sendable {
 struct ActiveTunnelStore {
     var root: URL?
     private func url() throws -> URL { try (root ?? WARPConfiguration.container()).appendingPathComponent("active-tunnel.json") }
+    private func lockURL() throws -> URL { try (root ?? WARPConfiguration.container()).appendingPathComponent(".active-tunnel.lock") }
     func load() throws -> ActiveTunnelState? {
         let url = try url()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         return try JSONDecoder().decode(ActiveTunnelState.self, from: Data(contentsOf: url))
     }
     func save(_ value: ActiveTunnelState) throws {
-        try JSONEncoder().encode(value).write(to: url(), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try CrossProcessFileLock.withLock(at: try lockURL()) {
+            try JSONEncoder().encode(value).write(to: url(), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
     func remove(sessionID: UUID) throws {
-        guard try load()?.sessionID == sessionID else { return }
-        try FileManager.default.removeItem(at: url())
+        try CrossProcessFileLock.withLock(at: try lockURL()) {
+            guard try load()?.sessionID == sessionID else { return }
+            try FileManager.default.removeItem(at: url())
+        }
     }
 }
 
@@ -158,10 +163,16 @@ final class TunnelSwitchCommandStore: @unchecked Sendable {
         try switchDirectoryURL().appendingPathComponent("switch-reply.json")
     }
 
+    private func lockURL() throws -> URL {
+        try switchDirectoryURL().appendingPathComponent(".switch-ipc.lock")
+    }
+
     func writeRequest(_ request: TunnelSwitchRequest) throws {
         lock.lock(); defer { lock.unlock() }
-        let data = try JSONEncoder().encode(request)
-        try data.write(to: requestURL(), options: Self.writeOptions)
+        try CrossProcessFileLock.withLock(at: try lockURL()) {
+            let data = try JSONEncoder().encode(request)
+            try data.write(to: requestURL(), options: Self.writeOptions)
+        }
     }
 
     func loadRequest() -> TunnelSwitchRequest? {
@@ -174,18 +185,24 @@ final class TunnelSwitchCommandStore: @unchecked Sendable {
 
     func removeRequest(id: UUID) {
         lock.lock(); defer { lock.unlock() }
-        guard let url = try? requestURL(),
-              let data = try? Data(contentsOf: url),
-              let existing = try? JSONDecoder().decode(TunnelSwitchRequest.self, from: data),
-              existing.id == id else { return }
-        try? FileManager.default.removeItem(at: url)
+        guard let lurl = try? lockURL() else { return }
+        CrossProcessFileLock.withLock(at: lurl) {
+            guard let url = try? requestURL(),
+                  let data = try? Data(contentsOf: url),
+                  let existing = try? JSONDecoder().decode(TunnelSwitchRequest.self, from: data),
+                  existing.id == id else { return }
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func writeReply(_ reply: TunnelSwitchReply) {
         lock.lock(); defer { lock.unlock() }
-        guard let url = try? replyURL(),
-              let data = try? JSONEncoder().encode(reply) else { return }
-        try? data.write(to: url, options: Self.writeOptions)
+        guard let lurl = try? lockURL() else { return }
+        CrossProcessFileLock.withLock(at: lurl) {
+            guard let url = try? replyURL(),
+                  let data = try? JSONEncoder().encode(reply) else { return }
+            try? data.write(to: url, options: Self.writeOptions)
+        }
     }
 
     func loadReply(for requestID: UUID) -> TunnelSwitchReply? {

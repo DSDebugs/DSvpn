@@ -86,7 +86,8 @@ final class NodeQualityProbe: @unchecked Sendable {
             guard let self else { return }
             if let data { self.response.append(data) }
             if self.response.count > 32_768 { self.finish(.failure(Failure.invalidResponse)); return }
-            if complete, Self.verified(self.response) {
+            if Self.verified(self.response),
+               complete || Self.responseBody(self.response).map(Self.isCompleteTraceBody) == true {
                 self.succeed(location: Self.parseLocation(self.response))
                 return
             }
@@ -110,7 +111,53 @@ final class NodeQualityProbe: @unchecked Sendable {
         guard let boundary = response.range(of: Data("\r\n\r\n".utf8)),
               let headers = String(data: response[..<boundary.lowerBound], encoding: .utf8),
               headers.hasPrefix("HTTP/1.0 200 ") || headers.hasPrefix("HTTP/1.1 200 ") else { return nil }
-        return Data(response[boundary.upperBound...])
+        let rawBody = Data(response[boundary.upperBound...])
+        if headers.lowercased().contains("transfer-encoding:") && headers.lowercased().contains("chunked") {
+            return decodeChunkedBody(rawBody)?.body
+        }
+        return rawBody
+    }
+
+    /// Returns true once a `/cdn-cgi/trace` payload contains `warp=on`/`warp=plus`, a location/kex line, and a trailing newline.
+    static func isCompleteTraceBody(_ body: Data) -> Bool {
+        guard body.last == 0x0A, LiveNodeProbe.confirmsWARP(body) else { return false }
+        let text = String(decoding: body, as: UTF8.self)
+        return text.contains("kex=") || text.contains("loc=") || text.contains("colo=")
+    }
+
+    /// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body. Returns `(decodedBody, totalBytesConsumed)` when
+    /// the terminating `0\r\n...\r\n` chunk has been fully received, or `nil` if more bytes are needed.
+    static func decodeChunkedBody(_ data: Data) -> (body: Data, consumed: Int)? {
+        let crlf = Data("\r\n".utf8)
+        var cursor = data.startIndex
+        var decoded = Data()
+        while cursor < data.endIndex {
+            guard let lineEnd = data.range(of: crlf, in: cursor..<data.endIndex) else { return nil }
+            let sizeLine = String(decoding: data[cursor..<lineEnd.lowerBound], as: UTF8.self)
+            let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init) ?? sizeLine
+            guard let chunkSize = Int(hexPart.trimmingCharacters(in: .whitespaces), radix: 16), chunkSize >= 0 else {
+                return nil
+            }
+            let payloadStart = lineEnd.upperBound
+            if chunkSize == 0 {
+                // Consume optional trailer headers up to final CRLF.
+                if payloadStart + 2 <= data.endIndex,
+                   data[payloadStart] == 0x0D, data[payloadStart + 1] == 0x0A {
+                    return (decoded, (payloadStart + 2) - data.startIndex)
+                }
+                let trailerEndSep = Data("\r\n\r\n".utf8)
+                guard let trailerEnd = data.range(of: trailerEndSep, in: payloadStart..<data.endIndex) else {
+                    return nil
+                }
+                return (decoded, trailerEnd.upperBound - data.startIndex)
+            }
+            let payloadEnd = payloadStart + chunkSize
+            guard payloadEnd + 2 <= data.endIndex else { return nil }
+            guard data[payloadEnd] == 0x0D, data[payloadEnd + 1] == 0x0A else { return nil }
+            decoded.append(data[payloadStart..<payloadEnd])
+            cursor = payloadEnd + 2
+        }
+        return nil
     }
 
     static func transient(_ error: Error) -> Bool {
@@ -151,6 +198,9 @@ final class NodeQualityProbeSession: @unchecked Sendable {
     private var continuation: CheckedContinuation<NodeQualityProbe.TraceOutcome, Error>?
     private var timer: DispatchWorkItem?
     private var started: TimeInterval = 0
+    private let diagnosticBox = LockedBox<String?>(nil)
+
+    var lastDiagnosticNote: String? { diagnosticBox.get() }
 
     init(port: UInt16) {
         self.port = port
@@ -183,8 +233,13 @@ final class NodeQualityProbeSession: @unchecked Sendable {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            // Seamless fallback to a fresh one-shot probe if keep-alive was reset by peer.
-            return try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
+            // Seamless fallback to a fresh one-shot probe if keep-alive was reset or closed by peer.
+            do {
+                return try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
+            } catch let fallbackError {
+                diagnosticBox.set("ka=\(error) fb=\(fallbackError)")
+                throw fallbackError
+            }
         }
     }
 
@@ -325,28 +380,44 @@ final class NodeQualityProbeSession: @unchecked Sendable {
         }
         let lines = headerStr.split(separator: "\r\n")
         var contentLength: Int?
+        var isChunked = false
         var connectionClose = false
         for line in lines.dropFirst() {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
                 contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces))
+            } else if lower.hasPrefix("transfer-encoding:") && lower.contains("chunked") {
+                isChunked = true
             } else if lower.hasPrefix("connection:") && lower.contains("close") {
                 connectionClose = true
             }
         }
         let bodyStart = boundary.upperBound
         let available = buffer.endIndex - bodyStart
+        if isChunked {
+            if let decoded = NodeQualityProbe.decodeChunkedBody(buffer[bodyStart...]) {
+                buffer.removeFirst(bodyStart - buffer.startIndex + decoded.consumed)
+                if buffer.isEmpty { buffer = Data() }
+                return .success(decoded.body, keepAlive: !connectionClose && !isComplete)
+            }
+            return isComplete ? .failure(NodeQualityProbe.Failure.invalidResponse) : nil
+        }
         if let contentLength {
             guard available >= contentLength else {
                 return isComplete ? .failure(NodeQualityProbe.Failure.invalidResponse) : nil
             }
             let body = Data(buffer[bodyStart..<(bodyStart + contentLength)])
             buffer.removeFirst(bodyStart - buffer.startIndex + contentLength)
+            if buffer.isEmpty { buffer = Data() }
             return .success(body, keepAlive: !connectionClose && !isComplete)
         }
+        let body = Data(buffer[bodyStart...])
         if isComplete {
-            let body = Data(buffer[bodyStart...])
-            buffer.removeAll(keepingCapacity: true)
+            buffer = Data()
+            return .success(body, keepAlive: false)
+        }
+        if NodeQualityProbe.isCompleteTraceBody(body) {
+            buffer = Data()
             return .success(body, keepAlive: false)
         }
         return nil
@@ -367,6 +438,9 @@ final class NodeQualityProbeSession: @unchecked Sendable {
     }
 
     private func teardownLocked(error: Error) {
+        if !(error is CancellationError) {
+            diagnosticBox.set("err=\(error) rxBytes=\(buffer.count)")
+        }
         timer?.cancel()
         timer = nil
         connection?.stateUpdateHandler = nil

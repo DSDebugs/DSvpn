@@ -99,7 +99,7 @@ enum TunnelNetworkSettings {
                         var addV6LocalExcludes = false
                         if preferences.addressFamily == .ipv6 {
                             v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
-                        } else if preferences.privacyMode != .off {
+                        } else {
                             v6BypassIncludes.append(NEIPv6Route.default())
                             addV6LocalExcludes = true
                         }

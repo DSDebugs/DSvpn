@@ -243,11 +243,12 @@ final class HardeningV30Tests: XCTestCase {
             return out
         }
 
-        // Domestic domain should receive NODATA (no FakeIPv6 allocated)
-        if case .localReply(_, let af) = filter.evaluateOutbound(makeIPv6AAAAQuery(domain: "www.taobao.com")) {
-            XCTAssertEqual(af, AF_INET6)
+        // Domestic domain over IPv6 DNS should forward via directDNS (no FakeIPv6 allocated)
+        if case .directDNS(let qname, _, let ihl) = filter.evaluateOutbound(makeIPv6AAAAQuery(domain: "www.taobao.com")) {
+            XCTAssertEqual(qname, "www.taobao.com")
+            XCTAssertEqual(ihl, 40)
         } else {
-            XCTFail("Direct IPv6 DNS query should return NODATA localReply")
+            XCTFail("Direct IPv6 DNS query should forward via directDNS")
         }
         XCTAssertEqual(filter.fakeIPv6Pool.count, 0)
 
@@ -277,7 +278,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.54")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.56")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -340,5 +341,20 @@ final class HardeningV30Tests: XCTestCase {
         case .drop: break
         default: XCTFail("Expected IPv6 TCP 853 behind Hop-by-Hop extension header to be dropped")
         }
+    }
+
+    func testChunkedAndEarlyTraceResponseParsing() {
+        let traceBody = "fl=21f123\nh=one.one.one.one\nip=104.28.0.1\ncol=SJC\ncolo=SJC\nloc=US\nwarp=on\nkex=X25519\n"
+        let chunkHex = String(traceBody.utf8.count, radix: 16)
+        let chunkedPayload = Data("\(chunkHex)\r\n\(traceBody)\r\n0\r\n\r\n".utf8)
+        let decoded = NodeQualityProbe.decodeChunkedBody(chunkedPayload)
+        XCTAssertNotNil(decoded)
+        XCTAssertEqual(decoded?.body, Data(traceBody.utf8))
+        XCTAssertEqual(decoded?.consumed, chunkedPayload.count)
+        XCTAssertTrue(NodeQualityProbe.isCompleteTraceBody(Data(traceBody.utf8)))
+
+        let fullHTTP = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8) + chunkedPayload
+        XCTAssertTrue(NodeQualityProbe.verified(fullHTTP))
+        XCTAssertEqual(NodeQualityProbe.parseLocation(fullHTTP)?.colo, "SJC")
     }
 }

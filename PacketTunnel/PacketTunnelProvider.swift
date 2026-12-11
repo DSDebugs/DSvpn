@@ -25,6 +25,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var pathDebounceItem: DispatchWorkItem?
     private var lastPathStatus: NWPathStatus = .invalid
     private var lastPathExpensive: Bool?
+    private var lastObservedPath: NWPath?
+    private var lastSameTypePathReconnectUptime: TimeInterval = 0
     private var trafficFlushTimer: DispatchSourceTimer?
     private var maintenanceTimer: DispatchSourceTimer?
     private var maintenanceIntervalMs: Int = 2_000
@@ -146,19 +148,30 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 startSwitchDirectoryWatcher()
                 lastPathStatus = self.defaultPath?.status ?? .satisfied
                 lastPathExpensive = self.defaultPath?.isExpensive
+                lastObservedPath = self.defaultPath
                 defaultPathObs?.invalidate()
                 defaultPathObs = self.observe(\.defaultPath, options: [.new]) { [weak self] provider, _ in
                     guard let self, let path = provider.defaultPath else { return }
                     self.queue.async {
                         let prevStatus = self.lastPathStatus
                         let prevExpensive = self.lastPathExpensive
+                        let prevPath = self.lastObservedPath
                         self.lastPathStatus = path.status
                         self.lastPathExpensive = path.isExpensive
+                        self.lastObservedPath = path
                         guard path.status == .satisfied else { return }
                         let recoveredFromOffline = prevStatus != .invalid && prevStatus != .satisfied
                         let interfaceTypeChanged = prevExpensive != nil && prevExpensive != path.isExpensive
-                        if recoveredFromOffline || interfaceTypeChanged {
-                            let reason = interfaceTypeChanged ? "interfaceSwitch" : "pathRecovered"
+                        let sameTypePathChanged: Bool
+                        if let prevPath, !recoveredFromOffline, !interfaceTypeChanged, !prevPath.isEqual(to: path) {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            sameTypePathChanged = (now - self.lastSameTypePathReconnectUptime) >= 2.0
+                            if sameTypePathChanged { self.lastSameTypePathReconnectUptime = now }
+                        } else {
+                            sameTypePathChanged = false
+                        }
+                        if recoveredFromOffline || interfaceTypeChanged || sameTypePathChanged {
+                            let reason = (interfaceTypeChanged || sameTypePathChanged) ? "interfaceSwitch" : "pathRecovered"
                             self.pathDebounceItem?.cancel()
                             let work = DispatchWorkItem { [weak self] in
                                 guard let self, !self.isSleeping, let curPath = self.defaultPath, curPath.status == .satisfied else { return }
@@ -502,10 +515,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             resultBox.set(error)
             semaphore.signal()
         }
-        guard semaphore.wait(timeout: .now() + 10) == .success else {
+        guard semaphore.wait(timeout: .now() + 6) == .success else {
             settingsOutcomeUnknown = true // A late callback cannot be safely ordered with a rollback.
             let timeoutError = WARPError.message("应用隧道网络设置超时。")
-            Diagnostics.record("setTunnelNetworkSettings timed out (>10s); cancelling tunnel for clean On-Demand restart", process: "tunnel")
+            Diagnostics.record("setTunnelNetworkSettings timed out (>6s); cancelling tunnel for clean On-Demand restart", process: "tunnel")
             DispatchQueue.main.async { [weak self] in
                 self?.cancelTunnelWithError(timeoutError)
             }
@@ -723,6 +736,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 SplitRuleLogStore.shared.saveSnapshot(.empty)
             }
             nativeL3.setPolicyTransition(false)
+            if changeEndpoint {
+                let h = nativeL3.healthSnapshot()
+                watchdogLastTxPackets = h.txPackets
+                watchdogLastRxPackets = h.rxPackets
+                watchdogStallSinceUptime = nil
+            }
             lastDirectRouteVersion = nativeL3.directRouteVersion()
             lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
             activeAccount = account

@@ -780,7 +780,13 @@ final class SplitRuleStore: @unchecked Sendable {
             let fresh = SplitRuleConfig.default()
             if let url = try? directory().appendingPathComponent("config.json"),
                let encoded = try? JSONEncoder().encode(fresh) {
-                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                if let lurl = try? flockURL() {
+                    CrossProcessFileLock.withLock(at: lurl) {
+                        try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    }
+                } else {
+                    try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
             }
             return fresh
         }
@@ -857,7 +863,13 @@ final class SplitRuleStore: @unchecked Sendable {
             }
             config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion
             if let encoded = try? JSONEncoder().encode(config) {
-                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                if let lurl = try? flockURL() {
+                    CrossProcessFileLock.withLock(at: lurl) {
+                        try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    }
+                } else {
+                    try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
             }
         }
         return config

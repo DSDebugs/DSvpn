@@ -328,13 +328,24 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     return .drop
                 }
                 if useFakeIP {
-                    // Kernel-bypass fast path: never allocate FakeIPv6 for direct domestic domains when finalAction == .direct,
-                    // returning NODATA so iOS connects via real domestic IP over native NIC without touching utun.
+                    if FakeIPPool.shouldBypassFakeIP(q) {
+                        return .directDNS(qname: q, originalPacket: packet, ihl: 40)
+                    }
+                    // Direct domains over IPv6 DNS: forward to domestic DNS and wrap reply back over IPv6 UDP:53.
                     if finalAction == .direct && effective == .direct {
-                        if let reply = Self.buildIPv6NoDataResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                        recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: UInt64(packet.count), note: "直连真实 IP 解析 (IPv6)")
+                        return .directDNS(qname: q, originalPacket: packet, ihl: 40)
+                    }
+                    // Decouple transport (IPv6 UDP:53) from record type (A vs AAAA).
+                    if qtype == 1 {
+                        let fakeV4 = fakeIPPool.allocate(domain: q)
+                        cacheFakeIPv4Decision(fakeV4, action: effective, detail: detail)
+                        if let reply = Self.buildIPv6AFakeIPResponse(request: packet, fakeIP: fakeV4) {
+                            return .localReply(reply, AF_INET6)
+                        }
                         return .drop
                     }
-                    if useIPv6FakeIP, qtype == 28, !FakeIPPool.shouldBypassFakeIP(q) {
+                    if useIPv6FakeIP, qtype == 28 {
                         let fakeV6 = fakeIPv6Pool.allocate(domain: q)
                         cacheFakeIPv6Decision(fakeV6, action: effective, detail: detail)
                         if let reply = Self.buildIPv6AAAAFakeIPResponse(request: packet, fakeIPv6: fakeV6) {
@@ -342,7 +353,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                         }
                         return .drop
                     }
-                    // Return NODATA so dual-stack clients connect over IPv4 FakeIP without IPv6 leak/detour.
+                    // Return NODATA for unsupported/AAAA-when-IPv4-only queries so clients fall back to FakeIPv4.
                     if let reply = Self.buildIPv6NoDataResponse(request: packet) { return .localReply(reply, AF_INET6) }
                     return .drop
                 }
@@ -805,6 +816,75 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     /// Wraps a raw DNS response payload (received from 223.5.5.5:53) back into a valid IPv4 + UDP reply packet.
     static func wrapIPv4DNSResponse(request: Data, ihl: Int, dnsPayload: Data) -> Data? {
         wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dnsPayload)
+    }
+
+    /// Wraps a raw DNS response payload back into a valid IPv6 + UDP reply packet with RFC 8200 checksum.
+    static func wrapIPv6DNSResponse(request: Data, dnsPayload: Data) -> Data? {
+        guard request.count >= 48 else { return nil }
+        let totalCount = 48 + dnsPayload.count
+        guard totalCount <= Int(UInt16.max) else { return nil }
+        var reply = Data(capacity: totalCount)
+        reply.append(request.prefix(48))
+        reply.append(dnsPayload)
+        let payloadLen = UInt16(reply.count - 40)
+        reply[4] = UInt8(payloadLen >> 8)
+        reply[5] = UInt8(payloadLen & 0xFF)
+        reply[7] = 64
+        for i in 0..<16 {
+            let tmp = reply[8 + i]
+            reply[8 + i] = reply[24 + i]
+            reply[24 + i] = tmp
+        }
+        let s0 = reply[40]; let s1 = reply[41]
+        reply[40] = reply[42]; reply[41] = reply[43]
+        reply[42] = s0; reply[43] = s1
+        reply[44] = UInt8(payloadLen >> 8)
+        reply[45] = UInt8(payloadLen & 0xFF)
+        reply[46] = 0; reply[47] = 0
+        var sum: UInt32 = 0
+        var i = 8
+        while i < 40 {
+            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+            i += 2
+        }
+        sum += UInt32(payloadLen)
+        sum += 17
+        i = 40
+        while i + 1 < reply.count {
+            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
+            i += 2
+        }
+        if i < reply.count { sum += UInt32(reply[i]) << 8 }
+        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        var csum = ~UInt16(sum & 0xFFFF)
+        if csum == 0 { csum = 0xFFFF }
+        reply[46] = UInt8(csum >> 8)
+        reply[47] = UInt8(csum & 0xFF)
+        return reply
+    }
+
+    /// Builds an IPv6/UDP DNS Type-A reply carrying a 4-byte IPv4 FakeIP (TTL=1s).
+    private static func buildIPv6AFakeIPResponse(request: Data, fakeIP: UInt32) -> Data? {
+        let dnsOffset = 48
+        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset) else { return nil }
+        var dns = Data(request[dnsOffset..<questionEnd])
+        dns[2] = 0x80 | (dns[2] & 0x01)
+        dns[3] = 0x80
+        dns[6] = 0; dns[7] = 1
+        dns[8] = 0; dns[9] = 0
+        dns[10] = 0; dns[11] = 0
+        dns.append(contentsOf: [
+            0xC0, 0x0C,
+            0x00, 0x01,
+            0x00, 0x01,
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x04,
+            UInt8((fakeIP >> 24) & 0xFF),
+            UInt8((fakeIP >> 16) & 0xFF),
+            UInt8((fakeIP >> 8) & 0xFF),
+            UInt8(fakeIP & 0xFF)
+        ])
+        return wrapIPv6DNSResponse(request: request, dnsPayload: dns)
     }
 
     /// Builds a valid IPv6 + UDP NXDOMAIN reply with mandatory RFC 8200 IPv6 UDP pseudo-header checksum.

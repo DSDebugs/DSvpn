@@ -2,7 +2,8 @@ import Foundation
 
 /// App Group JSON-backed key-value store for user preferences that must survive
 /// p12 Bundle ID resigning (where sandbox `UserDefaults.standard` is wiped).
-/// Transparently migrates legacy keys from `UserDefaults.standard` on first read.
+/// Transparently migrates legacy keys from `UserDefaults.standard` on first read,
+/// reloads on external modification (`mtime`), and performs lock-protected read-modify-write.
 final class AppGroupPreferences: @unchecked Sendable {
     static let shared = AppGroupPreferences()
 
@@ -11,6 +12,7 @@ final class AppGroupPreferences: @unchecked Sendable {
     private let lockFilename = ".app-preferences.lock"
     private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
     private var cache: [String: String]?
+    private var cachedModDate: Date?
 
     private func fileURL() throws -> URL {
         try WARPConfiguration.container().appendingPathComponent(filename)
@@ -20,38 +22,61 @@ final class AppGroupPreferences: @unchecked Sendable {
         try WARPConfiguration.container().appendingPathComponent(lockFilename)
     }
 
-    private func loadUnlocked() -> [String: String] {
-        if let cache { return cache }
-        guard let url = try? fileURL(),
-              let data = try? Data(contentsOf: url),
+    private func diskModDate(at url: URL) -> Date? {
+        try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    private func readFromDiskUnlocked(at url: URL) -> [String: String] {
+        guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
             cache = [:]
+            cachedModDate = diskModDate(at: url)
             return [:]
         }
         cache = decoded
+        cachedModDate = diskModDate(at: url)
         return decoded
     }
 
-    private func saveUnlocked(_ map: [String: String]) {
-        cache = map
-        guard let url = try? fileURL(),
-              let data = try? JSONEncoder().encode(map) else { return }
-        if let lurl = try? lockURL() {
-            CrossProcessFileLock.withLock(at: lurl) {
+    private func loadUnlocked() -> [String: String] {
+        guard let url = try? fileURL() else {
+            return cache ?? [:]
+        }
+        let mtime = diskModDate(at: url)
+        if let cache, mtime == cachedModDate {
+            return cache
+        }
+        return readFromDiskUnlocked(at: url)
+    }
+
+    private func mutateUnlocked(_ update: (inout [String: String]) -> Bool) {
+        guard let url = try? fileURL() else { return }
+        let apply = {
+            var map = self.readFromDiskUnlocked(at: url)
+            guard update(&map) else { return }
+            self.cache = map
+            if let data = try? JSONEncoder().encode(map) {
                 try? data.write(to: url, options: Self.writeOptions)
+                self.cachedModDate = self.diskModDate(at: url)
             }
+        }
+        if let lurl = try? lockURL() {
+            CrossProcessFileLock.withLock(at: lurl, apply)
         } else {
-            try? data.write(to: url, options: Self.writeOptions)
+            apply()
         }
     }
 
     func string(forKey key: String) -> String? {
         lock.lock(); defer { lock.unlock() }
-        var map = loadUnlocked()
+        let map = loadUnlocked()
         if let value = map[key] { return value }
         if let legacy = UserDefaults.standard.string(forKey: key) {
-            map[key] = legacy
-            saveUnlocked(map)
+            mutateUnlocked { latest in
+                if latest[key] != nil { return false }
+                latest[key] = legacy
+                return true
+            }
             return legacy
         }
         return nil
@@ -59,20 +84,25 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     func set(_ value: String, forKey key: String) {
         lock.lock(); defer { lock.unlock() }
-        var map = loadUnlocked()
-        if map[key] == value { return }
-        map[key] = value
-        saveUnlocked(map)
+        mutateUnlocked { map in
+            if map[key] == value { return false }
+            map[key] = value
+            return true
+        }
     }
 
     func bool(forKey key: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        var map = loadUnlocked()
+        let map = loadUnlocked()
         if let raw = map[key] { return raw == "1" || raw == "true" }
         if UserDefaults.standard.object(forKey: key) != nil {
             let legacy = UserDefaults.standard.bool(forKey: key)
-            map[key] = legacy ? "1" : "0"
-            saveUnlocked(map)
+            let encoded = legacy ? "1" : "0"
+            mutateUnlocked { latest in
+                if latest[key] != nil { return false }
+                latest[key] = encoded
+                return true
+            }
             return legacy
         }
         return false
@@ -84,12 +114,16 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     func double(forKey key: String) -> Double {
         lock.lock(); defer { lock.unlock() }
-        var map = loadUnlocked()
+        let map = loadUnlocked()
         if let raw = map[key], let v = Double(raw) { return v }
         if UserDefaults.standard.object(forKey: key) != nil {
             let legacy = UserDefaults.standard.double(forKey: key)
-            map[key] = String(legacy)
-            saveUnlocked(map)
+            let encoded = String(legacy)
+            mutateUnlocked { latest in
+                if latest[key] != nil { return false }
+                latest[key] = encoded
+                return true
+            }
             return legacy
         }
         return 0
@@ -101,9 +135,8 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     func removeObject(forKey key: String) {
         lock.lock(); defer { lock.unlock() }
-        var map = loadUnlocked()
-        if map.removeValue(forKey: key) != nil {
-            saveUnlocked(map)
+        mutateUnlocked { map in
+            map.removeValue(forKey: key) != nil
         }
         UserDefaults.standard.removeObject(forKey: key)
     }

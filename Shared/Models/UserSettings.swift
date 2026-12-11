@@ -394,7 +394,9 @@ struct UserSettings: Codable, Equatable, Sendable {
     func save(root: URL? = nil) throws {
         let validated = try validated()
         let directory = try root ?? WARPConfiguration.container()
-        try JSONEncoder().encode(validated).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try CrossProcessFileLock.withLock(at: directory.appendingPathComponent(".settings.lock")) {
+            try JSONEncoder().encode(validated).write(to: directory.appendingPathComponent("settings.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
         if root == nil { validated.language.persistSelection() }
     }
 

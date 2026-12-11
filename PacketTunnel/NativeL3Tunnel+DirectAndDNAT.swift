@@ -48,10 +48,14 @@ extension NativeL3Tunnel {
                             self.evictDirectDNSCacheIfNeededLocked(now: now)
                             self.directDNSCache[pending.qname] = (ipStr, now + 60)
                         }
-                        if let reply = L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: restored) {
+                        let isIPv6Req = !pending.request.isEmpty && (pending.request[0] >> 4) == 6
+                        let wrapped = isIPv6Req
+                            ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: pending.request, dnsPayload: restored)
+                            : L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: restored)
+                        if let reply = wrapped {
                             filter?.recordDirectDNSAnswer(qname: pending.qname, dnsPayload: restored)
                             replies.append(reply)
-                            protos.append(Self.protoV4)
+                            protos.append(isIPv6Req ? Self.protoV6 : Self.protoV4)
                         }
                     }
                     if !replies.isEmpty {
@@ -103,9 +107,13 @@ extension NativeL3Tunnel {
                                 self.evictDirectDNSCacheIfNeededLocked(now: nowReply)
                                 self.directDNSCache[qname] = (ipStr, nowReply + 60)
                             }
-                            if let reply = L3PacketFilterRuntime.wrapIPv4DNSResponse(request: packet, ihl: ihl, dnsPayload: dgram) {
+                            let isIPv6Req = !packet.isEmpty && (packet[0] >> 4) == 6
+                            let wrapped = isIPv6Req
+                                ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: packet, dnsPayload: dgram)
+                                : L3PacketFilterRuntime.wrapIPv4DNSResponse(request: packet, ihl: ihl, dnsPayload: dgram)
+                            if let reply = wrapped {
                                 self.filterLock.withLock { $0 }?.recordDirectDNSAnswer(qname: qname, dnsPayload: dgram)
-                                provider.packetFlow.writePackets([reply], withProtocols: [Self.protoV4])
+                                provider.packetFlow.writePackets([reply], withProtocols: [isIPv6Req ? Self.protoV6 : Self.protoV4])
                             }
                         } else {
                             self.directDoHCooldownUntil = ProcessInfo.processInfo.systemUptime + 30
@@ -598,6 +606,7 @@ extension NativeL3Tunnel {
     }
 
     func resetDirectTCPFlowsLocked() {
+        let hadFlows = !directTCPFlows.isEmpty
         for (id, flow) in directTCPFlows {
             flow.cancel()
             if let l4Stack {
@@ -606,6 +615,9 @@ extension NativeL3Tunnel {
         }
         directTCPFlows.removeAll(keepingCapacity: true)
         directTCPTuples.removeAll(keepingCapacity: true)
+        if hadFlows {
+            drainL4RepliesLocked()
+        }
     }
 
     // MARK: - Proxy FakeIP DNAT & In-Tunnel 1.1.1.1:53 Resolver

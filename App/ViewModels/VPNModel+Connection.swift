@@ -510,7 +510,7 @@ extension VPNModel {
                 "sessionID": UUID().uuidString, "automatic": automatic]
             config.disconnectOnSleep = false
             config.includeAllNetworks = preferences.privacyMode == .strict
-            config.excludeLocalNetworks = preferences.privacyMode != .strict && (preferences.doNotSetDNS || (preferences.privacyMode == .off && preferences.addressFamily == .ipv4))
+            config.excludeLocalNetworks = preferences.privacyMode != .strict
             target.protocolConfiguration = config
             target.localizedDescription = AppIdentity.vpnDisplayDescription
             target.isEnabled = true

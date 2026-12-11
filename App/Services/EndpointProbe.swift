@@ -146,7 +146,8 @@ enum EndpointProbe {
         }
         try Task.checkCancellation()
         try await journal.finish(result, endpoint: endpoint)
-        let suffix = result == nil ? " (\(bridge.diagnosticSummary))" : ""
+        let extra = session.lastDiagnosticNote.map { " \($0)" } ?? ""
+        let suffix = result == nil ? " (\(bridge.diagnosticSummary)\(extra))" : ""
         Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)\(suffix)", process: "probe")
         if let result { await progress(.sample(result)) }
         return result != nil

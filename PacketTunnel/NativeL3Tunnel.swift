@@ -301,6 +301,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
             inTunnelDoTIP = dot.ip
             inTunnelDoTSNI = dot.sni
             inTunnelDoTPort = dot.port
+            if preferences.privacyMode != .standard {
+                dohSession?.invalidateAndCancel()
+                dohSession = nil
+            }
             teardownPersistentDoTSessionLocked(fallbackPending: false)
             proxyDoHCooldownUntil = 0
             directDoHCooldownUntil = 0
@@ -491,6 +495,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
         resetDirectDNSSessionLocked()
         resetDirectUDPFlowsLocked()
+        if isExplicitRecovery {
+            resetDirectTCPFlowsLocked()
+        }
         proxyDoHCooldownUntil = 0
         directDoHCooldownUntil = 0
         handle = nextHandle

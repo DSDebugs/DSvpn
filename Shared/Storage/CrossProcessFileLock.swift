@@ -1,10 +1,12 @@
 import Darwin
 import Foundation
+import os
 
 /// Lightweight non-blocking POSIX `flock` wrapper for coordinating App Group file mutations
 /// between the main app and the PacketTunnel extension without risking iOS `0xdead10cc`
 /// background lock termination or indefinite packet-pipeline stalls.
 enum CrossProcessFileLock {
+    private static let logger = Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "FileLock")
     /// Acquires an exclusive advisory lock using `LOCK_EX | LOCK_NB` with bounded short backoff.
     /// Returns `nil` if the lock cannot be acquired within `timeoutMs`.
     @discardableResult
@@ -42,6 +44,7 @@ enum CrossProcessFileLock {
         if let result = try tryWithLock(at: lockURL, timeoutMs: timeoutMs, body) {
             return result
         }
+        logger.warning("CrossProcessFileLock timed out after \(timeoutMs)ms for \(lockURL.lastPathComponent, privacy: .public); proceeding with atomic fallback")
         return try body()
     }
 }

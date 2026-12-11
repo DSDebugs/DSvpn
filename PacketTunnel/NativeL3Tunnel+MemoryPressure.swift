@@ -71,6 +71,8 @@ extension NativeL3Tunnel {
             sniReassemblyQUIC.removeAll(keepingCapacity: false)
             pendingProxyDNAT.removeAll(keepingCapacity: false)
             pendingProxyDNATv6.removeAll(keepingCapacity: false)
+            dohSession?.invalidateAndCancel()
+            dohSession = nil
             if let session = inTunnelDoTSession,
                session.queuedQueries.isEmpty && session.inFlightByTxID.isEmpty {
                 teardownPersistentDoTSessionLocked(fallbackPending: false)
