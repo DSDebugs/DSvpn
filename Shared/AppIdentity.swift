@@ -5,7 +5,7 @@ import os
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.62"
+    static let fallbackVersion = "3.0.64"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -115,6 +115,10 @@ enum AppIdentity {
         if let group = Bundle.main.object(forInfoDictionaryKey: "WARPKeychainGroup") as? String,
            !group.contains("$("), !group.isEmpty {
             if let team = prov.teamID, !team.isEmpty, !group.hasPrefix("\(team).") {
+                return nil
+            }
+            // Reject stale Info.plist keychain group if the bundle ID was renamed by a p12 re-signing tool.
+            if !group.hasSuffix(effectiveSharedKeychainSuffix) {
                 return nil
             }
             return group

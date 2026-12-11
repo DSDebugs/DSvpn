@@ -335,12 +335,37 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
     }
 
+    private static func parseIPv6(_ host: String) -> Data? {
+        var addr = in6_addr()
+        guard host.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
+        return withUnsafeBytes(of: &addr) { Data($0) }
+    }
+
     func makeFilter(_ policy: ProviderRoutingPolicy, preferences: UserSettings = UserSettings()) -> L3PacketFilterRuntime {
         let blockExternal = preferences.privacyMode != .off
         let allowedDNS = Set(preferences.customIPv4DNSServers().compactMap { Self.parseIPv4($0) })
+        var allowedDoTV4: Set<UInt32> = []
+        var allowedDoTV6: Set<Data> = []
+        if blockExternal, preferences.preferredProxyDoTServerName() != nil {
+            let customIPs = preferences.customDNSIPs()
+            let fallbackServers = preferences.addressFamily == .ipv6
+                ? UserSettings.defaultProxyDoHBootstrapIPv6 : UserSettings.defaultProxyDoHBootstrapIPs
+            for host in (customIPs.isEmpty ? fallbackServers : customIPs) {
+                if let v4 = Self.parseIPv4(host) { allowedDoTV4.insert(v4) }
+                else if let v6 = Self.parseIPv6(host) { allowedDoTV6.insert(v6) }
+            }
+        }
         switch policy {
         case .global:
-            return L3PacketFilterRuntime(compiled: .globalPassThrough(), isGlobalMode: true, useFakeIP: false, blockExternalDNS: blockExternal, allowedPlainDNSIPs: allowedDNS)
+            return L3PacketFilterRuntime(
+                compiled: .globalPassThrough(),
+                isGlobalMode: true,
+                useFakeIP: false,
+                blockExternalDNS: blockExternal,
+                allowedPlainDNSIPs: allowedDNS,
+                allowedDoTIPv4s: allowedDoTV4,
+                allowedDoTIPv6s: allowedDoTV6
+            )
         case .split(let index):
             return L3PacketFilterRuntime(index: index, useFakeIP: true, useIPv6FakeIP: preferences.addressFamily == .ipv6, blockExternalDNS: blockExternal, allowedPlainDNSIPs: allowedDNS)
         }
@@ -377,7 +402,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     func directRouteIPs() -> [IPv4CIDR] { filterLock.withLock { $0 }?.currentDirectIPv4s() ?? [] }
     func directRouteVersion() -> UInt64 { filterLock.withLock { $0 }?.directIPVersionValue() ?? 0 }
 
-    private var policyTransition = false
+    var policyTransition = false
     func setPolicyTransition(_ active: Bool) {
         queue.sync {
             policyTransition = active
@@ -386,6 +411,21 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 resetDirectUDPFlowsLocked()
                 resetDirectTCPFlowsLocked()
                 resetProxyDNATLocked()
+                rxQueueLock.withLock {
+                    $0.batches.removeAll(keepingCapacity: false)
+                    $0.scheduled = false
+                }
+            } else if running, let session = udpSession {
+                let shouldResume: Bool = rxQueueLock.withLock { st in
+                    guard !st.batches.isEmpty, !st.scheduled else { return false }
+                    st.scheduled = true
+                    return true
+                }
+                if shouldResume {
+                    queue.async { [weak self] in
+                        self?.drainRXSliceLocked(for: session)
+                    }
+                }
             }
         }
     }
@@ -685,7 +725,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 if !controlPackets.isEmpty {
                     self.sendNetworkDatagrams(controlPackets, via: session)
                 }
-                if !self.pendingDirectDNS.isEmpty {
+                if !self.pendingDirectDNS.isEmpty || self.dohSession != nil {
                     self.flushExpiredDirectDNSLocked(handle: handle, session: session)
                 }
                 self.flushExpiredDirectUDPFlowsLocked()
@@ -899,7 +939,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private func drainRXSliceLocked(for session: NWUDPSession) {
         var hasMore = false
         autoreleasepool {
-            guard self.running, self.udpSession === session, let handle = self.handle, let provider = self.provider else {
+            guard self.running, !self.policyTransition, self.udpSession === session, let handle = self.handle, let provider = self.provider else {
                 self.rxQueueLock.withLock {
                     $0.batches.removeAll(keepingCapacity: true)
                     $0.scheduled = false
@@ -923,7 +963,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 }
                 return extracted
             }
-            guard !slice.isEmpty, !self.policyTransition else { return }
+            guard !slice.isEmpty else { return }
 
             let totalDatagrams = slice.reduce(0) { $0 + $1.count }
             var toTunnelPackets: [Data] = []

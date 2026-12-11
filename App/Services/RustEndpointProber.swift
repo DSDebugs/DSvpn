@@ -44,6 +44,8 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     private var nextLocalPort: UInt16 = 52000
     private var scratchL3 = [UInt8](repeating: 0, count: 4096)
     private var scratchL4 = [UInt8](repeating: 0, count: 16_384)
+    private var rxBuf = [UInt8](repeating: 0, count: 4096)
+    private var pollIntervalMs = 15
     private var closed = false
     private let endpoint: WARPEndpoint
 
@@ -227,6 +229,10 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
         conn.start(queue: queue)
         pumpLocked()
+        if handshakeCompleted && pendingFromLocal.isEmpty && !pendingTunnelConnect && pollIntervalMs != 50 {
+            pollIntervalMs = 50
+            pollTimer?.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+        }
     }
 
     private func openTunnelFlowLocked() {
@@ -303,7 +309,6 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
     private func drainUDPLocked() {
         guard !closed, udpFD >= 0, let l3 = l3Handle, let l4 = l4Stack else { return }
-        var rxBuf = [UInt8](repeating: 0, count: 4096)
         let cap = scratchL3.count
         var ingested = false
         for _ in 0..<32 {

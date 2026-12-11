@@ -52,6 +52,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     let useIPv6FakeIP: Bool
     let blockExternalDNS: Bool
     let allowedPlainDNSIPs: Set<UInt32>
+    let allowedDoTIPv4s: Set<UInt32>
+    let allowedDoTIPv6s: Set<Data>
     let fakeIPPool = FakeIPPool()
     let fakeIPv6Pool = FakeIPv6Pool()
     private let index: SplitRuleIndex?
@@ -62,7 +64,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let maxDirectIPCandidateHits = 1024
     private let directIPEvictHits = 3
 
-    init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = []) {
+    init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = [], allowedDoTIPv4s: Set<UInt32> = [], allowedDoTIPv6s: Set<Data> = []) {
         self.index = index
         self.finalAction = index.finalAction
         self.isGlobalMode = isGlobalMode
@@ -70,10 +72,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.useIPv6FakeIP = useIPv6FakeIP && useFakeIP && !isGlobalMode
         self.blockExternalDNS = blockExternalDNS
         self.allowedPlainDNSIPs = allowedPlainDNSIPs
+        self.allowedDoTIPv4s = allowedDoTIPv4s
+        self.allowedDoTIPv6s = allowedDoTIPv6s
     }
 
     /// Compatibility for small in-memory callers. Production split mode opens the file mapping.
-    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = []) {
+    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = [], allowedDoTIPv4s: Set<UInt32> = [], allowedDoTIPv6s: Set<Data> = []) {
         let loaded = isGlobalMode ? nil : (try? SplitRuleIndex(data: SplitRuleIndex.encode(compiled)))
         self.index = loaded
         self.finalAction = isGlobalMode ? .proxy : (loaded?.finalAction ?? .reject)
@@ -82,6 +86,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.useIPv6FakeIP = useIPv6FakeIP && useFakeIP && !isGlobalMode
         self.blockExternalDNS = blockExternalDNS
         self.allowedPlainDNSIPs = allowedPlainDNSIPs
+        self.allowedDoTIPv4s = allowedDoTIPv4s
+        self.allowedDoTIPv6s = allowedDoTIPv6s
     }
 
     private func cacheFakeIPv4Decision(_ fakeIP: UInt32, action: RuleAction, detail: String) {
@@ -307,10 +313,16 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if blockExternalDNS, let (nextHdr, l4Offset) = Self.extractIPv6TransportHeader(packet: packet), packet.count >= l4Offset + 4 {
                 let v6DstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
                 if nextHdr == 6 && (v6DstPort == 53 || v6DstPort == 853) {
+                    if isGlobalMode && v6DstPort == 853 && !allowedDoTIPv6s.isEmpty {
+                        let dstV6 = Data(packet[24..<40])
+                        if allowedDoTIPv6s.contains(dstV6) {
+                            return .allow
+                        }
+                    }
                     return .drop
                 }
                 if isGlobalMode && nextHdr == 17 && (v6DstPort == 53 || v6DstPort == 853) {
-                    if v6DstPort == 53, l4Offset == 40, packet.count >= 60, let reply = Self.buildIPv6NXDomainResponse(request: packet) {
+                    if v6DstPort == 53, packet.count >= l4Offset + 20, let reply = Self.buildIPv6NXDomainResponse(request: packet, l4Offset: l4Offset) {
                         return .localReply(reply, AF_INET6)
                     }
                     return .drop
@@ -325,28 +337,28 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 let detail = match?.kind ?? "FINAL"
                 if effective == .reject {
                     recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: detail, txDelta: UInt64(packet.count), note: "明文 DNS 已拦截 (IPv6)")
-                    if let reply = Self.buildIPv6NXDomainResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                    if let reply = Self.buildIPv6NXDomainResponse(request: packet, l4Offset: dnsL4Offset) { return .localReply(reply, AF_INET6) }
                     return .drop
                 }
                 if useFakeIP {
                     if FakeIPPool.shouldBypassFakeIP(q) {
-                        return .directDNS(qname: q, originalPacket: packet, ihl: 40)
+                        return .directDNS(qname: q, originalPacket: packet, ihl: dnsL4Offset)
                     }
                     // Direct domains over IPv6 DNS: in IPv4-only mode, suppress AAAA (return NODATA)
                     // so domestic clients use IPv4 kernel bypass instead of hitting utun's IPv6 default capture.
                     if finalAction == .direct && effective == .direct {
                         if !useIPv6FakeIP && qtype == 28 {
-                            if let reply = Self.buildIPv6NoDataResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                            if let reply = Self.buildIPv6NoDataResponse(request: packet, l4Offset: dnsL4Offset) { return .localReply(reply, AF_INET6) }
                             return .drop
                         }
                         recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: UInt64(packet.count), note: "直连真实 IP 解析 (IPv6)")
-                        return .directDNS(qname: q, originalPacket: packet, ihl: 40)
+                        return .directDNS(qname: q, originalPacket: packet, ihl: dnsL4Offset)
                     }
                     // Decouple transport (IPv6 UDP:53) from record type (A vs AAAA).
                     if qtype == 1 {
                         let fakeV4 = fakeIPPool.allocate(domain: q)
                         cacheFakeIPv4Decision(fakeV4, action: effective, detail: detail)
-                        if let reply = Self.buildIPv6AFakeIPResponse(request: packet, fakeIP: fakeV4) {
+                        if let reply = Self.buildIPv6AFakeIPResponse(request: packet, l4Offset: dnsL4Offset, fakeIP: fakeV4) {
                             return .localReply(reply, AF_INET6)
                         }
                         return .drop
@@ -354,13 +366,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     if useIPv6FakeIP, qtype == 28 {
                         let fakeV6 = fakeIPv6Pool.allocate(domain: q)
                         cacheFakeIPv6Decision(fakeV6, action: effective, detail: detail)
-                        if let reply = Self.buildIPv6AAAAFakeIPResponse(request: packet, fakeIPv6: fakeV6) {
+                        if let reply = Self.buildIPv6AAAAFakeIPResponse(request: packet, l4Offset: dnsL4Offset, fakeIPv6: fakeV6) {
                             return .localReply(reply, AF_INET6)
                         }
                         return .drop
                     }
                     // Return NODATA for unsupported/AAAA-when-IPv4-only queries so clients fall back to FakeIPv4.
-                    if let reply = Self.buildIPv6NoDataResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                    if let reply = Self.buildIPv6NoDataResponse(request: packet, l4Offset: dnsL4Offset) { return .localReply(reply, AF_INET6) }
                     return .drop
                 }
             }
@@ -423,7 +435,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         }
         if isGlobalMode {
             if blockExternalDNS, whole {
-                let isAllowedUserDNS = port == 53 && allowedPlainDNSIPs.contains(ip)
+                let isAllowedUserDNS = (port == 53 && allowedPlainDNSIPs.contains(ip))
+                    || (proto == 6 && port == 853 && allowedDoTIPv4s.contains(ip))
                 if !isAllowedUserDNS && proto == 17 && (port == 53 || port == 853) {
                     log(.reject, "PRIVACY-DNS", "隐私保护已拦截明文 DNS")
                     if port == 53, packet.count >= ihl + 20, let reply = Self.buildNXDomainResponse(request: packet, ihl: ihl) {
@@ -734,27 +747,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dns)
     }
 
-    private static func buildIPv6NoDataResponse(request: Data) -> Data? {
-        guard let reply = buildIPv6NXDomainResponse(request: request) else { return nil }
-        var out = reply
-        let dnsOffset = 48
-        out[dnsOffset + 3] = 0x80 // RCODE=0 (NOERROR) instead of 3 (NXDOMAIN)
-        // Recompute RFC 8200 IPv6 UDP checksum
-        out[46] = 0; out[47] = 0
-        let payloadLen = UInt16(out.count - 40)
-        var sum: UInt32 = 0
-        var i = 8
-        while i < 40 { sum += (UInt32(out[i]) << 8) | UInt32(out[i + 1]); i += 2 }
-        sum += UInt32(payloadLen) + 17
-        i = 40
-        while i + 1 < out.count { sum += (UInt32(out[i]) << 8) | UInt32(out[i + 1]); i += 2 }
-        if i < out.count { sum += UInt32(out[i]) << 8 }
-        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        var csum = ~UInt16(sum & 0xFFFF)
-        if csum == 0 { csum = 0xFFFF }
-        out[46] = UInt8(csum >> 8)
-        out[47] = UInt8(csum & 0xFF)
-        return out
+    private static func buildIPv6NoDataResponse(request: Data, l4Offset: Int = 40) -> Data? {
+        let dnsOffset = l4Offset + 8
+        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset) else { return nil }
+        var dns = Data(request[dnsOffset..<questionEnd])
+        dns[2] = 0x81 | (dns[2] & 0x01)
+        dns[3] = 0x80 // RCODE=0 (NOERROR)
+        for j in 6..<12 { dns[j] = 0 }
+        return wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dns)
     }
 
     static func buildTCPRstResponse(request: Data) -> Data? {
@@ -835,29 +835,35 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dnsPayload)
     }
 
-    /// Wraps a raw DNS response payload back into a valid IPv6 + UDP reply packet with RFC 8200 checksum.
-    static func wrapIPv6DNSResponse(request: Data, dnsPayload: Data) -> Data? {
-        guard request.count >= 48 else { return nil }
-        let totalCount = 48 + dnsPayload.count
-        guard totalCount <= Int(UInt16.max) else { return nil }
-        var reply = Data(capacity: totalCount)
-        reply.append(request.prefix(48))
-        reply.append(dnsPayload)
-        let payloadLen = UInt16(reply.count - 40)
+    /// Unified IPv6 + UDP response wrapper with mandatory RFC 8200 pseudo-header checksum.
+    /// Strips any IPv6 extension headers from the request and emits a clean 40-byte IPv6 header (Next Header = 17).
+    static func wrapIPv6UDPResponse(request: Data, l4Offset: Int = 40, udpPayload: Data) -> Data? {
+        guard l4Offset >= 40, request.count >= l4Offset + 8 else { return nil }
+        let payloadLenInt = 8 + udpPayload.count
+        guard payloadLenInt <= Int(UInt16.max) else { return nil }
+        let payloadLen = UInt16(payloadLenInt)
+        var reply = Data(capacity: 40 + payloadLenInt)
+        reply.append(request.prefix(40))
         reply[4] = UInt8(payloadLen >> 8)
         reply[5] = UInt8(payloadLen & 0xFF)
+        reply[6] = 17 // UDP
         reply[7] = 64
         for i in 0..<16 {
             let tmp = reply[8 + i]
             reply[8 + i] = reply[24 + i]
             reply[24 + i] = tmp
         }
-        let s0 = reply[40]; let s1 = reply[41]
-        reply[40] = reply[42]; reply[41] = reply[43]
-        reply[42] = s0; reply[43] = s1
-        reply[44] = UInt8(payloadLen >> 8)
-        reply[45] = UInt8(payloadLen & 0xFF)
-        reply[46] = 0; reply[47] = 0
+        // Swapped UDP src/dst ports from request[l4Offset..<(l4Offset+4)]
+        reply.append(request[l4Offset + 2])
+        reply.append(request[l4Offset + 3])
+        reply.append(request[l4Offset])
+        reply.append(request[l4Offset + 1])
+        reply.append(UInt8(payloadLen >> 8))
+        reply.append(UInt8(payloadLen & 0xFF))
+        reply.append(0)
+        reply.append(0)
+        reply.append(udpPayload)
+
         var sum: UInt32 = 0
         var i = 8
         while i < 40 {
@@ -880,9 +886,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return reply
     }
 
+    /// Wraps a raw DNS response payload back into a valid IPv6 + UDP reply packet with RFC 8200 checksum.
+    static func wrapIPv6DNSResponse(request: Data, l4Offset: Int = 40, dnsPayload: Data) -> Data? {
+        wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dnsPayload)
+    }
+
     /// Builds an IPv6/UDP DNS Type-A reply carrying a 4-byte IPv4 FakeIP (TTL=1s).
-    private static func buildIPv6AFakeIPResponse(request: Data, fakeIP: UInt32) -> Data? {
-        let dnsOffset = 48
+    private static func buildIPv6AFakeIPResponse(request: Data, l4Offset: Int = 40, fakeIP: UInt32) -> Data? {
+        let dnsOffset = l4Offset + 8
         guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset) else { return nil }
         var dns = Data(request[dnsOffset..<questionEnd])
         dns[2] = 0x80 | (dns[2] & 0x01)
@@ -901,61 +912,18 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             UInt8((fakeIP >> 8) & 0xFF),
             UInt8(fakeIP & 0xFF)
         ])
-        return wrapIPv6DNSResponse(request: request, dnsPayload: dns)
+        return wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dns)
     }
 
     /// Builds a valid IPv6 + UDP NXDOMAIN reply with mandatory RFC 8200 IPv6 UDP pseudo-header checksum.
-    private static func buildIPv6NXDomainResponse(request: Data) -> Data? {
-        let dnsOffset = 48
-        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset),
-              questionEnd <= Int(UInt16.max) else { return nil }
-        var reply = Data(request.prefix(questionEnd))
-        let payloadLen = UInt16(reply.count - 40)
-        reply[4] = UInt8(payloadLen >> 8)
-        reply[5] = UInt8(payloadLen & 0xFF)
-        reply[7] = 64
-
-        for i in 0..<16 {
-            let tmp = reply[8 + i]
-            reply[8 + i] = reply[24 + i]
-            reply[24 + i] = tmp
-        }
-
-        let s0 = reply[40]; let s1 = reply[41]
-        reply[40] = reply[42]; reply[41] = reply[43]
-        reply[42] = s0; reply[43] = s1
-        reply[44] = UInt8(payloadLen >> 8)
-        reply[45] = UInt8(payloadLen & 0xFF)
-        reply[46] = 0
-        reply[47] = 0
-
-        let rd = reply[dnsOffset + 2] & 0x01
-        reply[dnsOffset + 2] = 0x80 | rd
-        reply[dnsOffset + 3] = 0x83
-        for j in 6..<12 { reply[dnsOffset + j] = 0 }
-
-        var sum: UInt32 = 0
-        var i = 8
-        while i < 40 {
-            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
-            i += 2
-        }
-        sum += UInt32(payloadLen)
-        sum += 17
-        i = 40
-        while i + 1 < reply.count {
-            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
-            i += 2
-        }
-        if i < reply.count {
-            sum += UInt32(reply[i]) << 8
-        }
-        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        var csum = ~UInt16(sum & 0xFFFF)
-        if csum == 0 { csum = 0xFFFF }
-        reply[46] = UInt8(csum >> 8)
-        reply[47] = UInt8(csum & 0xFF)
-        return reply
+    private static func buildIPv6NXDomainResponse(request: Data, l4Offset: Int = 40) -> Data? {
+        let dnsOffset = l4Offset + 8
+        guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset) else { return nil }
+        var dns = Data(request[dnsOffset..<questionEnd])
+        dns[2] = 0x80 | (dns[2] & 0x01)
+        dns[3] = 0x83
+        for j in 6..<12 { dns[j] = 0 }
+        return wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dns)
     }
 
     /// Builds a DNS AAAA reply carrying a 16-byte IPv6 FakeIP (TTL=1s) wrapped in IPv4/UDP.
@@ -981,9 +949,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     }
 
     /// Builds an IPv6/UDP DNS AAAA reply carrying a 16-byte IPv6 FakeIP (TTL=1s) with RFC 8200 checksum.
-    private static func buildIPv6AAAAFakeIPResponse(request: Data, fakeIPv6: Data) -> Data? {
+    private static func buildIPv6AAAAFakeIPResponse(request: Data, l4Offset: Int = 40, fakeIPv6: Data) -> Data? {
         guard fakeIPv6.count == 16 else { return nil }
-        let dnsOffset = 48
+        let dnsOffset = l4Offset + 8
         guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset) else { return nil }
         var dns = Data(request[dnsOffset..<questionEnd])
         dns[2] = 0x80 | (dns[2] & 0x01)
@@ -999,47 +967,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             0x00, 0x10
         ])
         dns.append(fakeIPv6)
-
-        let totalCount = 48 + dns.count
-        guard totalCount <= Int(UInt16.max) else { return nil }
-        var reply = Data(capacity: totalCount)
-        reply.append(request.prefix(48))
-        reply.append(dns)
-        let payloadLen = UInt16(reply.count - 40)
-        reply[4] = UInt8(payloadLen >> 8)
-        reply[5] = UInt8(payloadLen & 0xFF)
-        reply[7] = 64
-        for i in 0..<16 {
-            let tmp = reply[8 + i]
-            reply[8 + i] = reply[24 + i]
-            reply[24 + i] = tmp
-        }
-        let s0 = reply[40]; let s1 = reply[41]
-        reply[40] = reply[42]; reply[41] = reply[43]
-        reply[42] = s0; reply[43] = s1
-        reply[44] = UInt8(payloadLen >> 8)
-        reply[45] = UInt8(payloadLen & 0xFF)
-        reply[46] = 0; reply[47] = 0
-
-        var sum: UInt32 = 0
-        var i = 8
-        while i < 40 {
-            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
-            i += 2
-        }
-        sum += UInt32(payloadLen)
-        sum += 17
-        i = 40
-        while i + 1 < reply.count {
-            sum += (UInt32(reply[i]) << 8) | UInt32(reply[i + 1])
-            i += 2
-        }
-        if i < reply.count { sum += UInt32(reply[i]) << 8 }
-        while (sum >> 16) != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        var csum = ~UInt16(sum & 0xFFFF)
-        if csum == 0 { csum = 0xFFFF }
-        reply[46] = UInt8(csum >> 8)
-        reply[47] = UInt8(csum & 0xFF)
-        return reply
+        return wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dns)
     }
 }

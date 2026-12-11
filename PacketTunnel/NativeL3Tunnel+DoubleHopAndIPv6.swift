@@ -140,7 +140,14 @@ extension NativeL3Tunnel {
                 return dsvpn_l4_ingest_packet(stack, base, buf.count)
             }
             if rc == -2 {
-                pumpDirectTCPStackLocked()
+                pollL4AndPumpLocked()
+                let retryRC = packet.withUnsafeBytes { buf -> Int32 in
+                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                    return dsvpn_l4_ingest_packet(stack, base, buf.count)
+                }
+                if retryRC != 0 && retryRC != -2 {
+                    closeDirectTCPFlowLocked(flowID: existingID, abort: true)
+                }
             } else if rc != 0 {
                 closeDirectTCPFlowLocked(flowID: existingID, abort: true)
             }

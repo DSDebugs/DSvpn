@@ -47,7 +47,7 @@ extension NativeL3Tunnel {
                         self.cacheDirectDNSAnswersLocked(qname: pending.qname, dnsPayload: restored, now: now)
                         let isIPv6Req = !pending.request.isEmpty && (pending.request[0] >> 4) == 6
                         let wrapped = isIPv6Req
-                            ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: pending.request, dnsPayload: restored)
+                            ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: pending.request, l4Offset: pending.ihl, dnsPayload: restored)
                             : L3PacketFilterRuntime.wrapIPv4DNSResponse(request: pending.request, ihl: pending.ihl, dnsPayload: restored)
                         if let reply = wrapped {
                             filter?.recordDirectDNSAnswer(qname: pending.qname, dnsPayload: restored)
@@ -109,7 +109,7 @@ extension NativeL3Tunnel {
                             self.cacheDirectDNSAnswersLocked(qname: qname, dnsPayload: dgram, now: nowReply)
                             let isIPv6Req = !packet.isEmpty && (packet[0] >> 4) == 6
                             let wrapped = isIPv6Req
-                                ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: packet, dnsPayload: dgram)
+                                ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: packet, l4Offset: ihl, dnsPayload: dgram)
                                 : L3PacketFilterRuntime.wrapIPv4DNSResponse(request: packet, ihl: ihl, dnsPayload: dgram)
                             if let reply = wrapped {
                                 self.filterLock.withLock { $0 }?.recordDirectDNSAnswer(qname: qname, dnsPayload: dgram)
@@ -355,7 +355,14 @@ extension NativeL3Tunnel {
                 return dsvpn_l4_ingest_packet(l4Stack, base, packet.count)
             }
             if rc == -2 {
-                pumpDirectTCPStackLocked()
+                pollL4AndPumpLocked()
+                let retryRC = packet.withUnsafeBytes { buf -> Int32 in
+                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                    return dsvpn_l4_ingest_packet(l4Stack, base, packet.count)
+                }
+                if retryRC != 0 && retryRC != -2 {
+                    closeDirectTCPFlowLocked(flowID: existingID, abort: true)
+                }
             } else if rc != 0 {
                 closeDirectTCPFlowLocked(flowID: existingID, abort: true)
             }
@@ -607,6 +614,8 @@ extension NativeL3Tunnel {
                         self.flushDirectTCPWriteLocked(flow: cur)
                     } else if cur.eofFromApp {
                         cur.writeClose()
+                    } else if !self.policyTransition {
+                        self.pollL4AndPumpLocked()
                     }
                 }
             }

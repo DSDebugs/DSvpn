@@ -317,8 +317,10 @@ enum SplitRuleFetcher {
                 continue
             }
             guard prefix < 32 else { continue }
-            let left = readRecord(bytes: bytes, node: node, bit: 0, recordSize: recordSize, nodeByteSize: nodeByteSize)
-            let right = readRecord(bytes: bytes, node: node, bit: 1, recordSize: recordSize, nodeByteSize: nodeByteSize)
+            guard let left = readRecord(bytes: bytes, node: node, bit: 0, recordSize: recordSize, nodeByteSize: nodeByteSize, dataSectionStart: dataSectionStart),
+                  let right = readRecord(bytes: bytes, node: node, bit: 1, recordSize: recordSize, nodeByteSize: nodeByteSize, dataSectionStart: dataSectionStart) else {
+                throw WARPError.message("MMDB 节点索引越界，规则文件可能已损坏。")
+            }
             let bitVal: UInt32 = UInt32(1) << UInt32(31 - prefix)
             stack.append((right, prefix + 1, addr | bitVal))
             stack.append((left, prefix + 1, addr))
@@ -329,15 +331,21 @@ enum SplitRuleFetcher {
 
     /// Lightweight MMDB data-section walker that extracts the `iso_code` string for a data leaf.
     private static func extractISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, relativeOffset: Int, depth: Int = 0) -> String? {
-        guard depth < 6, relativeOffset >= 0 else { return nil }
+        var budget = 10_000
+        return extractISOCode(bytes: bytes, dataSectionStart: dataSectionStart, relativeOffset: relativeOffset, depth: depth, budget: &budget)
+    }
+
+    private static func extractISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, relativeOffset: Int, depth: Int, budget: inout Int) -> String? {
+        guard depth < 6, relativeOffset >= 0, budget > 0 else { return nil }
         let pos = dataSectionStart + relativeOffset
         guard pos < bytes.count else { return nil }
-        let (iso, _) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: pos, depth: depth)
+        let (iso, _) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: pos, depth: depth, budget: &budget)
         return iso
     }
 
-    private static func scanForISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
-        guard depth < 6, pos < bytes.count else { return (nil, bytes.count) }
+    private static func scanForISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int, budget: inout Int) -> (String?, Int) {
+        guard depth < 6, pos < bytes.count, budget > 0 else { return (nil, bytes.count) }
+        budget -= 1
         let ctrl = bytes[pos]
         var typeNum = Int(ctrl >> 5)
         var cursor = pos + 1
@@ -365,7 +373,7 @@ enum SplitRuleFetcher {
                 targetRel = (Int(bytes[cursor]) << 24) | (Int(bytes[cursor + 1]) << 16) | (Int(bytes[cursor + 2]) << 8) | Int(bytes[cursor + 3])
                 cursor += 4
             }
-            let iso = extractISOCode(bytes: bytes, dataSectionStart: dataSectionStart, relativeOffset: targetRel, depth: depth + 1)
+            let iso = extractISOCode(bytes: bytes, dataSectionStart: dataSectionStart, relativeOffset: targetRel, depth: depth + 1, budget: &budget)
             return (iso, cursor)
         }
 
@@ -390,15 +398,15 @@ enum SplitRuleFetcher {
         switch typeNum {
         case 7: // Map
             for _ in 0..<size {
-                guard cursor < bytes.count else { break }
-                let (keyStr, afterKey) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                guard cursor < bytes.count, budget > 0 else { break }
+                let (keyStr, afterKey) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1, budget: &budget)
                 cursor = afterKey
                 if keyStr == "iso_code" {
-                    let (valStr, afterVal) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                    let (valStr, afterVal) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1, budget: &budget)
                     if let valStr, !valStr.isEmpty { return (valStr.uppercased(), afterVal) }
                     cursor = afterVal
                 } else {
-                    let (nestedISO, afterVal) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                    let (nestedISO, afterVal) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1, budget: &budget)
                     if let nestedISO { return (nestedISO, afterVal) }
                     cursor = afterVal
                 }
@@ -406,7 +414,8 @@ enum SplitRuleFetcher {
             return (nil, cursor)
         case 11: // Array
             for _ in 0..<size {
-                let (nestedISO, nextPos) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1)
+                guard cursor < bytes.count, budget > 0 else { break }
+                let (nestedISO, nextPos) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: cursor, depth: depth + 1, budget: &budget)
                 if let nestedISO { return (nestedISO, nextPos) }
                 cursor = nextPos
             }
@@ -418,8 +427,9 @@ enum SplitRuleFetcher {
         }
     }
 
-    private static func readStringValue(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
-        guard depth < 6, pos < bytes.count else { return (nil, bytes.count) }
+    private static func readStringValue(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int, budget: inout Int) -> (String?, Int) {
+        guard depth < 6, pos < bytes.count, budget > 0 else { return (nil, bytes.count) }
+        budget -= 1
         let ctrl = bytes[pos]
         var typeNum = Int(ctrl >> 5)
         var cursor = pos + 1
@@ -442,7 +452,7 @@ enum SplitRuleFetcher {
                 targetRel = (Int(bytes[cursor]) << 24) | (Int(bytes[cursor + 1]) << 16) | (Int(bytes[cursor + 2]) << 8) | Int(bytes[cursor + 3]); cursor += 4
             }
             let targetPos = dataSectionStart + targetRel
-            let (s, _) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: targetPos, depth: depth + 1)
+            let (s, _) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: targetPos, depth: depth + 1, budget: &budget)
             return (s, cursor)
         }
         if typeNum == 0 {
@@ -468,8 +478,10 @@ enum SplitRuleFetcher {
         return (nil, min(bytes.count, cursor + size))
     }
 
-    private static func readRecord(bytes: UnsafeBufferPointer<UInt8>, node: Int, bit: Int, recordSize: Int, nodeByteSize: Int) -> Int {
-        let base = node * nodeByteSize
+    private static func readRecord(bytes: UnsafeBufferPointer<UInt8>, node: Int, bit: Int, recordSize: Int, nodeByteSize: Int, dataSectionStart: Int) -> Int? {
+        guard node >= 0, nodeByteSize > 0 else { return nil }
+        let (base, overflow) = node.multipliedReportingOverflow(by: nodeByteSize)
+        guard !overflow, base >= 0, base + nodeByteSize <= dataSectionStart, base + nodeByteSize <= bytes.count else { return nil }
         switch recordSize {
         case 24:
             let o = base + bit * 3
@@ -485,7 +497,7 @@ enum SplitRuleFetcher {
             let o = base + bit * 4
             return (Int(bytes[o]) << 24) | (Int(bytes[o + 1]) << 16) | (Int(bytes[o + 2]) << 8) | Int(bytes[o + 3])
         default:
-            return 0
+            return nil
         }
     }
 

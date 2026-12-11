@@ -49,7 +49,9 @@ enum TunnelNetworkSettings {
             ? (preferences.privacyMode != .off ? defaultProtectedServers : defaultPlainServers)
             : customIPs
         // Split routing relies on FakeIP virtual DNS; ignore doNotSetDNS when split mode is active.
-        let effectiveDoNotSetDNS = (policy == .global || !useL4FakeIP) ? preferences.doNotSetDNS : false
+        let isGlobalPolicy: Bool
+        if case .global = policy { isGlobalPolicy = true } else { isGlobalPolicy = false }
+        let effectiveDoNotSetDNS = (isGlobalPolicy || !useL4FakeIP) ? preferences.doNotSetDNS : false
         let dnsHosts = effectiveDoNotSetDNS ? systemDNS : dnsServers
         let dnsV4 = dnsHosts.compactMap { IPv4CIDR(cidrString: $0) }
         var v6Includes: [NEIPv6Route] = [NEIPv6Route.default()]
@@ -108,7 +110,8 @@ enum TunnelNetworkSettings {
                         if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
                             v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
                             let directDNSExclusions: [NEIPv4Route] = (preferences.privacyMode == .strict ? [] : ["223.5.5.5", "119.29.29.29"]).compactMap { ip in
-                                IPv4CIDR(cidrString: ip)?.neIPv4Route
+                                guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
+                                return cidr.neIPv4Route
                             }
                             v4.excludedRoutes = directDNSExclusions + endpointExclusions
                             v6Includes = v6BypassIncludes
@@ -151,13 +154,13 @@ enum TunnelNetworkSettings {
                 guard !index.hasProtectedDomainRules, !effectiveDoNotSetDNS || !systemDNS.isEmpty else {
                     throw WARPError.message("直连兜底无法安全表达域名保护规则或未知系统 DNS。")
                 }
-                var routes = Set(dnsV4)
+                var routes: Set<IPv4CIDR> = Set(dnsV4)
                 for action in [RuleAction.reject, .proxy] {
                     routes.formUnion(try index.cidrs(for: action, limit: routeBudget))
                 }
                 v6Includes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map { NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128) }
                 guard routes.count + v6Includes.count <= routeBudget else { throw WARPError.message("受保护路由超过系统预算，已拒绝应用。") }
-                v4.includedRoutes = routes.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
+                v4.includedRoutes = routes.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map { $0.neIPv4Route }
             } else if index.finalAction == .proxy, !effectiveDoNotSetDNS || !systemDNS.isEmpty {
                 // Static CN aggregates + stable learned domestic /32s bypass the tunnel at kernel
                 // level. The full rule index remains in the data plane.
