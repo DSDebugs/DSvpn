@@ -126,7 +126,7 @@ struct WARPRegistration: WARPRegistering {
 
         do {
             let accountURL = Self.baseURL.appendingPathComponent(account.id).appendingPathComponent("account")
-            _ = try await request(accountURL, method: "PUT", token: account.token, payload: ["license": license])
+            _ = try await request(url: accountURL, method: "PUT", token: account.token, payload: ["license": license])
 
             let patchData = try await request(
                 url: Self.baseURL.appendingPathComponent(account.id),

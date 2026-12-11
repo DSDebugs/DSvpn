@@ -120,7 +120,7 @@ struct NodePreparation: Sendable {
         let validCache = existing.flatMap { account in previous.flatMap { $0.isValid(for: account, now: now(), family: family, settings: config) ? $0 : nil } }
         // A kill after cache.save but before checkpoint deletion must not refresh the cache timestamp.
         if !force, let previous = validCache,
-           pending.map({ previous.createdAt >= $0.startedAt || (config.cacheNeverExpires && !$0.userInitiated) }) ?? true {
+           pending.map({ previous.createdAt >= $0.startedAt || (config.cacheNeverExpires && !($0.userInitiated ?? false)) }) ?? true {
             try checkpoints?.remove(for: config)
             await progress(.progress(.init(stage: .ready, fraction: 1, title: "连接已就绪", detail: "已恢复有效缓存，无需重复注册或优选")))
             return PreparedNodes(cache: previous, reusedCache: true)

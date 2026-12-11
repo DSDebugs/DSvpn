@@ -19,7 +19,7 @@ final class VPNModel {
     var compilingSplitRules = false
     var splitRuleIssue: String?
     var publishedSplitRevision: String?
-    var splitPublishTask: Task<String?, Never>?
+    @ObservationIgnored var splitPublishTask: Task<String?, Never>?
     @ObservationIgnored var splitRefreshTask: Task<String, Never>?
     @ObservationIgnored var splitPublishID = UUID()
     static let pendingSplitKey = "split-index-needs-publication-v1"
@@ -173,6 +173,7 @@ final class VPNModel {
         measurementTask?.cancel()
         switchingTask?.cancel()
         connectionTask?.cancel()
+        stopTask?.cancel()
         diagnosticsReportTask?.cancel()
         routingSyncTask?.cancel()
         splitPublishTask?.cancel()
@@ -187,6 +188,7 @@ final class VPNModel {
     @ObservationIgnored var taskCacheLifetime: TimeInterval?
 
     var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
+    var busy: Bool { active || switching || measuring || authorizingVPN || stoppingConnection }
     var systemConnected: Bool { status == .connected }
     var connected: Bool { systemConnected && verifiedRuntime != nil && verifiedRuntime == runtimeState }
     var displayedVPNStatus: NEVPNStatus {

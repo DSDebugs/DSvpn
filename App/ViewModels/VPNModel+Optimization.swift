@@ -378,20 +378,6 @@ extension VPNModel {
             scanning = false
             endBackgroundExecution()
             await connectAfterOptimizationIfReady()
-            if let secondary = deferredSecondaryProtocol,
-               !connected,
-               !busy,
-               generation == ticket,
-               addressFamily == family,
-               settings.automaticProtocolSelection {
-                scheduleSilentSecondaryPreparation(
-                    kind: secondary,
-                    family: family,
-                    configuration: configuration,
-                    force: force,
-                    ticket: ticket
-                )
-            }
         }
     }
 
@@ -636,6 +622,20 @@ extension VPNModel {
             scanning = false
             endBackgroundExecution()
             await connectAfterOptimizationIfReady()
+            if let secondary = deferredSecondaryProtocol,
+               !connected,
+               !busy,
+               generation == ticket,
+               addressFamily == family,
+               settings.automaticProtocolSelection {
+                scheduleSilentSecondaryPreparation(
+                    kind: secondary,
+                    family: family,
+                    configuration: configuration,
+                    force: force,
+                    ticket: ticket
+                )
+            }
         }
     }
 
