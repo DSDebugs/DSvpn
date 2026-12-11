@@ -51,17 +51,19 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     private func mutateUnlocked(_ update: (inout [String: String]) -> Bool) {
         guard let url = try? fileURL() else { return }
-        let apply = {
-            var map = self.readFromDiskUnlocked(at: url)
+        func apply() {
+            var map = readFromDiskUnlocked(at: url)
             guard update(&map) else { return }
-            self.cache = map
+            cache = map
             if let data = try? JSONEncoder().encode(map) {
                 try? data.write(to: url, options: Self.writeOptions)
-                self.cachedModDate = self.diskModDate(at: url)
+                cachedModDate = diskModDate(at: url)
             }
         }
         if let lurl = try? lockURL() {
-            CrossProcessFileLock.withLock(at: lurl, apply)
+            CrossProcessFileLock.withLock(at: lurl) {
+                apply()
+            }
         } else {
             apply()
         }

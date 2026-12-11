@@ -263,7 +263,7 @@ struct KeychainAccountStore: AccountStoring {
         for kind in WARPProtocol.allCases {
             if let request = keychainQuery(kind) {
                 let status = SecItemDelete(request as CFDictionary)
-                if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement {
+                if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                     throw WARPError.message("无法清除注册身份（钥匙串 \(status)）。")
                 }
             }
@@ -387,7 +387,7 @@ struct PersonalAccountLibraryStore: Sendable {
     func clear() throws {
         if let query = keychainQuery() {
             let status = SecItemDelete(query as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement {
+            if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                 throw WARPError.message("无法清除个人账号列表（钥匙串 \(status)）。")
             }
         }

@@ -146,7 +146,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 startTrafficFlushTimer()
                 startMaintenanceTimer()
                 startSwitchDirectoryWatcher()
-                lastPathStatus = self.defaultPath?.status ?? .satisfied
+                lastPathStatus = self.defaultPath?.status ?? .unsatisfied
                 lastPathExpensive = self.defaultPath?.isExpensive
                 lastObservedPath = self.defaultPath
                 defaultPathObs?.invalidate()
@@ -230,7 +230,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
-            _ = self?.currentTrafficStats(persist: true)
+            guard let self, !self.isSleeping else { return }
+            if let s = self.nativeL3?.snapshot(),
+               s.rxBytes == self.lastFlushedSessionRx,
+               s.txBytes == self.lastFlushedSessionTx,
+               !self.hasUnpersistedTrafficBytes {
+                return
+            }
+            _ = self.currentTrafficStats(persist: true)
         }
         timer.resume()
         trafficFlushTimer = timer
@@ -433,9 +440,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let compiledMod = SplitRuleLogStore.shared.compiledModDate()
         let settingsMod = SplitRuleLogStore.shared.settingsModDate()
         do {
-            // Atomic replacements may have identical mtimes. The 40-byte header is enough
-            // to detect a different revision; never materialize an index merely to poll it.
-            let headerChanged = preferences.routing.mode == .split && (try? SplitRuleStore.shared.currentRevision()) != activePolicy.revision
+            // Gate 40-byte header reads on mtime change with a low-frequency fallback (~30s active)
+            // to catch same-second atomic replacements without opening policy-v1.idx every 2s.
+            let shouldCheckHeader = preferences.routing.mode == .split
+                && (compiledMod != lastCompiledModDate || maintenanceTickCount % 15 == 0)
+            let headerChanged = shouldCheckHeader && (try? SplitRuleStore.shared.currentRevision()) != activePolicy.revision
             guard headerChanged || compiledMod != lastCompiledModDate || settingsMod != lastSettingsModDate else { return }
             let latest = try UserSettings.load()
             var desired = preferences
@@ -483,9 +492,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     @discardableResult
     private func currentTrafficStats(persist: Bool) -> TrafficStats {
-        let currentResetToken = TrafficStatsStore.shared.readResetToken()
-        if currentResetToken != lastTrafficResetToken {
-            syncTrafficResetToken(currentResetToken)
+        let resetMod = TrafficStatsStore.shared.resetTokenModDate()
+        if resetMod != lastTrafficResetTokenModDate {
+            lastTrafficResetTokenModDate = resetMod
+            let currentResetToken = TrafficStatsStore.shared.readResetToken()
+            if currentResetToken != lastTrafficResetToken {
+                syncTrafficResetToken(currentResetToken)
+            }
         }
         let s = nativeL3?.snapshot()
         let sessionRx = s?.rxBytes ?? 0
@@ -542,6 +555,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         defaultPathObs = nil
         lastPathStatus = .invalid
         lastPathExpensive = nil
+        lastObservedPath = nil
+        watchdogStallSinceUptime = nil
+        watchdogFailedEndpoints.removeAll(keepingCapacity: false)
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
         maintenanceTimer?.cancel()
@@ -559,6 +575,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         nativeL3 = nil
         lastFlushedSessionRx = 0
         lastFlushedSessionTx = 0
+        cachedTrafficStats = TrafficStats.empty()
         hasUnpersistedTrafficBytes = false
         TunnelSwitchCommandStore.shared.clearAll()
         if let runtimeState {

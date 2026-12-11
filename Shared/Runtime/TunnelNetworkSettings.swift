@@ -105,10 +105,11 @@ enum TunnelNetworkSettings {
                         }
                         if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
                             v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
-                            v4.excludedRoutes = [
-                                NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
-                                NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
-                            ] + endpointExclusions
+                            let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29"].compactMap { ip in
+                                guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
+                                return cidr.neIPv4Route
+                            }
+                            v4.excludedRoutes = directDNSExclusions + endpointExclusions
                             v6Includes = v6BypassIncludes
                             if addV6LocalExcludes {
                                 v6Excludes.append(contentsOf: [
@@ -136,10 +137,11 @@ enum TunnelNetworkSettings {
                     }
                     var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
                     if preferences.privacyMode != .strict {
-                        exclusions.append(contentsOf: [
-                            NEIPv4Route(destinationAddress: "223.5.5.5", subnetMask: "255.255.255.255"),
-                            NEIPv4Route(destinationAddress: "119.29.29.29", subnetMask: "255.255.255.255")
-                        ])
+                        let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29"].compactMap { ip in
+                            guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
+                            return cidr.neIPv4Route
+                        }
+                        exclusions.append(contentsOf: directDNSExclusions)
                     }
                     exclusions.append(contentsOf: endpointExclusions)
                     v4.excludedRoutes = exclusions

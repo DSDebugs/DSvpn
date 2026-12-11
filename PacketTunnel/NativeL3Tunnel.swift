@@ -54,6 +54,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private var betterPathObs: NSKeyValueObservation?
     private var lastReconnectUptime: TimeInterval = 0
     private var reconnectBackoffCount = 0
+    private var explicitReconnectTimestamps: [TimeInterval] = []
     private var consecutiveWriteErrors = 0
     private var sentReadyHandshake = false
     var scratchOut = [UInt8](repeating: 0, count: 4096)
@@ -139,6 +140,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var pendingDirectDNS: [UInt16: (clientTxID: UInt16, request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
     var nextDirectDNSTxID: UInt16 = 1
     var directDNSCache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
+    var directDNSv6Cache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var proxyDNSCache: [String: (ip: UInt32, expiresAt: TimeInterval)] = [:]
     var inFlightProxyDNS: [UInt16: (qname: String, qtype: UInt16, srcPort: UInt16, sentAt: TimeInterval)] = [:]
     var pendingProxyDNAT: [String: [PendingDNATPacket]] = [:]
@@ -157,6 +159,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var proxyFallbackDNSIPv4: UInt32 = 0x0909_0909
     var dohSession: URLSession?
     var inFlightProxyDoH = Set<String>()
+    var inFlightDirectDoHCount: Int = 0
     var proxyDoHCooldownUntil: TimeInterval = 0
     var directDoHCooldownUntil: TimeInterval = 0
     // Phase 2 state: In-Tunnel DoT, Double-Hop SOCKS5, IPv6 FakeIP DNAT
@@ -194,6 +197,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
     static let maxDirectTCPFlows = 64
     static let maxDirectUDPFlows = 128
     static let maxDirectUDPInFlightWrites = 128
+    static let maxInFlightDirectDoH = 64
+    static let directDNSStaleGraceSeconds: TimeInterval = 300
     static let directUDPIdleTimeout: TimeInterval = 60
 
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
@@ -229,6 +234,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.currentAccount = account
             self.udpSession = session
             self.consecutiveWriteErrors = 0
+            self.reconnectBackoffCount = 0
+            self.explicitReconnectTimestamps.removeAll(keepingCapacity: true)
             self.sentReadyHandshake = false
             self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
             self.powerState = .active
@@ -271,6 +278,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.currentAccount = account
             self.udpSession = nextSession
             self.consecutiveWriteErrors = 0
+            self.reconnectBackoffCount = 0
+            self.explicitReconnectTimestamps.removeAll(keepingCapacity: true)
             self.sentReadyHandshake = false
             self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
             self.setPowerStateLocked(.active)
@@ -304,6 +313,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             if preferences.privacyMode != .standard {
                 dohSession?.invalidateAndCancel()
                 dohSession = nil
+                inFlightDirectDoHCount = 0
             }
             teardownPersistentDoTSessionLocked(fallbackPending: false)
             proxyDoHCooldownUntil = 0
@@ -445,7 +455,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self?.queue.async {
                 guard let self, self.running, self.udpSession === observed else { return }
                 if state == .ready {
-                    self.reconnectBackoffCount = 0
                     guard !self.sentReadyHandshake else { return }
                     self.sentReadyHandshake = true
                     self.sendForceHandshakeLocked()
@@ -464,16 +473,21 @@ final class NativeL3Tunnel: @unchecked Sendable {
         guard (provider?.defaultPath?.status ?? .satisfied) == .satisfied else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let isExplicitRecovery = reason == "wake" || reason == "ipc-wake" || reason == "pathRecovered" || reason == "interfaceSwitch"
-        let minGap: TimeInterval
         if isExplicitRecovery {
-            reconnectBackoffCount = 0
+            explicitReconnectTimestamps = explicitReconnectTimestamps.filter { now - $0 < 60.0 }
+        }
+        let allowFastExplicit = isExplicitRecovery && explicitReconnectTimestamps.count < 4
+        let minGap: TimeInterval
+        if allowFastExplicit {
             minGap = 0.5
         } else {
             minGap = min(30.0, 1.5 * pow(2.0, Double(min(reconnectBackoffCount, 4))))
         }
         guard now - lastReconnectUptime >= minGap else { return }
         lastReconnectUptime = now
-        if !isExplicitRecovery {
+        if allowFastExplicit {
+            explicitReconnectTimestamps.append(now)
+        } else {
             reconnectBackoffCount = min(reconnectBackoffCount + 1, 5)
         }
 
@@ -581,6 +595,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
         betterPathObs?.invalidate(); betterPathObs = nil
         resetFlowBuffersLocked()
         consecutiveWriteErrors = 0
+        reconnectBackoffCount = 0
+        explicitReconnectTimestamps.removeAll(keepingCapacity: true)
         sentReadyHandshake = false
         timer?.cancel()
         timer = nil
@@ -596,6 +612,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         resetProxyDNATLocked()
         dohSession?.invalidateAndCancel()
         dohSession = nil
+        inFlightDirectDoHCount = 0
         if let st = l4Stack {
             dsvpn_l4_free(st)
             l4Stack = nil
@@ -967,6 +984,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 self.sendNetworkDatagrams(toNetwork, via: session)
             }
             if !toTunnelPackets.isEmpty {
+                self.reconnectBackoffCount = 0
                 self.markActivityLocked()
                 let pktCount = UInt64(toTunnelPackets.count)
                 let nowUptime = ProcessInfo.processInfo.systemUptime

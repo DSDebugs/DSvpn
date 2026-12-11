@@ -687,11 +687,21 @@ final class SplitRuleLogStore: @unchecked Sendable {
         return dir
     }
 
+    private func flockURL() throws -> URL {
+        try directory().appendingPathComponent(".split-logs.lock")
+    }
+
     func saveSnapshot(_ snapshot: SplitRuleLogSnapshot) {
         lock.lock(); defer { lock.unlock() }
         guard let url = try? directory().appendingPathComponent("split-logs.json"),
               let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: url, options: Self.writeOptions)
+        if let lurl = try? flockURL() {
+            CrossProcessFileLock.withLock(at: lurl) {
+                try? data.write(to: url, options: Self.writeOptions)
+            }
+        } else {
+            try? data.write(to: url, options: Self.writeOptions)
+        }
     }
 
     func loadSnapshot() -> SplitRuleLogSnapshot {
@@ -709,8 +719,15 @@ final class SplitRuleLogStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let dir = try? directory() else { return }
         let token = Data(UUID().uuidString.utf8)
-        try? token.write(to: dir.appendingPathComponent("split-logs-clear.token"), options: Self.writeOptions)
-        try? FileManager.default.removeItem(at: dir.appendingPathComponent("split-logs.json"))
+        func writeClear() {
+            try? token.write(to: dir.appendingPathComponent("split-logs-clear.token"), options: Self.writeOptions)
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("split-logs.json"))
+        }
+        if let lurl = try? flockURL() {
+            CrossProcessFileLock.withLock(at: lurl) { writeClear() }
+        } else {
+            writeClear()
+        }
     }
 
     func clearTokenModDate() -> Date? {
@@ -778,14 +795,22 @@ final class SplitRuleStore: @unchecked Sendable {
               let data = try? Data(contentsOf: url),
               var config = try? JSONDecoder().decode(SplitRuleConfig.self, from: data) else {
             let fresh = SplitRuleConfig.default()
-            if let url = try? directory().appendingPathComponent("config.json"),
+            if let dir = try? directory(),
                let encoded = try? JSONEncoder().encode(fresh) {
-                if let lurl = try? flockURL() {
-                    CrossProcessFileLock.withLock(at: lurl) {
-                        try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                let target = dir.appendingPathComponent("config.json")
+                let backup = dir.appendingPathComponent("config.json.corrupt")
+                func persistDefault() {
+                    if FileManager.default.fileExists(atPath: target.path) {
+                        try? FileManager.default.removeItem(at: backup)
+                        try? FileManager.default.moveItem(at: target, to: backup)
+                        Diagnostics.record("split-rules config.json corrupt; backed up to config.json.corrupt", process: "app")
                     }
+                    try? encoded.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
+                if let lurl = try? flockURL() {
+                    CrossProcessFileLock.withLock(at: lurl) { persistDefault() }
                 } else {
-                    try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                    persistDefault()
                 }
             }
             return fresh

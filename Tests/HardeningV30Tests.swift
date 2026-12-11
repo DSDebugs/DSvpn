@@ -278,7 +278,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.56")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.58")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -323,6 +323,20 @@ final class HardeningV30Tests: XCTestCase {
         let excluded = strictSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
         XCTAssertFalse(excluded.contains("223.5.5.5"))
         XCTAssertFalse(excluded.contains("119.29.29.29"))
+
+        // P1-2: Custom DNS set to 223.5.5.5 must not be excluded by direct DNS bypass routes.
+        var customDirectDNS = UserSettings()
+        customDirectDNS.routing.mode = .split
+        customDirectDNS.addressFamily = .ipv4
+        customDirectDNS.privacyMode = .standard
+        customDirectDNS.customDNS = "223.5.5.5"
+        let customDNSSettings = try TunnelNetworkSettings.makeNativeL3(
+            endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
+            preferences: customDirectDNS, policy: .split(idx), useL4FakeIP: true
+        )
+        let customExcluded = customDNSSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
+        XCTAssertFalse(customExcluded.contains("223.5.5.5"))
+        XCTAssertTrue(customExcluded.contains("119.29.29.29"))
     }
 
     func testIPv6ExtensionHeaderDNSBlocked() {

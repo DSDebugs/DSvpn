@@ -311,7 +311,9 @@ extension VPNModel {
                     manager.connection.stopVPNTunnel()
                     try? await Task.sleep(for: .seconds(5))
                     if !Task.isCancelled, let self, self.stoppingConnection {
-                        self.stoppingConnection = false
+                        if self.manager?.connection.status != .disconnecting {
+                            self.stoppingConnection = false
+                        }
                         self.refreshStatus()
                     }
                 } else {
@@ -324,7 +326,9 @@ extension VPNModel {
                 defer { self?.stopTask = nil }
                 try? await Task.sleep(for: .seconds(5))
                 if !Task.isCancelled, let self, self.stoppingConnection {
-                    self.stoppingConnection = false
+                    if self.manager?.connection.status != .disconnecting {
+                        self.stoppingConnection = false
+                    }
                     self.refreshStatus()
                 }
             }

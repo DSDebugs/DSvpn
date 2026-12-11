@@ -153,6 +153,16 @@ extension NativeL3Tunnel {
             closeDirectTCPFlowLocked(flowID: oldest, abort: true)
         }
 
+        // Use NEPacketTunnelProvider.createTCPConnection so iOS resolves `targetHost` via the physical
+        // interface DNS instead of hitting utun FakeIP (eliminating NWConnection FakeIP self-loop).
+        guard let targetHost = resolveDirectTargetHostLocked(host: host, preferIPv6: true, now: now) else {
+            if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: packet) {
+                localReplies.append(rst)
+                localProtocols.append(Self.protoV6)
+            }
+            return
+        }
+
         let flowID = targetIPv6.withUnsafeBytes { buf -> UInt64 in
             guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
             return dsvpn_l4_open_tcp_v6(stack, base, dstPort)
@@ -163,15 +173,6 @@ extension NativeL3Tunnel {
                 localProtocols.append(Self.protoV6)
             }
             return
-        }
-
-        // Use NEPacketTunnelProvider.createTCPConnection so iOS resolves `targetHost` via the physical
-        // interface DNS instead of hitting utun FakeIP (eliminating NWConnection FakeIP self-loop).
-        let targetHost: String
-        if let cached = directDNSCache[host], cached.expiresAt > now {
-            targetHost = cached.ip
-        } else {
-            targetHost = host
         }
         let conn = provider.createTCPConnection(to: NWHostEndpoint(hostname: targetHost, port: "\(targetPort)"), enableTLS: false, tlsParameters: nil, delegate: nil)
         let flow = DirectTCPFlow(flowID: flowID, tupleKey: tupleKey, connection: conn, now: now)

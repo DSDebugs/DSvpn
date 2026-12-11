@@ -26,12 +26,20 @@ enum AppLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
     var resolved: Self { resolved(preferredLanguages: Locale.preferredLanguages) }
     var locale: Locale { Locale(identifier: resolved.rawValue) }
     var isRightToLeft: Bool { resolved == .persian }
-    // Shared with the provider so its user-visible errors follow the app's language.
+    // Shared with the provider via App Group JSON store so language survives p12 Bundle ID resigning.
     static var current: Self {
-        (UserDefaults(suiteName: AppIdentity.effectiveAppGroup)?.string(forKey: "appLanguage").flatMap(Self.init(rawValue:)) ?? .system).resolved
+        if let stored = AppGroupPreferences.shared.string(forKey: "appLanguage").flatMap(Self.init(rawValue:)) {
+            return stored.resolved
+        }
+        if let legacy = UserDefaults(suiteName: AppIdentity.effectiveAppGroup)?.string(forKey: "appLanguage"),
+           let parsed = Self(rawValue: legacy) {
+            AppGroupPreferences.shared.set(legacy, forKey: "appLanguage")
+            return parsed.resolved
+        }
+        return Self.system.resolved
     }
     func persistSelection() {
-        UserDefaults(suiteName: AppIdentity.effectiveAppGroup)?.set(rawValue, forKey: "appLanguage")
+        AppGroupPreferences.shared.set(rawValue, forKey: "appLanguage")
     }
     var bundle: Bundle {
         guard let path = Bundle.main.path(forResource: resolved.rawValue, ofType: "lproj"), let bundle = Bundle(path: path) else { return .main }

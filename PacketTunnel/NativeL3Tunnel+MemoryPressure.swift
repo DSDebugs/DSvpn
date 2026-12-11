@@ -63,6 +63,7 @@ extension NativeL3Tunnel {
         // 3. Shrink DNS / SNI / DNAT / Reverse-DNAT caches and tear down idle DoT session before purging Rust stacks.
         if isCritical {
             directDNSCache.removeAll(keepingCapacity: false)
+            directDNSv6Cache.removeAll(keepingCapacity: false)
             proxyDNSCache.removeAll(keepingCapacity: false)
             proxyDNSv6Cache.removeAll(keepingCapacity: false)
             sniCheckedFlows.removeAll(keepingCapacity: false)
@@ -73,6 +74,7 @@ extension NativeL3Tunnel {
             pendingProxyDNATv6.removeAll(keepingCapacity: false)
             dohSession?.invalidateAndCancel()
             dohSession = nil
+            inFlightDirectDoHCount = 0
             if let session = inTunnelDoTSession,
                session.queuedQueries.isEmpty && session.inFlightByTxID.isEmpty {
                 teardownPersistentDoTSessionLocked(fallbackPending: false)
@@ -80,6 +82,7 @@ extension NativeL3Tunnel {
         } else {
             let now = ProcessInfo.processInfo.systemUptime
             directDNSCache = directDNSCache.filter { $0.value.expiresAt > now }
+            directDNSv6Cache = directDNSv6Cache.filter { $0.value.expiresAt > now }
             proxyDNSCache = proxyDNSCache.filter { $0.value.expiresAt > now }
             proxyDNSv6Cache = proxyDNSv6Cache.filter { $0.value.expiresAt > now }
             if sniCheckedFlows.count > 256 {
@@ -105,12 +108,20 @@ extension NativeL3Tunnel {
         if let appStack = l4Stack {
             dsvpn_l4_set_low_memory(appStack, 1)
             _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP)
+            let orphanedIDs = directTCPFlows.keys.filter { dsvpn_l4_tcp_state(appStack, $0) <= 0 }
+            for flowID in orphanedIDs {
+                closeDirectTCPFlowLocked(flowID: flowID, abort: true)
+            }
             drainL4RepliesLocked()
         }
         if let tunnelStack = inTunnelStack {
             dsvpn_l4_set_low_memory(tunnelStack, 1)
             let keepInTunnel = inTunnelDoTSession == nil ? 0 : 1
             _ = dsvpn_l4_purge_under_pressure(tunnelStack, keepInTunnel)
+            if let session = inTunnelDoTSession, !session.closed,
+               dsvpn_l4_tcp_state(tunnelStack, session.exitFlowID) <= 0 {
+                teardownPersistentDoTSessionLocked(fallbackPending: true)
+            }
         }
 
         if let filter = filterLock.withLock({ $0 }) {

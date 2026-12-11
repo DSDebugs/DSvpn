@@ -125,9 +125,26 @@ struct NodeCacheStore: NodeCacheStoring {
         catch { Diagnostics.record("could not save node optimization history: \(error.localizedDescription)", process: "app") }
     }
 
+    private func flockURL() throws -> URL {
+        try directory().appendingPathComponent(".node-cache.lock")
+    }
+
     private func write(_ cache: NodeCache) throws {
-        try JSONEncoder().encode(cache).write(to: url(cache.kind, family: cache.addressFamily),
-            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let target = try url(cache.kind, family: cache.addressFamily)
+        let encoded = try JSONEncoder().encode(cache)
+        var writeError: Error?
+        if let lurl = try? flockURL() {
+            CrossProcessFileLock.withLock(at: lurl) {
+                do {
+                    try encoded.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                } catch {
+                    writeError = error
+                }
+            }
+        } else {
+            try encoded.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
+        if let writeError { throw writeError }
     }
 
     private func historyStore(strength: UserSettings.Strength) throws -> Self {

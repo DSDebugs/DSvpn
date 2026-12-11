@@ -64,6 +64,9 @@ final class FakeIPPool: @unchecked Sendable {
             }
             if let prevDomain = st.ipToDomain.removeValue(forKey: candidate) {
                 st.domainToIP.removeValue(forKey: prevDomain)
+                if let idx = st.ring[st.ringHead...].firstIndex(of: candidate) {
+                    st.ring.remove(at: idx)
+                }
             }
             st.ipToDomain[candidate] = host
             st.domainToIP[host] = candidate
@@ -161,6 +164,9 @@ final class FakeIPv6Pool: @unchecked Sendable {
             }
             if let prevDomain = st.ipToDomain.removeValue(forKey: addr) {
                 st.domainToIP.removeValue(forKey: prevDomain)
+                if let idx = st.ring[st.ringHead...].firstIndex(of: addr) {
+                    st.ring.remove(at: idx)
+                }
             }
             st.ipToDomain[addr] = host
             st.domainToIP[host] = addr

@@ -4,7 +4,7 @@ import Foundation
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.56"
+    static let fallbackVersion = "3.0.58"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -18,6 +18,7 @@ enum AppIdentity {
     static let rulePrefix = "dsvpn"
     static let simulatorRuntimePrefix = "dsvpn"
     static let sharedKeychainSuffix = ".com.DSVPN.app.shared"
+    static var effectiveSharedKeychainSuffix: String { ".\(effectiveBundleID).shared" }
 
     /// Resolves the actual main app Bundle ID at runtime (stripping the extension suffix when inside any `.appex`).
     static var effectiveBundleID: String {
@@ -84,8 +85,13 @@ enum AppIdentity {
     static var effectiveKeychainGroup: String? {
         let prov = EmbeddedProvisioning.current
         if let team = prov.teamID, !team.isEmpty {
-            if prov.keychainGroups.contains("\(team).*") || prov.keychainGroups.contains("\(team)\(sharedKeychainSuffix)") {
-                return "\(team)\(sharedKeychainSuffix)"
+            let preferred = "\(team)\(effectiveSharedKeychainSuffix)"
+            let legacy = "\(team)\(sharedKeychainSuffix)"
+            if prov.keychainGroups.contains("\(team).*") || prov.keychainGroups.contains(preferred) {
+                return preferred
+            }
+            if prov.keychainGroups.contains(legacy) {
+                return legacy
             }
             if let explicit = prov.keychainGroups.first(where: { $0.hasPrefix("\(team).") && !$0.hasSuffix("*") }) {
                 return explicit
