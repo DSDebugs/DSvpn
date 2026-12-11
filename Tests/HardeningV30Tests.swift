@@ -259,6 +259,15 @@ final class HardeningV30Tests: XCTestCase {
             XCTFail("Proxy IPv6 DNS query should return FakeIPv6 localReply")
         }
         XCTAssertEqual(filter.fakeIPv6Pool.count, 1)
+
+        // P0-1: In IPv4-only mode (useIPv6FakeIP == false), domestic AAAA must return NODATA localReply
+        // rather than forwarding real IPv6 into utun's IPv6 default capture.
+        let v4OnlyFilter = L3PacketFilterRuntime(index: index, useFakeIP: true, useIPv6FakeIP: false, blockExternalDNS: true)
+        if case .localReply(_, let af) = v4OnlyFilter.evaluateOutbound(makeIPv6AAAAQuery(domain: "www.taobao.com")) {
+            XCTAssertEqual(af, AF_INET6)
+        } else {
+            XCTFail("Direct AAAA query in IPv4-only mode should return NODATA localReply")
+        }
     }
 
     func testRuleFetcherFallbackMirrors() {
@@ -278,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.58")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.60")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {

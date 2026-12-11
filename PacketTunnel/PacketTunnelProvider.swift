@@ -130,6 +130,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 lastCompiledModDate = indexStamp
                 lastSettingsModDate = settingsStamp
                 isSleeping = false
+                lastSameTypePathReconnectUptime = 0
                 watchdogLastTxPackets = 0
                 watchdogLastRxPackets = 0
                 watchdogStallSinceUptime = nil
@@ -408,7 +409,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func performInExtensionFailover(now: TimeInterval, current: ActiveTunnelState) {
-        guard let cache = runningCache, let account = activeAccount else { return }
+        guard let account = activeAccount else { return }
+        if let fresh = try? NodeCacheStore().load(for: preferences),
+           fresh.canExport(for: account, family: preferences.addressFamily),
+           !fresh.results.isEmpty {
+            runningCache = fresh
+        }
+        guard let cache = runningCache else { return }
         let currentID = current.endpoint.id
         // Expire stale failed-endpoint entries after TTL so healthy nodes recover in 7x24 operation.
         watchdogFailedEndpoints = watchdogFailedEndpoints.filter { now - $0.value < Self.watchdogFailedTTL }
@@ -556,6 +563,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastPathStatus = .invalid
         lastPathExpensive = nil
         lastObservedPath = nil
+        lastSameTypePathReconnectUptime = 0
         watchdogStallSinceUptime = nil
         watchdogFailedEndpoints.removeAll(keepingCapacity: false)
         trafficFlushTimer?.cancel()

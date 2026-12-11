@@ -2,7 +2,7 @@ import Foundation
 import os
 
 enum Diagnostics {
-    private static let ioQueue = DispatchQueue(label: "com.DSVPN.diagnostics.io", qos: .utility)
+    private static let ioQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).diagnostics.io", qos: .utility)
     private static let logger = Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "WARP")
     private static let dateFormatter = ISO8601DateFormatter()
     private static let maxBytes: UInt64 = 32_000

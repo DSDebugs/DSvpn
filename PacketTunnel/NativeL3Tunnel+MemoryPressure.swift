@@ -104,7 +104,13 @@ extension NativeL3Tunnel {
             }
         }
 
-        // 4. Downshift Rust smoltcp TCP buffer size (64 KiB -> 16 KiB) and purge any remaining closed/orphaned Rust sockets & queues.
+        // Shrink empty Swift TCP flow buffers on surviving flows so peak write capacity is returned to the heap.
+        for flow in directTCPFlows.values {
+            if flow.pendingWrite.isEmpty { flow.pendingWrite = Data() }
+            if flow.pendingToApp.isEmpty { flow.pendingToApp = Data() }
+        }
+
+        // 4. Downshift Rust smoltcp per-direction TCP buffer (32 KiB -> 16 KiB; 64 KiB -> 32 KiB per flow) and purge closed/orphaned sockets.
         if let appStack = l4Stack {
             dsvpn_l4_set_low_memory(appStack, 1)
             _ = dsvpn_l4_purge_under_pressure(appStack, maxDirectTCP)

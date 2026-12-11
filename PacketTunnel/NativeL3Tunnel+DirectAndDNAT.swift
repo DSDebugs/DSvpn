@@ -8,13 +8,13 @@ import os
 // MARK: - Direct DNS/UDP/TCP L4 Forwarding & Proxy FakeIP DNAT
 
 extension NativeL3Tunnel {
-    func resetDirectDNSSessionLocked() {
+    func resetDirectDNSSessionLocked(releaseCapacity: Bool = false) {
         if let dns = directDNSSession {
             dns.setReadHandler({ _, _ in }, maxDatagrams: 0)
             dns.cancel()
             directDNSSession = nil
         }
-        pendingDirectDNS.removeAll(keepingCapacity: true)
+        pendingDirectDNS.removeAll(keepingCapacity: !releaseCapacity)
     }
 
     private func ensureDirectDNSSessionLocked() -> NWUDPSession? {
@@ -26,7 +26,7 @@ extension NativeL3Tunnel {
             directDNSSession = nil
         }
         guard let provider else { return nil }
-        let remote = NWHostEndpoint(hostname: "223.5.5.5", port: "53")
+        let remote = NWHostEndpoint(hostname: directFallbackDNSIP, port: "53")
         let dns = provider.createUDPSession(to: remote, from: nil)
         dns.setReadHandler({ [weak self, weak dns] datagrams, error in
             guard let self, let dns, error == nil, let datagrams, !datagrams.isEmpty else { return }
@@ -289,12 +289,12 @@ extension NativeL3Tunnel {
         }
     }
 
-    func resetDirectUDPFlowsLocked() {
+    func resetDirectUDPFlowsLocked(releaseCapacity: Bool = false) {
         for (_, s) in directUDPSessions {
             cancelUDPSession(s)
         }
-        directUDPSessions.removeAll(keepingCapacity: true)
-        directUDPMeta.removeAll(keepingCapacity: true)
+        directUDPSessions.removeAll(keepingCapacity: !releaseCapacity)
+        directUDPMeta.removeAll(keepingCapacity: !releaseCapacity)
         directUDPInFlightWrites = 0
     }
 
@@ -553,7 +553,11 @@ extension NativeL3Tunnel {
     func flushDirectTCPWriteLocked(flow: DirectTCPFlow) {
         guard running, flow.isRemoteReady, !flow.writing, !flow.pendingWrite.isEmpty else { return }
         let chunk = flow.pendingWrite
-        flow.pendingWrite.removeAll(keepingCapacity: true)
+        if chunk.count > 16_384 || isLowMemoryMode {
+            flow.pendingWrite = Data()
+        } else {
+            flow.pendingWrite.removeAll(keepingCapacity: true)
+        }
         flow.writing = true
         let flowID = flow.flowID
         let onComplete: (Error?) -> Void = { [weak self] error in
@@ -604,7 +608,7 @@ extension NativeL3Tunnel {
         }
     }
 
-    func resetDirectTCPFlowsLocked() {
+    func resetDirectTCPFlowsLocked(releaseCapacity: Bool = false) {
         let hadFlows = !directTCPFlows.isEmpty
         for (id, flow) in directTCPFlows {
             flow.cancel()
@@ -612,8 +616,8 @@ extension NativeL3Tunnel {
                 dsvpn_l4_tcp_abort(l4Stack, id)
             }
         }
-        directTCPFlows.removeAll(keepingCapacity: true)
-        directTCPTuples.removeAll(keepingCapacity: true)
+        directTCPFlows.removeAll(keepingCapacity: !releaseCapacity)
+        directTCPTuples.removeAll(keepingCapacity: !releaseCapacity)
         if hadFlows {
             drainL4RepliesLocked()
         }
@@ -915,19 +919,20 @@ extension NativeL3Tunnel {
         }
     }
 
-    func resetProxyDNATLocked() {
-        proxyDNSCache.removeAll(keepingCapacity: true)
-        inFlightProxyDNS.removeAll(keepingCapacity: true)
-        inFlightProxyDoH.removeAll(keepingCapacity: true)
-        pendingProxyDNAT.removeAll(keepingCapacity: true)
-        proxyRevDNAT.removeAll(keepingCapacity: true)
-        directDNSCache.removeAll(keepingCapacity: true)
-        directDNSv6Cache.removeAll(keepingCapacity: true)
-        sniCheckedFlows.removeAll(keepingCapacity: true)
-        sniCheckedOrder.removeAll(keepingCapacity: true)
-        sniReassemblyTCP.removeAll(keepingCapacity: true)
-        sniReassemblyQUIC.removeAll(keepingCapacity: true)
-        resetPhase2StateLocked()
+    func resetProxyDNATLocked(releaseCapacity: Bool = false) {
+        let keep = !releaseCapacity
+        proxyDNSCache.removeAll(keepingCapacity: keep)
+        inFlightProxyDNS.removeAll(keepingCapacity: keep)
+        inFlightProxyDoH.removeAll(keepingCapacity: keep)
+        pendingProxyDNAT.removeAll(keepingCapacity: keep)
+        proxyRevDNAT.removeAll(keepingCapacity: keep)
+        directDNSCache.removeAll(keepingCapacity: keep)
+        directDNSv6Cache.removeAll(keepingCapacity: keep)
+        sniCheckedFlows.removeAll(keepingCapacity: keep)
+        sniCheckedOrder.removeAll(keepingCapacity: keep)
+        sniReassemblyTCP.removeAll(keepingCapacity: keep)
+        sniReassemblyQUIC.removeAll(keepingCapacity: keep)
+        resetPhase2StateLocked(releaseCapacity: releaseCapacity)
     }
 
     private func buildProxyDNSQueryPacket(qname: String, qtype: UInt16 = 1, srcIPString: String) -> (pkt: Data, txID: UInt16, srcPort: UInt16)? {

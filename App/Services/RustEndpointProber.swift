@@ -37,6 +37,9 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     private var handshakeRetriesSent = 0
     private var warpRxPackets = 0
     private var warpTxPackets = 0
+    private var localToTunnelBytes = 0
+    private var tunnelToLocalBytes = 0
+    private var pendingTunnelConnect = false
     private var warpLocalIP: UInt32 = 0xAC10_0002
     private var nextLocalPort: UInt16 = 52000
     private var scratchL3 = [UInt8](repeating: 0, count: 4096)
@@ -68,7 +71,8 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
     var diagnosticSummary: String {
         onQueueSync {
-            "hs=\(handshakeCompleted ? 1 : 0) retries=\(handshakeRetriesSent) tx=\(warpTxPackets) rx=\(warpRxPackets)"
+            let tcpState: Int32 = (tcpFlowID != 0) ? (l4Stack.map { dsvpn_l4_tcp_state($0, tcpFlowID) } ?? -1) : -1
+            return "hs=\(handshakeCompleted ? 1 : 0) retries=\(handshakeRetriesSent) tx=\(warpTxPackets) rx=\(warpRxPackets) tcp=\(tcpState) l2t=\(localToTunnelBytes)B t2l=\(tunnelToLocalBytes)B"
         }
     }
 
@@ -208,8 +212,12 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         pendingFromLocal.removeAll(keepingCapacity: true)
         sentLocalEOF = false
         localConn = conn
-        nextLocalPort = nextLocalPort >= 58000 ? 52000 : (nextLocalPort &+ 1)
-        tcpFlowID = dsvpn_l4_connect_tcp(l4, warpLocalIP, nextLocalPort, Self.traceTargetIPv4, Self.traceTargetPort)
+        if handshakeCompleted {
+            pendingTunnelConnect = false
+            openTunnelFlowLocked()
+        } else {
+            pendingTunnelConnect = true
+        }
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             if case .ready = state {
@@ -219,6 +227,12 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
         conn.start(queue: queue)
         pumpLocked()
+    }
+
+    private func openTunnelFlowLocked() {
+        guard !closed, let l4 = l4Stack, tcpFlowID == 0 else { return }
+        nextLocalPort = nextLocalPort >= 58000 ? 52000 : (nextLocalPort &+ 1)
+        tcpFlowID = dsvpn_l4_connect_tcp(l4, warpLocalIP, nextLocalPort, Self.traceTargetIPv4, Self.traceTargetPort)
     }
 
     private func readFromLocalLocked(_ conn: NWConnection) {
@@ -330,6 +344,11 @@ final class RustWARPProbeBridge: @unchecked Sendable {
                 }
             }
         }
+        if handshakeCompleted && pendingTunnelConnect {
+            pendingTunnelConnect = false
+            openTunnelFlowLocked()
+            ingested = true
+        }
         if ingested { pumpLocked() }
     }
 
@@ -364,13 +383,17 @@ final class RustWARPProbeBridge: @unchecked Sendable {
                     guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                     return dsvpn_l4_tcp_send(l4, tcpFlowID, base, buf.count)
                 }
-                if sent > 0 { pendingFromLocal.removeFirst(sent) }
+                if sent > 0 {
+                    localToTunnelBytes += sent
+                    pendingFromLocal.removeFirst(sent)
+                }
             }
             while true {
                 let rcv = scratchL4.withUnsafeMutableBufferPointer { buf in
                     dsvpn_l4_tcp_recv(l4, tcpFlowID, buf.baseAddress, buf.count)
                 }
                 if rcv > 0, let conn = localConn {
+                    tunnelToLocalBytes += rcv
                     let chunk = Data(scratchL4.prefix(rcv))
                     conn.send(content: chunk, completion: .contentProcessed { _ in })
                 } else {

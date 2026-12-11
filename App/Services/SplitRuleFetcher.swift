@@ -220,7 +220,7 @@ enum SplitRuleFetcher {
 
     private static let mmdbMarker: [UInt8] = [0xAB, 0xCD, 0xEF] + Array("MaxMind.com".utf8)
 
-    private static func findMMDBMetadataOffset(_ bytes: [UInt8]) -> Int? {
+    private static func findMMDBMetadataOffset(_ bytes: UnsafeBufferPointer<UInt8>) -> Int? {
         guard bytes.count > 64, bytes.count >= mmdbMarker.count else { return nil }
         let searchStart = max(0, bytes.count - 131_072)
         var i = bytes.count - mmdbMarker.count
@@ -238,23 +238,32 @@ enum SplitRuleFetcher {
     }
 
     private static func hasMMDBMarker(_ data: Data) -> Bool {
-        findMMDBMetadataOffset([UInt8](data)) != nil
+        data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return findMMDBMetadataOffset(bytes) != nil
+        }
     }
 
     private static func parseMaxMindMMDB(_ data: Data) throws -> ParsedRuleSet {
-        let bytes = [UInt8](data)
+        return try data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            return try parseMaxMindMMDBBytes(bytes)
+        }
+    }
+
+    private static func parseMaxMindMMDBBytes(_ bytes: UnsafeBufferPointer<UInt8>) throws -> ParsedRuleSet {
         guard let metaStart = findMMDBMetadataOffset(bytes) else {
             throw WARPError.message("不是有效的 MMDB 文件。")
         }
 
         let (nodeCount, recordSize, ipVersion) = parseMMDBMetadata(bytes: bytes, offset: metaStart)
-        guard nodeCount > 0, recordSize == 24 || recordSize == 28 || recordSize == 32 else {
+        guard nodeCount > 0, nodeCount <= 4_000_000, recordSize == 24 || recordSize == 28 || recordSize == 32 else {
             throw WARPError.message("不支持的 MMDB 元数据格式。")
         }
         let nodeByteSize = (recordSize * 2) / 8
-        let treeSize = nodeCount * nodeByteSize
-        let dataSectionStart = treeSize + 16
-        guard dataSectionStart <= bytes.count else {
+        let (treeSize, mulOverflow) = nodeCount.multipliedReportingOverflow(by: nodeByteSize)
+        let (dataSectionStart, addOverflow) = treeSize.addingReportingOverflow(16)
+        guard !mulOverflow, !addOverflow, dataSectionStart <= bytes.count else {
             throw WARPError.message("MMDB 文件结构损坏。")
         }
 
@@ -319,7 +328,7 @@ enum SplitRuleFetcher {
     }
 
     /// Lightweight MMDB data-section walker that extracts the `iso_code` string for a data leaf.
-    private static func extractISOCode(bytes: [UInt8], dataSectionStart: Int, relativeOffset: Int, depth: Int = 0) -> String? {
+    private static func extractISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, relativeOffset: Int, depth: Int = 0) -> String? {
         guard depth < 6, relativeOffset >= 0 else { return nil }
         let pos = dataSectionStart + relativeOffset
         guard pos < bytes.count else { return nil }
@@ -327,7 +336,7 @@ enum SplitRuleFetcher {
         return iso
     }
 
-    private static func scanForISOCode(bytes: [UInt8], dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
+    private static func scanForISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
         guard depth < 6, pos < bytes.count else { return (nil, bytes.count) }
         let ctrl = bytes[pos]
         var typeNum = Int(ctrl >> 5)
@@ -409,7 +418,7 @@ enum SplitRuleFetcher {
         }
     }
 
-    private static func readStringValue(bytes: [UInt8], dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
+    private static func readStringValue(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int) -> (String?, Int) {
         guard depth < 6, pos < bytes.count else { return (nil, bytes.count) }
         let ctrl = bytes[pos]
         var typeNum = Int(ctrl >> 5)
@@ -459,7 +468,7 @@ enum SplitRuleFetcher {
         return (nil, min(bytes.count, cursor + size))
     }
 
-    private static func readRecord(bytes: [UInt8], node: Int, bit: Int, recordSize: Int, nodeByteSize: Int) -> Int {
+    private static func readRecord(bytes: UnsafeBufferPointer<UInt8>, node: Int, bit: Int, recordSize: Int, nodeByteSize: Int) -> Int {
         let base = node * nodeByteSize
         switch recordSize {
         case 24:
@@ -481,7 +490,7 @@ enum SplitRuleFetcher {
     }
 
     /// Minimal MMDB metadata extractor for `node_count`, `record_size`, and `ip_version`.
-    private static func parseMMDBMetadata(bytes: [UInt8], offset: Int) -> (Int, Int, Int) {
+    private static func parseMMDBMetadata(bytes: UnsafeBufferPointer<UInt8>, offset: Int) -> (Int, Int, Int) {
         var nodeCount = 0
         var recordSize = 0
         var ipVersion = 4
@@ -573,8 +582,11 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unch
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        status = (response as? HTTPURLResponse)?.statusCode ?? -1
-        if (200..<300).contains(status), response.expectedContentLength > Int64(limit) {
+        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+        lock.lock()
+        status = code
+        lock.unlock()
+        if (200..<300).contains(code), response.expectedContentLength > Int64(limit) {
             completionHandler(.cancel)
             settle(.failure(tooLarge))
             return
@@ -592,11 +604,14 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unch
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { settle(.failure(error)); return }
-        guard (200..<300).contains(status) else {
-            settle(.failure(WARPError.message("规则下载失败（HTTP \(status)）。")))
+        lock.lock()
+        let code = status
+        let body = buffer
+        lock.unlock()
+        guard (200..<300).contains(code) else {
+            settle(.failure(WARPError.message("规则下载失败（HTTP \(code)）。")))
             return
         }
-        lock.lock(); let body = buffer; lock.unlock()
         if body.isEmpty {
             settle(.failure(WARPError.message("规则文件为空或超过 15 MB 限制。")))
         } else {

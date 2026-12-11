@@ -10,6 +10,31 @@ final class NodeQualityProbe: @unchecked Sendable {
         let location: ConnectionLocation?
     }
 
+    private static let tlsVerifyQueue = DispatchQueue(label: AppIdentity.traceQueueLabel + ".tls-verify", attributes: .concurrent)
+
+    fileprivate static func makeTLSOptions(hostname: String) -> NWProtocolTLS.Options {
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
+        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
+            let reference = sec_trust_copy_ref(trust).takeRetainedValue()
+            let policy = SecPolicyCreateSSL(true, hostname as CFString)
+            guard SecTrustSetPolicies(reference, policy) == errSecSuccess else {
+                complete(false)
+                return
+            }
+            // Prevent iOS trustd from stalling on external OCSP/AIA network fetches while VPN is disconnected.
+            _ = SecTrustSetNetworkFetchAllowed(reference, false)
+            let status = SecTrustEvaluateAsyncWithError(reference, Self.tlsVerifyQueue) { _, result, _ in
+                complete(result)
+            }
+            if status != errSecSuccess {
+                complete(false)
+            }
+        }, Self.tlsVerifyQueue)
+        return tls
+    }
+
     private let queue = DispatchQueue(label: AppIdentity.traceQueueLabel)
     private let connection: NWConnection?
     private var continuation: CheckedContinuation<TraceOutcome, Error>?
@@ -18,18 +43,13 @@ final class NodeQualityProbe: @unchecked Sendable {
     private var response = Data()
     private let handshakeOnly: Bool
     private var started: TimeInterval = 0
+    private let diagBox = LockedBox<(ready: Bool, rxBytes: Int)>((false, 0))
+
+    var diagnosticSnapshot: (ready: Bool, rxBytes: Int) { diagBox.get() }
 
     init(port: UInt16, handshakeOnly: Bool) {
         self.handshakeOnly = handshakeOnly
-        let tls = NWProtocolTLS.Options()
-        let hostname = "one.one.one.one"
-        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
-        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
-            let reference = sec_trust_copy_ref(trust).takeRetainedValue()
-            let policy = SecPolicyCreateSSL(true, hostname as CFString)
-            complete(SecTrustSetPolicies(reference, policy) == errSecSuccess && SecTrustEvaluateWithError(reference, nil))
-        }, queue)
+        let tls = Self.makeTLSOptions(hostname: "one.one.one.one")
         if let nwPort = NWEndpoint.Port(rawValue: port) {
             connection = NWConnection(host: "127.0.0.1", port: nwPort,
                                       using: NWParameters(tls: tls, tcp: NWProtocolTCP.Options()))
@@ -67,6 +87,8 @@ final class NodeQualityProbe: @unchecked Sendable {
             guard let self, self.continuation != nil else { return }
             switch state {
             case .ready:
+                let cur = self.diagBox.get()
+                self.diagBox.set((true, cur.rxBytes))
                 if self.handshakeOnly { self.succeed(location: nil); return }
                 let request = "GET /cdn-cgi/trace HTTP/1.0\r\nHost: one.one.one.one\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
                 connection.send(content: Data(request.utf8), completion: .contentProcessed { [weak self] error in
@@ -84,7 +106,11 @@ final class NodeQualityProbe: @unchecked Sendable {
         guard continuation != nil, let connection else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
             guard let self else { return }
-            if let data { self.response.append(data) }
+            if let data {
+                self.response.append(data)
+                let cur = self.diagBox.get()
+                self.diagBox.set((cur.ready, self.response.count))
+            }
             if self.response.count > 32_768 { self.finish(.failure(Failure.invalidResponse)); return }
             if Self.verified(self.response),
                complete || Self.responseBody(self.response).map(Self.isCompleteTraceBody) == true {
@@ -199,6 +225,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
     private var timer: DispatchWorkItem?
     private var started: TimeInterval = 0
     private let diagnosticBox = LockedBox<String?>(nil)
+    private let kaDiagBox = LockedBox<(ready: Bool, rxBytes: Int)>((false, 0))
 
     var lastDiagnosticNote: String? { diagnosticBox.get() }
 
@@ -233,11 +260,14 @@ final class NodeQualityProbeSession: @unchecked Sendable {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
+            let kaSnap = kaDiagBox.get()
             // Seamless fallback to a fresh one-shot probe if keep-alive was reset or closed by peer.
+            let fallback = NodeQualityProbe(port: port, handshakeOnly: false)
             do {
-                return try await NodeQualityProbe(port: port, handshakeOnly: false).runWithLocation(timeout: timeout)
+                return try await fallback.runWithLocation(timeout: timeout)
             } catch let fallbackError {
-                diagnosticBox.set("ka=\(error) fb=\(fallbackError)")
+                let fbSnap = fallback.diagnosticSnapshot
+                diagnosticBox.set("ka=\(error)@r\(kaSnap.ready ? 1 : 0):\(kaSnap.rxBytes)B fb=\(fallbackError)@r\(fbSnap.ready ? 1 : 0):\(fbSnap.rxBytes)B")
                 throw fallbackError
             }
         }
@@ -265,6 +295,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
         continuation = cont
         started = ProcessInfo.processInfo.systemUptime
         buffer.removeAll(keepingCapacity: true)
+        kaDiagBox.set((isReady, 0))
 
         let t = DispatchWorkItem { [weak self] in
             self?.teardownLocked(error: NodeQualityProbe.Failure.transport)
@@ -278,15 +309,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
             return
         }
 
-        let tls = NWProtocolTLS.Options()
-        let hostname = "one.one.one.one"
-        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, hostname)
-        sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
-        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
-            let reference = sec_trust_copy_ref(trust).takeRetainedValue()
-            let policy = SecPolicyCreateSSL(true, hostname as CFString)
-            complete(SecTrustSetPolicies(reference, policy) == errSecSuccess && SecTrustEvaluateWithError(reference, nil))
-        }, queue)
+        let tls = NodeQualityProbe.makeTLSOptions(hostname: "one.one.one.one")
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             teardownLocked(error: NodeQualityProbe.Failure.transport)
             return
@@ -300,6 +323,8 @@ final class NodeQualityProbeSession: @unchecked Sendable {
             switch state {
             case .ready:
                 self.isReady = true
+                let cur = self.kaDiagBox.get()
+                self.kaDiagBox.set((true, cur.rxBytes))
                 if self.continuation != nil {
                     self.sendHTTPRequestLocked(on: conn)
                 }
@@ -332,6 +357,8 @@ final class NodeQualityProbeSession: @unchecked Sendable {
             guard let self, self.connection === conn else { return }
             if let data, !data.isEmpty {
                 self.buffer.append(data)
+                let cur = self.kaDiagBox.get()
+                self.kaDiagBox.set((cur.ready, cur.rxBytes + data.count))
             }
             if self.buffer.count > 32_768 {
                 self.teardownLocked(error: NodeQualityProbe.Failure.invalidResponse)

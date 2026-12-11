@@ -47,13 +47,14 @@ struct WARPAccount: Codable, Equatable, Sendable {
     var endpoints: [WARPEndpoint]
     var state: State
     let createdAt: Date
+    var updatedAt: Date? = nil
     var origin: Origin = .anonymous
     var accountLabel: String = ""
     var teamName: String? = nil
     var licenseKey: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case kind, id, token, privateKey, publicKey, peerPublicKey, ipv4, ipv6, reserved, endpoints, state, createdAt
+        case kind, id, token, privateKey, publicKey, peerPublicKey, ipv4, ipv6, reserved, endpoints, state, createdAt, updatedAt
         case origin, accountLabel, teamName, licenseKey
     }
 
@@ -70,6 +71,7 @@ struct WARPAccount: Codable, Equatable, Sendable {
         endpoints: [WARPEndpoint],
         state: State,
         createdAt: Date,
+        updatedAt: Date? = nil,
         origin: Origin = .anonymous,
         accountLabel: String = "",
         teamName: String? = nil,
@@ -87,6 +89,7 @@ struct WARPAccount: Codable, Equatable, Sendable {
         self.endpoints = endpoints
         self.state = state
         self.createdAt = createdAt
+        self.updatedAt = updatedAt
         self.origin = origin
         self.accountLabel = accountLabel
         self.teamName = teamName
@@ -107,6 +110,7 @@ struct WARPAccount: Codable, Equatable, Sendable {
         endpoints = try c.decode([WARPEndpoint].self, forKey: .endpoints)
         state = try c.decode(State.self, forKey: .state)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
         origin = try c.decodeIfPresent(Origin.self, forKey: .origin) ?? .anonymous
         accountLabel = try c.decodeIfPresent(String.self, forKey: .accountLabel) ?? ""
         teamName = try c.decodeIfPresent(String.self, forKey: .teamName)
@@ -216,6 +220,7 @@ struct KeychainAccountStore: AccountStoring {
     }
 
     func load(_ kind: WARPProtocol) throws -> WARPAccount? {
+        let mirrored = try? loadFromFallback(kind)
         if var request = keychainQuery(kind) {
             request[kSecReturnData as String] = true
             request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -224,21 +229,30 @@ struct KeychainAccountStore: AccountStoring {
             if status == errSecSuccess, let data = item as? Data {
                 let account = try JSONDecoder().decode(WARPAccount.self, from: data)
                 guard account.kind == kind else { throw WARPError.message("注册身份的协议不匹配。") }
+                if let mirrored {
+                    let kcStamp = account.updatedAt ?? account.createdAt
+                    let mirrorStamp = mirrored.updatedAt ?? mirrored.createdAt
+                    if mirrorStamp > kcStamp {
+                        return mirrored
+                    }
+                }
                 return account
             }
             if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                if let mirrored = try? loadFromFallback(kind) {
-                    try? save(mirrored)
+                if let mirrored {
                     return mirrored
                 }
                 throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
             }
         }
+        if let mirrored { return mirrored }
         return try loadFromFallback(kind)
     }
 
     func save(_ account: WARPAccount) throws {
-        let encoded = try JSONEncoder().encode(account)
+        var stamped = account
+        stamped.updatedAt = Date()
+        let encoded = try JSONEncoder().encode(stamped)
         if let request = keychainQuery(account.kind) {
             let attributes: [String: Any] = [
                 kSecValueData as String: encoded,
@@ -250,13 +264,13 @@ struct KeychainAccountStore: AccountStoring {
             }
             if status == errSecSuccess {
                 // Mirror-write to App Group container so p12 certificate/Team ID rotation never loses accounts.
-                try? saveToFallback(account)
+                try? saveToFallback(stamped)
                 return
             }
             // Any Keychain error under p12 resigning or background lock falls back to App Group mirror.
         }
         // Self-signed IPA without matching keychain-access-groups: persist safely in App Group container.
-        try saveToFallback(account)
+        try saveToFallback(stamped)
     }
 
     func deleteSlot() throws {

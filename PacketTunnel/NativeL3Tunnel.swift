@@ -35,7 +35,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     weak var provider: NEPacketTunnelProvider?
-    let queue = DispatchQueue(label: "com.DSVPN.l3.engine", qos: .userInitiated)
+    let queue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).l3.engine", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<UInt8>()
     let statsLock = OSAllocatedUnfairLock(initialState: (rx: UInt64(0), tx: UInt64(0), pIn: UInt64(0), pOut: UInt64(0), tunRxPkts: UInt64(0), tunTxPkts: UInt64(0), lastRx: TimeInterval(0), lastTx: TimeInterval(0)))
 
@@ -156,6 +156,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var privacyMode: UserSettings.PrivacyProtectionMode = .standard
     var proxyDoHURL: URL? = URL(string: UserSettings.defaultProxyDoHURL)
     var directDoHURL: URL? = URL(string: UserSettings.defaultDirectDoHURL)
+    var directFallbackDNSIP: String = "223.5.5.5"
     var proxyFallbackDNSIPv4: UInt32 = 0x0909_0909
     var dohSession: URLSession?
     var inFlightProxyDoH = Set<String>()
@@ -297,7 +298,17 @@ final class NativeL3Tunnel: @unchecked Sendable {
     func configurePrivacy(preferences: UserSettings) {
         queue.sync {
             privacyMode = preferences.privacyMode
-            directDoHURL = URL(string: UserSettings.defaultDirectDoHURL)
+            let customV4List = Set(preferences.customIPv4DNSServers())
+            if !customV4List.contains("223.5.5.5") {
+                directDoHURL = URL(string: UserSettings.defaultDirectDoHURL)
+                directFallbackDNSIP = "223.5.5.5"
+            } else if !customV4List.contains("119.29.29.29") {
+                directDoHURL = URL(string: "https://119.29.29.29/dns-query")
+                directFallbackDNSIP = "119.29.29.29"
+            } else {
+                directDoHURL = nil
+                directFallbackDNSIP = "119.29.29.29"
+            }
             let customV4 = Self.parseIPv4(preferences.customIPv4DNSServers().first)
             if preferences.privacyMode == .off {
                 proxyDoHURL = nil
@@ -606,10 +617,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
             session.cancel()
             udpSession = nil
         }
-        resetDirectDNSSessionLocked()
-        resetDirectUDPFlowsLocked()
-        resetDirectTCPFlowsLocked()
-        resetProxyDNATLocked()
+        resetDirectDNSSessionLocked(releaseCapacity: true)
+        resetDirectUDPFlowsLocked(releaseCapacity: true)
+        resetDirectTCPFlowsLocked(releaseCapacity: true)
+        resetProxyDNATLocked(releaseCapacity: true)
         dohSession?.invalidateAndCancel()
         dohSession = nil
         inFlightDirectDoHCount = 0

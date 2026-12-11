@@ -194,8 +194,14 @@ final class VPNModel {
     var busy: Bool { active || switching || measuring || authorizingVPN || stoppingConnection }
     var systemConnected: Bool { status == .connected }
     var connected: Bool { systemConnected && verifiedRuntime != nil && verifiedRuntime == runtimeState }
+    var restoredVerificationDegraded: Bool {
+        systemConnected && !connected && restoredVerifyFailCount > 0 && connectionTask == nil && !switching && !authorizingVPN
+    }
     var displayedVPNStatus: NEVPNStatus {
-        if authorizingVPN && !active || systemConnected && !connected { return .connecting }
+        if authorizingVPN && !active { return .connecting }
+        if systemConnected && !connected {
+            return restoredVerificationDegraded ? .connected : .connecting
+        }
         return status
     }
     var homeProgressTitle: String? {
@@ -301,8 +307,16 @@ final class VPNModel {
             // preference authorization errors must not stop internet access or registration.
             Diagnostics.record("VPN preferences not yet available: \(error.localizedDescription)", process: "app")
         }
-        observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.refreshStatus() }
+        observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] notification in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let conn = notification.object as? NEVPNConnection,
+                   let current = self.manager?.connection,
+                   conn !== current {
+                    return
+                }
+                self.refreshStatus()
+            }
         }
         if foreground, active, selected.kind != settings.tunnelProtocol {
             beginProtocolSwitch(to: settings.tunnelProtocol, previousSettings: settings.forProtocol(selected.kind))

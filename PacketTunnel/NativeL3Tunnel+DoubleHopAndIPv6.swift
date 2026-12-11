@@ -67,8 +67,10 @@ extension NativeL3Tunnel {
                                 }
                             }
                         })
-                    } else if session.pendingFromTunnel.count < 131_072 {
+                    } else if session.pendingFromTunnel.count + chunk.count <= 131_072 {
                         session.pendingFromTunnel.append(chunk)
+                    } else {
+                        teardownPersistentDoTSessionLocked(fallbackPending: true)
                     }
                 } else if n == -2 || n == -1 {
                     teardownPersistentDoTSessionLocked(fallbackPending: true)
@@ -97,17 +99,18 @@ extension NativeL3Tunnel {
     }
 
 
-    func resetPhase2StateLocked() {
+    func resetPhase2StateLocked(releaseCapacity: Bool = false) {
+        let keep = !releaseCapacity
         teardownPersistentDoTSessionLocked(fallbackPending: false)
         if let st = inTunnelStack {
             dsvpn_l4_free(st)
             inTunnelStack = nil
         }
-        inTunnelLocalPorts.removeAll(keepingCapacity: true)
-        proxyDNSv6Cache.removeAll(keepingCapacity: true)
-        pendingProxyDNATv6.removeAll(keepingCapacity: true)
-        proxyRevDNATv6.removeAll(keepingCapacity: true)
-        inFlightProxyDoHv6.removeAll(keepingCapacity: true)
+        inTunnelLocalPorts.removeAll(keepingCapacity: keep)
+        proxyDNSv6Cache.removeAll(keepingCapacity: keep)
+        pendingProxyDNATv6.removeAll(keepingCapacity: keep)
+        proxyRevDNATv6.removeAll(keepingCapacity: keep)
+        inFlightProxyDoHv6.removeAll(keepingCapacity: keep)
     }
 
     // MARK: - 5. IPv6 FakeIP L4 Direct TCP & Proxy IPv6 DNAT

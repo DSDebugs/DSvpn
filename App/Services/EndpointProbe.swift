@@ -220,7 +220,7 @@ enum EndpointProbe {
                        pause: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1e9)) },
                        probe: (Int, TimeInterval) async throws -> Int32) async throws -> ProbeResult? {
         let rounds = tier.minimumRounds
-        let cap = min(min(configured, 3.5), Double(tier.budgetSeconds - 2) / Double(rounds + 1))
+        let cap = min(min(configured, 5.0), Double(tier.budgetSeconds - 2) / Double(rounds + 1))
         var confirmAt: TimeInterval?
         var samples: [Int32] = []
         var successes = 0

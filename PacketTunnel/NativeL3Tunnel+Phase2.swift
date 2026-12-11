@@ -8,7 +8,7 @@ import Security
 // MARK: - Phase 2 & 3 Engines: Persistent Multiplexed In-Tunnel DoT, QUIC+TCP SNI Steering, Double-Hop SOCKS5 (IP & Domain), IPv6 FakeIP L4
 
 extension NativeL3Tunnel {
-    private static let dotVerifyQueue = DispatchQueue(label: "com.DSVPN.dot.trust-verify", qos: .userInitiated)
+    private static let dotVerifyQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).dot.trust-verify", qos: .userInitiated)
 
 
     enum SNISniffDecision {
@@ -147,7 +147,14 @@ extension NativeL3Tunnel {
         session.lastActivity = now
 
         if session.isTLSReady, let tlsConn = session.tlsClient {
-            tlsConn.send(content: framed, completion: .contentProcessed { _ in })
+            tlsConn.send(content: framed, completion: .contentProcessed { [weak self, weak session] err in
+                guard err != nil, let self, let session, !session.closed else { return }
+                self.queue.async {
+                    if self.inTunnelDoTSession === session {
+                        self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                    }
+                }
+            })
         } else {
             session.queuedQueries.append((txID: txID, payload: framed))
         }
@@ -223,7 +230,17 @@ extension NativeL3Tunnel {
                 sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
                     let ref = sec_trust_copy_ref(trust).takeRetainedValue()
                     let policy = SecPolicyCreateSSL(true, sni as CFString)
-                    complete(SecTrustSetPolicies(ref, policy) == errSecSuccess && SecTrustEvaluateWithError(ref, nil))
+                    guard SecTrustSetPolicies(ref, policy) == errSecSuccess else {
+                        complete(false)
+                        return
+                    }
+                    _ = SecTrustSetNetworkFetchAllowed(ref, false)
+                    let status = SecTrustEvaluateAsyncWithError(ref, Self.dotVerifyQueue) { _, result, _ in
+                        complete(result)
+                    }
+                    if status != errSecSuccess {
+                        complete(false)
+                    }
                 }, Self.dotVerifyQueue)
                 let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
                 let tlsConn = NWConnection(host: "127.0.0.1", port: port, using: params)
@@ -238,7 +255,14 @@ extension NativeL3Tunnel {
                         let queued = session.queuedQueries
                         session.queuedQueries.removeAll(keepingCapacity: true)
                         for item in queued {
-                            tlsConn.send(content: item.payload, completion: .contentProcessed { _ in })
+                            tlsConn.send(content: item.payload, completion: .contentProcessed { [weak self, weak session] err in
+                                guard err != nil, let self, let session, !session.closed else { return }
+                                self.queue.async {
+                                    if self.inTunnelDoTSession === session {
+                                        self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                                    }
+                                }
+                            })
                         }
                         self.readDoTSessionResponsesLocked(session: session, tlsConn: tlsConn)
                     case .failed, .cancelled:

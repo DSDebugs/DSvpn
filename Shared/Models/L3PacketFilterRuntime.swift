@@ -331,8 +331,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     if FakeIPPool.shouldBypassFakeIP(q) {
                         return .directDNS(qname: q, originalPacket: packet, ihl: 40)
                     }
-                    // Direct domains over IPv6 DNS: forward to domestic DNS and wrap reply back over IPv6 UDP:53.
+                    // Direct domains over IPv6 DNS: in IPv4-only mode, suppress AAAA (return NODATA)
+                    // so domestic clients use IPv4 kernel bypass instead of hitting utun's IPv6 default capture.
                     if finalAction == .direct && effective == .direct {
+                        if !useIPv6FakeIP && qtype == 28 {
+                            if let reply = Self.buildIPv6NoDataResponse(request: packet) { return .localReply(reply, AF_INET6) }
+                            return .drop
+                        }
                         recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: UInt64(packet.count), note: "直连真实 IP 解析 (IPv6)")
                         return .directDNS(qname: q, originalPacket: packet, ihl: 40)
                     }
@@ -454,7 +459,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 }
                 // Kernel-bypass fast path: when finalAction == .direct, resolve direct domains via domestic DNS
                 // returning real IPs so all domestic flows bypass utun/PacketTunnel at the iOS kernel layer.
+                // In IPv4-only mode, return NODATA for AAAA so domestic traffic stays on IPv4 kernel bypass.
                 if finalAction == .direct && effective == .direct {
+                    if !useIPv6FakeIP && qtype == 28 {
+                        if let reply = Self.buildIPv4NoDataResponse(request: packet, ihl: ihl) {
+                            return .localReply(reply, AF_INET)
+                        }
+                        return .drop
+                    }
                     recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: size, note: "直连真实 IP 解析")
                     return .directDNS(qname: q, originalPacket: packet, ihl: ihl)
                 }

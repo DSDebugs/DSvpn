@@ -4,15 +4,15 @@ import Foundation
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.58"
+    static let fallbackVersion = "3.0.60"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
     static let widgetKind = "DSVPNConnection"
     static let keychainService = "com.DSVPN.app.warp.account.v1"
-    static let diagnosticsSubsystem = "com.DSVPN.app"
-    static let tunnelQueueLabel = "com.DSVPN.app.tunnel"
-    static let physicalPathQueueLabel = "com.DSVPN.app.physical-path"
+    static var diagnosticsSubsystem: String { effectiveBundleID }
+    static var tunnelQueueLabel: String { "\(effectiveBundleID).tunnel" }
+    static var physicalPathQueueLabel: String { "\(effectiveBundleID).physical-path" }
     static let traceQueueLabel = "DSVPN.trace"
     static let vpnDisplayDescription = "DSVPN · WARP"
     static let rulePrefix = "dsvpn"

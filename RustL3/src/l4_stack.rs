@@ -599,7 +599,7 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
 }
 
 
-/// Toggles dynamic low-memory mode (32 KiB per-flow buffers under iOS Jetsam pressure vs 128 KiB full-bandwidth).
+/// Toggles dynamic low-memory mode (16 KiB per-direction / 32 KiB per-flow under iOS Jetsam pressure vs 32 KiB / 64 KiB full-bandwidth).
 #[no_mangle]
 pub unsafe extern "C" fn dsvpn_l4_set_low_memory(stack: *mut DSVPNL4Stack, enabled: i32) {
     if stack.is_null() {

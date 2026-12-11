@@ -11,8 +11,13 @@ final class AppGroupPreferences: @unchecked Sendable {
     private let filename = "app-preferences.json"
     private let lockFilename = ".app-preferences.lock"
     private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+    private struct FileFingerprint: Equatable {
+        let inode: UInt64?
+        let size: Int?
+        let modDate: Date?
+    }
     private var cache: [String: String]?
-    private var cachedModDate: Date?
+    private var cachedFingerprint: FileFingerprint?
 
     private func fileURL() throws -> URL {
         try WARPConfiguration.container().appendingPathComponent(filename)
@@ -22,19 +27,24 @@ final class AppGroupPreferences: @unchecked Sendable {
         try WARPConfiguration.container().appendingPathComponent(lockFilename)
     }
 
-    private func diskModDate(at url: URL) -> Date? {
-        try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    private func diskFingerprint(at url: URL) -> FileFingerprint? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return FileFingerprint(
+            inode: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value,
+            size: (attrs[.size] as? NSNumber)?.intValue,
+            modDate: attrs[.modificationDate] as? Date
+        )
     }
 
     private func readFromDiskUnlocked(at url: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
             cache = [:]
-            cachedModDate = diskModDate(at: url)
+            cachedFingerprint = diskFingerprint(at: url)
             return [:]
         }
         cache = decoded
-        cachedModDate = diskModDate(at: url)
+        cachedFingerprint = diskFingerprint(at: url)
         return decoded
     }
 
@@ -42,8 +52,8 @@ final class AppGroupPreferences: @unchecked Sendable {
         guard let url = try? fileURL() else {
             return cache ?? [:]
         }
-        let mtime = diskModDate(at: url)
-        if let cache, mtime == cachedModDate {
+        let fp = diskFingerprint(at: url)
+        if let cache, fp == cachedFingerprint {
             return cache
         }
         return readFromDiskUnlocked(at: url)
@@ -57,7 +67,7 @@ final class AppGroupPreferences: @unchecked Sendable {
             cache = map
             if let data = try? JSONEncoder().encode(map) {
                 try? data.write(to: url, options: Self.writeOptions)
-                cachedModDate = diskModDate(at: url)
+                cachedFingerprint = diskFingerprint(at: url)
             }
         }
         if let lurl = try? lockURL() {
