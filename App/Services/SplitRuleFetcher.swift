@@ -272,7 +272,9 @@ enum SplitRuleFetcher {
         var rootNode = 0
         if ipVersion == 6 {
             for _ in 0..<96 {
-                let next = readRecord(bytes: bytes, node: rootNode, bit: 0, recordSize: recordSize, nodeByteSize: nodeByteSize)
+                guard let next = readRecord(bytes: bytes, node: rootNode, bit: 0, recordSize: recordSize, nodeByteSize: nodeByteSize, dataSectionStart: dataSectionStart) else {
+                    throw WARPError.message("MMDB 节点索引越界，规则文件可能已损坏。")
+                }
                 if next == nodeCount {
                     return ParsedRuleSet(ipv4CIDRs: [], exactDomains: [], domainSuffixes: [], domainKeywords: [])
                 }
