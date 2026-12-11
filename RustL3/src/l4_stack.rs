@@ -163,13 +163,16 @@ impl DSVPNL4Stack {
         config.random_seed = time_nanos ^ stack_addr.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
         let now = Instant::from_millis(0);
         let mut iface = Interface::new(config, &mut device, now);
+        let default_v4 = Ipv4Address::new(198, 18, 0, 1);
+        let default_v6 = Ipv6Address::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 1);
         iface.update_ip_addrs(|ip_addrs| {
-            let _ = ip_addrs.push(IpCidr::new(IpAddress::v4(198, 18, 0, 1), 0));
-            let _ = ip_addrs.push(IpCidr::new(
-                IpAddress::v6(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 1),
-                0,
-            ));
+            let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(default_v4), 0));
+            let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv6(default_v6), 0));
         });
+        // smoltcp AnyIP only accepts packets for non-local destination IPs when a route
+        // prefix in `routes` specifies one of the interface's own `ip_addrs` as its gateway.
+        let _ = iface.routes_mut().add_default_ipv4_route(default_v4);
+        let _ = iface.routes_mut().add_default_ipv6_route(default_v6);
         iface.set_any_ip(true);
 
         Self {
@@ -284,6 +287,7 @@ pub unsafe extern "C" fn dsvpn_l4_connect_tcp(
                 let _ = ip_addrs.push(v4_cidr);
             }
         });
+        let _ = st.iface.routes_mut().add_default_ipv4_route(local_v4);
     }
     let local = (IpAddress::Ipv4(local_v4), local_port);
     let remote = (IpAddress::Ipv4(Ipv4Address::from_bits(remote_ip)), remote_port);
