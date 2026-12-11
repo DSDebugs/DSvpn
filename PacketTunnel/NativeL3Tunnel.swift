@@ -767,8 +767,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     self.flushExpiredSNIReassemblyLocked()
                 }
                 self.checkLowMemoryRecoveryLocked()
-                if let session = self.inTunnelDoTSession, !session.tlsReady,
-                   ProcessInfo.processInfo.systemUptime - session.lastActivityAt >= 1.8 {
+                if let session = self.inTunnelDoTSession, !session.isTLSReady,
+                   ProcessInfo.processInfo.systemUptime - session.lastActivity >= 1.8 {
                     self.teardownPersistentDoTSessionLocked(fallbackPending: true)
                 }
                 if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
