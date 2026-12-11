@@ -665,3 +665,9 @@
 "条规则" = "rules";
 "每月" = "Day";
 "日" = "of month";
+"清除" = "Clear";
+"已清除" = "Cleared";
+"清除日志" = "Clear Logs";
+"清除全部诊断日志？" = "Clear All Diagnostic Logs?";
+"将清空主程序、优选与隧道的历史日志，不影响当前连接与节点缓存。" = "Clears historical logs for the app, node probe, and tunnel without affecting your active connection or node cache.";
+"暂无历史日志" = "No historical logs";

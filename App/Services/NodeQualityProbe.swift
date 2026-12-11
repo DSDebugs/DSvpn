@@ -254,17 +254,21 @@ final class NodeQualityProbeSession: @unchecked Sendable {
     }
 
     func runWithLocation(timeout: TimeInterval) async throws -> NodeQualityProbe.TraceOutcome {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let kaTimeout = min(timeout, max(1.5, timeout * 0.55))
         do {
-            return try await runKeepAlive(timeout: timeout)
+            return try await runKeepAlive(timeout: kaTimeout)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
             let kaSnap = kaDiagBox.get()
+            let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+            let fbTimeout = min(timeout, max(1.5, timeout - elapsed))
             // Seamless fallback to a fresh one-shot probe if keep-alive was reset or closed by peer.
             let fallback = NodeQualityProbe(port: port, handshakeOnly: false)
             do {
-                return try await fallback.runWithLocation(timeout: timeout)
+                return try await fallback.runWithLocation(timeout: fbTimeout)
             } catch let fallbackError {
                 let fbSnap = fallback.diagnosticSnapshot
                 diagnosticBox.set("ka=\(error)@r\(kaSnap.ready ? 1 : 0):\(kaSnap.rxBytes)B fb=\(fallbackError)@r\(fbSnap.ready ? 1 : 0):\(fbSnap.rxBytes)B")

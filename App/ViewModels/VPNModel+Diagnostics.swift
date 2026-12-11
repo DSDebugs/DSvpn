@@ -81,8 +81,27 @@ extension VPNModel {
         return report
     }
 
+    func hasDiagnosticsLogs() async -> Bool {
+        if offlineSettingsRoot != nil { return false }
+        return await Task.detached(priority: .utility) {
+            Diagnostics.hasLogs()
+        }.value
+    }
+
+    func clearDiagnosticsLogs() async -> String {
+        diagnosticsReportTask?.cancel()
+        diagnosticsReportTask = nil
+        if offlineSettingsRoot == nil {
+            await Task.detached(priority: .utility) {
+                Diagnostics.resetAll()
+            }.value
+        }
+        return await diagnosticsReport()
+    }
+
     func makeDiagnosticsReport() async -> String {
         let overview = diagnosticsOverview
+        let language = settings.language
         let effectiveSettings = effectiveSettings
         let cacheValidationSettings = cacheValidationSettings
         let (kind, family, cache, scanning) = (selected.kind, addressFamily, cache, scanning)
@@ -141,12 +160,15 @@ extension VPNModel {
                     text += "Checkpoint: " + String(decoding: data, as: UTF8.self) + "\n"
                 }
             }
-            let logs = Diagnostics.readMerged(["app", "probe", "tunnel"])
+            let logs = Diagnostics.readMerged(Diagnostics.defaultProcesses)
             return (text, logs)
         }
         let provider = await providerDiagnostics()
         let (report, logs) = await local.value
-        return report + provider + "\n" + logs
+        let body = logs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? LocalizedText("暂无历史日志").localized(in: language)
+            : logs
+        return report + provider + "\n" + body
     }
 
     func providerDiagnostics() async -> String {

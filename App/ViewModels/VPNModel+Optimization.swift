@@ -333,7 +333,7 @@ extension VPNModel {
             if Task.isCancelled { scanning = false; return }
             do {
                 let preparation = NodePreparation(accounts: accounts, caches: caches,
-                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: checkpoints, userInitiated: force),
+                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: checkpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
                     family: family, settings: configuration, checkpoints: checkpoints)
                 let ready = try await preparation.prepare(kind: kind, force: force) { [weak self] update in
                     await self?.receive(update, ticket: ticket, kind: kind)
@@ -523,7 +523,7 @@ extension VPNModel {
                         accounts: accounts,
                         caches: caches,
                         registration: WARPRegistration(),
-                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: checkpoints, userInitiated: force),
+                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: checkpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
                         family: family,
                         settings: stepConfig,
                         checkpoints: checkpoints
@@ -561,6 +561,12 @@ extension VPNModel {
                         break
                     }
                     if error is EndpointProbe.BudgetReached {
+                        if idx < protocolsToPrepare.count - 1 {
+                            failedProtocols.append(stepKind)
+                            lastError = error
+                            Diagnostics.record("dual-auto protocol=\(stepKind.rawValue) budget reached; failing over to next protocol", process: "app")
+                            continue
+                        }
                         message = "本轮优选时间已到，已保存进度，可继续优选。"
                         progress = progress.stopped(failed: false, detail: message)
                         cancelledOrBudget = true
@@ -664,6 +670,8 @@ extension VPNModel {
         case .sample(let result):
             resumablePreparation = true
             if !foreground { Diagnostics.record("background measurement saved endpoint=\(result.endpoint.id) rounds=\(result.samples.count)", process: "app") }
+            // Keep live node list stable while VPN is connected until the new cache commits.
+            guard !connected else { return }
             // Keep Fast-First unlock for the first protocol when no cache is loaded yet,
             // without wiping an already-ready sibling cache during step 2 / single-sided supplement.
             guard cache == nil || cache?.kind == kind else { return }
@@ -671,11 +679,13 @@ extension VPNModel {
                 settings.tunnelProtocol = kind
                 try? settings.save(root: offlineSettingsRoot)
             }
-            if !connected, selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
+            if selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
             results[result.endpoint.id] = result
-            endpoints = results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).map(\.endpoint)
+            let cap = effectiveSettings.strength.cacheSize
+            let ranked = Array(results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).prefix(cap))
+            endpoints = ranked.map(\.endpoint)
             if let account = try? accounts.load(kind),
-               let interim = try? NodeCache(account: account, results: Array(results.values), now: Date(), family: addressFamily, settings: effectiveSettings.forProtocol(kind)) {
+               let interim = try? NodeCache(account: account, results: ranked, now: Date(), family: addressFamily, settings: effectiveSettings.forProtocol(kind)) {
                 cache = interim
                 if automaticSelection, let best = endpoints.first { selected = best }
             }

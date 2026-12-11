@@ -21,11 +21,13 @@ enum EndpointProbe {
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     static func run(journal: OptimizationJournal, account: WARPAccount, settings: UserSettings,
+                    bindInterface: String? = nil,
                     progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
-        try await AppProbeCore.shared.use { try await scan(journal: journal, account: account, settings: settings, progress: progress) }
+        try await AppProbeCore.shared.use { try await scan(journal: journal, account: account, settings: settings, bindInterface: bindInterface, progress: progress) }
     }
 
     private static func scan(journal: OptimizationJournal, account: WARPAccount, settings: UserSettings,
+        bindInterface: String? = nil,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
         let tier = settings.strength
         let deadline = now + Double(tier.budgetSeconds)
@@ -53,7 +55,8 @@ enum EndpointProbe {
                         endpoints: nodes,
                         account: account,
                         timeout: min(1.8, max(0.9, deadline - now)),
-                        maxWinners: max(targetCount * 2, 12)
+                        maxWinners: max(targetCount * 2, 12),
+                        bindInterface: bindInterface
                     )
                     try Task.checkCancellation()
                     let passed = udpMatches.map(\.endpoint)
@@ -74,7 +77,7 @@ enum EndpointProbe {
                             let slotIndex = completedCount + launchedOffset
                             launchedOffset += 1
                             group.addTask {
-                                let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account)
+                                let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account, bindInterface: bindInterface)
                                 defer { bridge.close() }
                                 let session = NodeQualityProbeSession(port: port)
                                 defer { session.close() }
@@ -92,7 +95,7 @@ enum EndpointProbe {
                             }
                         }
 
-                        let initialSlots = min(maxWorkers, queue.count)
+                        let initialSlots = min(maxWorkers, queue.count, max(1, (targetCount - completedCount) * 2))
                         for _ in 0..<initialSlots {
                             enqueueNext()
                         }
@@ -145,7 +148,7 @@ enum EndpointProbe {
             result?.exitIP = loc.ip
         }
         try Task.checkCancellation()
-        try await journal.finish(result, endpoint: endpoint)
+        try await journal.finish(result, endpoint: endpoint, maxCompleted: targetCount)
         let extra = session.lastDiagnosticNote.map { " \($0)" } ?? ""
         let suffix = result == nil ? " (\(bridge.diagnosticSummary)\(extra))" : ""
         Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)\(suffix)", process: "probe")

@@ -27,12 +27,15 @@ extension NodeOptimizing {
 actor MihomoOptimizer: NodeOptimizing {
     private let checkpoints: any OptimizationCheckpointStoring
     private let userInitiated: Bool
+    private let bindInterface: String?
     let configuration: UserSettings
     init(family: IPAddressFamily = .ipv4, settings: UserSettings? = nil,
-        checkpoints: any OptimizationCheckpointStoring = OptimizationCheckpointStore(), userInitiated: Bool = false) {
+        checkpoints: any OptimizationCheckpointStoring = OptimizationCheckpointStore(), userInitiated: Bool = false,
+        bindInterface: String? = nil) {
         var value = settings ?? UserSettings(); value.addressFamily = family; configuration = value
         self.checkpoints = checkpoints
         self.userInitiated = userInitiated
+        self.bindInterface = bindInterface
     }
     func optimize(account: WARPAccount, previous: NodeCache?,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
@@ -57,7 +60,7 @@ actor MihomoOptimizer: NodeOptimizing {
         let publish: @Sendable (PreparationUpdate) async -> Void = { await journal.publish($0, to: progress) }
         await publish(.progress(initial.progress))
         for result in initial.completed { await publish(.sample(result)) }
-        let measured = try await EndpointProbe.run(journal: journal, account: account, settings: config, progress: publish)
+        let measured = try await EndpointProbe.run(journal: journal, account: account, settings: config, bindInterface: bindInterface, progress: publish)
         guard !measured.isEmpty, let previous, previous.schema == 5,
               previous.isValid(for: account, now: Date(), family: config.addressFamily, settings: config) else { return measured }
         let state = await journal.snapshot()

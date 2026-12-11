@@ -248,6 +248,11 @@ struct DiagnosticsView: View {
     @State private var exportError: String?
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var hasLogs = false
+    @State private var clearing = false
+    @State private var cleared = false
+    @State private var confirmClearLogs = false
+    @State private var clearResetTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
@@ -308,11 +313,39 @@ struct DiagnosticsView: View {
 
                     // Section 2: 实时日志
                     VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(t("实时日志"))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Spacer()
+                            Button {
+                                confirmClearLogs = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: cleared ? "checkmark" : "trash")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(t(cleared ? "已清除" : "清除"))
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(
+                                    cleared
+                                        ? DSTheme.emerald
+                                        : (hasLogs ? Color.red : Color(.tertiaryLabel))
+                                )
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(
+                                            (cleared ? DSTheme.emerald : (hasLogs ? Color.red : Color(.secondaryLabel)))
+                                                .opacity(isDark ? (hasLogs || cleared ? 0.18 : 0.10) : (hasLogs || cleared ? 0.12 : 0.08))
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(clearing || (!hasLogs && !cleared))
+                            .accessibilityIdentifier("diagnosticClearButton")
+
                             Button {
                                 let text = report ?? model.diagnosticsOverview
                                 UIPasteboard.general.setItems(
@@ -327,15 +360,19 @@ struct DiagnosticsView: View {
                                     copied = false
                                 }
                             } label: {
-                                Text(t(copied ? "已复制" : "复制全部"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(copied ? DSTheme.emerald : DSTheme.sapphire)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        Capsule()
-                                            .fill((copied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.18 : 0.12))
-                                    )
+                                HStack(spacing: 4) {
+                                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(t(copied ? "已复制" : "复制全部"))
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(copied ? DSTheme.emerald : DSTheme.sapphire)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill((copied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.18 : 0.12))
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -382,6 +419,13 @@ struct DiagnosticsView: View {
                         Label(t("导出为文件"), systemImage: "doc")
                     }
                     .disabled(report == nil)
+                    Divider()
+                    Button(role: .destructive) {
+                        confirmClearLogs = true
+                    } label: {
+                        Label(t("清除日志"), systemImage: "trash")
+                    }
+                    .disabled(clearing || !hasLogs)
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
@@ -405,16 +449,52 @@ struct DiagnosticsView: View {
         } message: {
             Text(exportError ?? "")
         }
+        .confirmationDialog(
+            t("清除全部诊断日志？"),
+            isPresented: $confirmClearLogs,
+            titleVisibility: .visible
+        ) {
+            Button(t("清除日志"), role: .destructive) {
+                Task { await performClearLogs() }
+            }
+            Button(t("取消"), role: .cancel) {}
+        } message: {
+            Text(t("将清空主程序、优选与隧道的历史日志，不影响当前连接与节点缓存。"))
+        }
         .task {
             while !Task.isCancelled {
                 let snapshot = await model.diagnosticsReport()
+                let logsPresent = await model.hasDiagnosticsLogs()
                 guard !Task.isCancelled else { return }
                 report = snapshot
+                hasLogs = logsPresent
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
             }
         }
+        .onDisappear {
+            copyResetTask?.cancel()
+            clearResetTask?.cancel()
+        }
         .preferredColorScheme(model.settings.theme.colorScheme)
+    }
+
+    private func performClearLogs() async {
+        guard !clearing else { return }
+        clearing = true
+        defer { clearing = false }
+        let snapshot = await model.clearDiagnosticsLogs()
+        let remaining = await model.hasDiagnosticsLogs()
+        report = snapshot
+        hasLogs = remaining
+        cleared = true
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        clearResetTask?.cancel()
+        clearResetTask = Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            cleared = false
+        }
     }
 
     private func overviewTile(title: String, value: String, icon: String, tint: Color) -> some View {

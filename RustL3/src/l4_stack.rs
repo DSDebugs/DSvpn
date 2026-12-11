@@ -271,7 +271,19 @@ pub unsafe extern "C" fn dsvpn_l4_connect_tcp(
     let rx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
     let tx_buf = tcp::SocketBuffer::new(vec![0u8; st.tcp_buf_size()]);
     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
-    let local = (IpAddress::Ipv4(Ipv4Address::from_bits(local_ip)), local_port);
+    let local_v4 = Ipv4Address::from_bits(local_ip);
+    if local_ip != 0 {
+        let v4_cidr = IpCidr::new(IpAddress::Ipv4(local_v4), 32);
+        st.iface.update_ip_addrs(|ip_addrs| {
+            if let Some(slot) = ip_addrs.iter_mut().find(|c| matches!(c, IpCidr::Ipv4(_))) {
+                *slot = v4_cidr;
+            } else {
+                let _ = ip_addrs.push(v4_cidr);
+            }
+        });
+        let _ = st.iface.routes_mut().add_default_ipv4_route(local_v4);
+    }
+    let local = (IpAddress::Ipv4(local_v4), local_port);
     let remote = (IpAddress::Ipv4(Ipv4Address::from_bits(remote_ip)), remote_port);
     if sock.connect(st.iface.context(), remote, local).is_err() {
         return 0;
@@ -762,6 +774,75 @@ mod tests {
             dsvpn_l4_set_low_memory(stack, 0);
             assert_eq!((*stack).tcp_buf_size(), TCP_BUF_SIZE);
             dsvpn_l4_free(stack);
+        }
+    }
+
+    #[test]
+    fn test_l4_active_connect_tcp_handshake_and_data() {
+        unsafe {
+            let client = dsvpn_l4_new(1280);
+            let server = dsvpn_l4_new(1280);
+            assert!(!client.is_null() && !server.is_null());
+
+            let client_ip = u32::from_be_bytes([172, 16, 0, 2]);
+            let server_ip = u32::from_be_bytes([1, 1, 1, 1]);
+            let s_flow = dsvpn_l4_open_tcp(server, server_ip, 443);
+            let c_flow = dsvpn_l4_connect_tcp(client, client_ip, 52001, server_ip, 443);
+            assert!(s_flow > 0 && c_flow > 0);
+
+            let mut buf = [0u8; 2048];
+            let mut now_ms: i64 = 1000;
+            for _ in 0..8 {
+                now_ms += 15;
+                dsvpn_l4_poll(client, now_ms);
+                while {
+                    let n = dsvpn_l4_pop_packet(client, buf.as_mut_ptr(), buf.len());
+                    if n > 0 {
+                        assert_eq!(dsvpn_l4_ingest_packet(server, buf.as_ptr(), n as usize), 0);
+                        true
+                    } else {
+                        false
+                    }
+                } {}
+                dsvpn_l4_poll(server, now_ms);
+                while {
+                    let n = dsvpn_l4_pop_packet(server, buf.as_mut_ptr(), buf.len());
+                    if n > 0 {
+                        assert_eq!(dsvpn_l4_ingest_packet(client, buf.as_ptr(), n as usize), 0);
+                        true
+                    } else {
+                        false
+                    }
+                } {}
+                if dsvpn_l4_tcp_state(client, c_flow) == 2 && dsvpn_l4_tcp_state(server, s_flow) == 2 {
+                    break;
+                }
+            }
+            assert_eq!(dsvpn_l4_tcp_state(client, c_flow), 2);
+            assert_eq!(dsvpn_l4_tcp_state(server, s_flow), 2);
+
+            let req = b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\n\r\n";
+            assert_eq!(dsvpn_l4_tcp_send(client, c_flow, req.as_ptr(), req.len()), req.len() as isize);
+
+            now_ms += 15;
+            dsvpn_l4_poll(client, now_ms);
+            while {
+                let n = dsvpn_l4_pop_packet(client, buf.as_mut_ptr(), buf.len());
+                if n > 0 {
+                    dsvpn_l4_ingest_packet(server, buf.as_ptr(), n as usize);
+                    true
+                } else {
+                    false
+                }
+            } {}
+            dsvpn_l4_poll(server, now_ms);
+            let mut rx = [0u8; 256];
+            let got = dsvpn_l4_tcp_recv(server, s_flow, rx.as_mut_ptr(), rx.len());
+            assert_eq!(got, req.len() as isize);
+            assert_eq!(&rx[..got as usize], req);
+
+            dsvpn_l4_free(client);
+            dsvpn_l4_free(server);
         }
     }
 }

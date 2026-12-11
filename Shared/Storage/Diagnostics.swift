@@ -11,6 +11,8 @@ enum Diagnostics {
         CrossProcessFileLock.tryWithLock(at: root.appendingPathComponent(".\(process).log.lock"), body)
     }
 
+    static let defaultProcesses = ["app", "probe", "tunnel"]
+
     static func reset(_ process: String) {
         ioQueue.sync {
             guard let root = try? WARPConfiguration.container() else { return }
@@ -18,6 +20,37 @@ enum Diagnostics {
                 try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log"))
                 try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log.1"))
             }
+        }
+    }
+
+    static func resetAll(_ processes: [String] = defaultProcesses) {
+        ioQueue.sync {
+            guard let root = try? WARPConfiguration.container() else { return }
+            let fm = FileManager.default
+            for process in processes {
+                _ = tryWithFileLock(root: root, process: process) {
+                    try? fm.removeItem(at: root.appendingPathComponent("\(process).log"))
+                    try? fm.removeItem(at: root.appendingPathComponent("\(process).log.1"))
+                }
+            }
+        }
+    }
+
+    static func hasLogs(_ processes: [String] = defaultProcesses) -> Bool {
+        ioQueue.sync {
+            guard let root = try? WARPConfiguration.container() else { return false }
+            let fm = FileManager.default
+            for process in processes {
+                for suffix in ["\(process).log", "\(process).log.1"] {
+                    let url = root.appendingPathComponent(suffix)
+                    if fm.fileExists(atPath: url.path),
+                       let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                       size > 0 {
+                        return true
+                    }
+                }
+            }
+            return false
         }
     }
 
