@@ -375,7 +375,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     // Direct domains over IPv6 DNS: in IPv4-only mode, suppress AAAA (return NODATA)
                     // so domestic clients use IPv4 kernel bypass instead of hitting utun's IPv6 default capture.
                     if finalAction == .direct && effective == .direct {
-                        if !useIPv6FakeIP && qtype == 28 {
+                        if !useIPv6FakeIP && (qtype == 28 || qtype == 65) {
                             if let reply = Self.buildIPv6NoDataResponse(request: packet, l4Offset: dnsL4Offset) { return .localReply(reply, AF_INET6) }
                             return .drop
                         }

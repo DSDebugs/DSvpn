@@ -287,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.79")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.82")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -334,6 +334,20 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertFalse(excluded.contains("223.5.5.5"))
         XCTAssertFalse(excluded.contains("119.29.29.29"))
 
+        // Split mode with FINAL = DIRECT in strict privacy mode still keeps kernel-bypass
+        // for domestic traffic and excludes domestic DNS resolvers.
+        let directCompiled = CompiledPacketFilter.make(finalAction: .direct, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "")
+        let directIdx = try SplitRuleIndex(data: SplitRuleIndex.encode(directCompiled))
+        let strictDirectSettings = try TunnelNetworkSettings.makeNativeL3(
+            endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
+            preferences: strictSplit, policy: .split(directIdx), useL4FakeIP: true
+        )
+        let directIncluded = strictDirectSettings.ipv4Settings?.includedRoutes?.map(\.destinationAddress) ?? []
+        let directExcluded = strictDirectSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
+        XCTAssertTrue(directIncluded.contains("198.18.0.0"))
+        XCTAssertTrue(directExcluded.contains("223.5.5.5"))
+        XCTAssertTrue(directExcluded.contains("119.29.29.29"))
+
         // P1-2: Custom DNS set to 223.5.5.5 must not be excluded by direct DNS bypass routes.
         var customDirectDNS = UserSettings()
         customDirectDNS.routing.mode = .split
@@ -347,6 +361,47 @@ final class HardeningV30Tests: XCTestCase {
         let customExcluded = customDNSSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
         XCTAssertFalse(customExcluded.contains("223.5.5.5"))
         XCTAssertTrue(customExcluded.contains("119.29.29.29"))
+        XCTAssertTrue(customExcluded.contains("223.6.6.6"))
+    }
+
+    func testDomesticFamousDomainsFallbackDirectWithoutIPv6Leak() {
+        let compiled = CompiledPacketFilter.make(finalAction: .direct, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "r1")
+        let index = try! SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
+        let filter = L3PacketFilterRuntime(compiled: index, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
+
+        func makeIPv6DNSQuery(domain: String, qtype: UInt16) -> Data {
+            var dns = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+            for label in domain.split(separator: ".") {
+                dns.append(UInt8(label.utf8.count))
+                dns.append(contentsOf: label.utf8)
+            }
+            dns.append(0x00)
+            dns.append(contentsOf: [UInt8(qtype >> 8), UInt8(qtype & 0xFF), 0x00, 0x01])
+            let udpLen = UInt16(8 + dns.count)
+            var pkt = Data(repeating: 0, count: 40 + Int(udpLen))
+            pkt[0] = 0x60
+            pkt[4] = UInt8(udpLen >> 8); pkt[5] = UInt8(udpLen & 0xFF)
+            pkt[6] = 17; pkt[7] = 64
+            pkt[23] = 2; pkt[39] = 1
+            pkt[40] = 0xD0; pkt[41] = 0x01; pkt[42] = 0x00; pkt[43] = 53
+            pkt[44] = UInt8(udpLen >> 8); pkt[45] = UInt8(udpLen & 0xFF)
+            pkt.replaceSubrange(48..<pkt.count, with: dns)
+            return pkt
+        }
+
+        for domain in ["www.baidu.com", "www.taobao.com", "www.bilibili.com", "v.qq.com", "dl.hdslb.com"] {
+            if case .directDNS(let q, _, _) = filter.evaluateOutbound(makeIPv6DNSQuery(domain: domain, qtype: 1)) {
+                XCTAssertEqual(q, domain)
+            } else {
+                XCTFail("Expected .directDNS for A query on \(domain)")
+            }
+            if case .localReply = filter.evaluateOutbound(makeIPv6DNSQuery(domain: domain, qtype: 28)) {} else {
+                XCTFail("Expected NODATA localReply for AAAA on \(domain)")
+            }
+            if case .localReply = filter.evaluateOutbound(makeIPv6DNSQuery(domain: domain, qtype: 65)) {} else {
+                XCTFail("Expected NODATA localReply for HTTPS/SVCB on \(domain)")
+            }
+        }
     }
 
     func testIPv6ExtensionHeaderDNSBlocked() {

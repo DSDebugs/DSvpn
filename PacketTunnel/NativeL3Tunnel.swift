@@ -141,6 +141,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var nextDirectDNSTxID: UInt16 = 1
     var directDNSCache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var directDNSv6Cache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
+    var directDNSPacketCache: [String: (dnsPayload: Data, expiresAt: TimeInterval)] = [:]
     var proxyDNSCache: [String: (ip: UInt32, expiresAt: TimeInterval)] = [:]
     var inFlightProxyDNS: [UInt16: (qname: String, qtype: UInt16, srcPort: UInt16, sentAt: TimeInterval)] = [:]
     var pendingProxyDNAT: [String: [PendingDNATPacket]] = [:]
@@ -156,6 +157,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var privacyMode: UserSettings.PrivacyProtectionMode = .standard
     var proxyDoHURL: URL? = URL(string: UserSettings.defaultProxyDoHURL)
     var directDoHURL: URL? = URL(string: UserSettings.defaultDirectDoHURL)
+    var directDNSCandidates: [String] = ["223.5.5.5", "119.29.29.29"]
     var directFallbackDNSIP: String = "223.5.5.5"
     var proxyFallbackDNSIPv4: UInt32 = 0x0909_0909
     var dohSession: URLSession?
@@ -199,7 +201,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private static let idleThresholdSeconds: TimeInterval = 3.0
     static let protoV4 = NSNumber(value: AF_INET)
     static let protoV6 = NSNumber(value: AF_INET6)
-    static let maxDirectTCPFlows = 64
+    static let maxDirectTCPFlows = 128
     static let maxDirectUDPFlows = 128
     static let maxDirectUDPInFlightWrites = 128
     static let maxInFlightDirectDoH = 16
@@ -303,16 +305,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
         queue.sync {
             privacyMode = preferences.privacyMode
             let customV4List = Set(preferences.customIPv4DNSServers())
-            if !customV4List.contains("223.5.5.5") {
-                directDoHURL = URL(string: UserSettings.defaultDirectDoHURL)
-                directFallbackDNSIP = "223.5.5.5"
-            } else if !customV4List.contains("119.29.29.29") {
-                directDoHURL = URL(string: "https://119.29.29.29/dns-query")
-                directFallbackDNSIP = "119.29.29.29"
-            } else {
-                directDoHURL = nil
-                directFallbackDNSIP = "119.29.29.29"
-            }
+            let availableDirect = ["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].filter { !customV4List.contains($0) }
+            directDNSCandidates = availableDirect.isEmpty ? ["223.6.6.6", "119.28.28.28"] : Array(availableDirect.prefix(2))
+            directFallbackDNSIP = directDNSCandidates[0]
+            directDoHURL = nil
             let customV4 = Self.parseIPv4(preferences.customIPv4DNSServers().first)
             if preferences.privacyMode == .off {
                 proxyDoHURL = nil
@@ -482,6 +478,14 @@ final class NativeL3Tunnel: @unchecked Sendable {
             self.lastPacketActivityUptime = ProcessInfo.processInfo.systemUptime
             if self.powerState != .active {
                 self.setPowerStateLocked(.active)
+            }
+            if reason == "interfaceSwitch" || reason == "pathRecovered" {
+                self.resetDirectDNSSessionLocked(releaseCapacity: false)
+                for (_, s) in self.directUDPSessions {
+                    self.cancelUDPSession(s)
+                }
+                self.directUDPSessions.removeAll(keepingCapacity: true)
+                self.directUDPMeta.removeAll(keepingCapacity: true)
             }
             self.reconnectUDPLocked(reason: reason)
         }
@@ -867,12 +871,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                 localProtocols.append(af == AF_INET6 ? Self.protoV6 : Self.protoV4)
                                 continue
                             case .directDNS(let qname, let origPacket, let ihl):
-                                if self.privacyMode == .strict {
-                                    wirePacket = origPacket
-                                } else {
-                                    self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
-                                    continue
-                                }
+                                self.forwardDirectDNSLocked(qname: qname, packet: origPacket, ihl: ihl)
+                                continue
                             case .directUDP(let host, let targetIP, let targetPort, let origPacket, let ihl):
                                 if host == nil, filter.useFakeIP, (targetPort == 443 || targetPort == 8443),
                                    case .steerProxy(let sniffedHost, let dstIP) = self.evaluateSNISniffLocked(packet: origPacket, filter: filter) {

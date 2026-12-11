@@ -126,6 +126,7 @@ jobs:
             build 2>&1 | tee build/logs/xcodebuild-packettunnel.log || true
 
       - name: Package Unsigned IPA
+        id: package_ipa
         if: >-
           steps.rust_tests.outcome == 'success' &&
           steps.rust_build.outcome == 'success' &&
@@ -137,10 +138,15 @@ jobs:
           set -o pipefail
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DSVPN.app"
           test -d "$APP_PATH"
+          APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist")
+          APP_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_PATH/Info.plist")
+          IPA_NAME="DSVPN-v${APP_VERSION}-b${APP_BUILD}-unsigned.ipa"
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
-          (cd build && zip -qry DSVPN-unsigned.ipa Payload)
-          ls -lh build/DSVPN-unsigned.ipa
+          (cd build && zip -qry "$IPA_NAME" Payload)
+          ls -lh "build/$IPA_NAME"
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=DSVPN-v${APP_VERSION}-b${APP_BUILD}-unsigned-ipa" >> "$GITHUB_OUTPUT"
 
       - name: Upload Unsigned IPA Artifact
         if: >-
@@ -151,8 +157,8 @@ jobs:
           steps.release_build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: DSVPN-unsigned-ipa
-          path: build/DSVPN-unsigned.ipa
+          name: ${{ steps.package_ipa.outputs.artifact_name }}
+          path: build/${{ steps.package_ipa.outputs.ipa_name }}
           if-no-files-found: error
 
       - name: Collect Build Error Summary

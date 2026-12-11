@@ -116,6 +116,12 @@ extension VPNModel {
 
     func hotSwitch(to endpoint: WARPEndpoint, automatic: Bool, measurementCache: NodeCache? = nil,
         routing: TunnelSwitchRequest.RoutingUpdate? = nil) async throws -> ActiveTunnelState {
+        while hotSwitchInFlight {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        hotSwitchInFlight = true
+        defer { hotSwitchInFlight = false }
         guard systemConnected, let session = manager?.connection as? NETunnelProviderSession,
               let current = runtimeState else { throw WARPError.message("当前隧道不支持热切换，请重新连接一次。") }
         let request = TunnelSwitchRequest(id: UUID(), sessionID: current.sessionID, expectedRevision: current.revision,
@@ -423,7 +429,11 @@ extension VPNModel {
             Diagnostics.record("VPN status=\(statusLabel)", process: "app")
             if [.invalid, .disconnected].contains(status) {
                 trace = ""
-                if foreground && !switching && !scanning && !disconnectingForOptimization && connectionTask == nil && !authorizingVPN && errorMessage == nil { startPreparation(allowOptimization: settings.autoConnectAfterOptimization) }
+                let wasUserDisconnect = userInitiatedDisconnect
+                userInitiatedDisconnect = false
+                if foreground && !switching && !scanning && !disconnectingForOptimization && connectionTask == nil && !authorizingVPN && errorMessage == nil {
+                    startPreparation(allowOptimization: !wasUserDisconnect && settings.autoConnectAfterOptimization)
+                }
             }
         }
         verifyRestoredTunnel()
@@ -438,6 +448,7 @@ extension VPNModel {
 
 
     func connect() async {
+        userInitiatedDisconnect = false
         settingsDebounceTask?.cancel()
         settingsDebounceTask = nil
         secondaryProtocolTask?.cancel()
@@ -512,8 +523,10 @@ extension VPNModel {
                 "family": preferences.addressFamily.rawValue, "settings": encodedSettings, "endpoint": encodedEndpoint,
                 "sessionID": UUID().uuidString, "automatic": automatic, "appGroup": AppIdentity.effectiveAppGroup]
             config.disconnectOnSleep = false
-            config.includeAllNetworks = preferences.privacyMode == .strict
-            config.excludeLocalNetworks = preferences.privacyMode != .strict
+            let strictLockdown = preferences.privacyMode == .strict
+                && (preferences.routing.mode == .global || splitRuleConfig.finalAction != .direct)
+            config.includeAllNetworks = strictLockdown
+            config.excludeLocalNetworks = !strictLockdown
             target.protocolConfiguration = config
             target.localizedDescription = AppIdentity.vpnDisplayDescription
             target.isEnabled = true
@@ -541,6 +554,7 @@ extension VPNModel {
     }
 
     func disconnect() {
+        userInitiatedDisconnect = true
         userInitiatedConnectPending = false
         pendingAutoConnect = nil; measurementTask?.cancel(); connectionTask?.cancel()
         invalidateVerification(); stopUnverifiedConnection()

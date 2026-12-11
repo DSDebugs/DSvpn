@@ -89,7 +89,7 @@ enum TunnelNetworkSettings {
                 // capture ONLY FakeIP (198.18.0.0/15), DNS resolvers, and explicit proxy/reject CIDRs so 100%
                 // of domestic traffic flows natively through iOS Wi-Fi/5G without touching utun or PacketTunnel.
                 var appliedKernelBypass = false
-                if index.finalAction == .direct, preferences.privacyMode != .strict, !effectiveDoNotSetDNS {
+                if index.finalAction == .direct, !effectiveDoNotSetDNS {
                     let fakeIPv4PoolCIDR = IPv4CIDR(network: 0xC612_0000, prefix: 15) // 198.18.0.0/15
                     var includeCIDRs = Set<IPv4CIDR>([fakeIPv4PoolCIDR])
                     includeCIDRs.formUnion(dnsV4)
@@ -106,10 +106,10 @@ enum TunnelNetworkSettings {
                         }
                         if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
                             v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
-                            let directDNSExclusions: [NEIPv4Route] = (preferences.privacyMode == .strict ? [] : ["223.5.5.5", "119.29.29.29"]).compactMap { ip in
+                            let directDNSExclusions: [NEIPv4Route] = Array(["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].compactMap { ip -> NEIPv4Route? in
                                 guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
                                 return cidr.neIPv4Route
-                            }
+                            }.prefix(2))
                             v4.excludedRoutes = directDNSExclusions + endpointExclusions
                             v6Includes = v6BypassIncludes
                             if addV6LocalExcludes {
@@ -138,10 +138,10 @@ enum TunnelNetworkSettings {
                     }
                     var exclusions = preferences.privacyMode == .strict ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")] : CNExcludedRoutes.lanRoutes()
                     if preferences.privacyMode != .strict {
-                        let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29"].compactMap { ip in
+                        let directDNSExclusions: [NEIPv4Route] = Array(["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].compactMap { ip -> NEIPv4Route? in
                             guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
                             return cidr.neIPv4Route
-                        }
+                        }.prefix(2))
                         exclusions.append(contentsOf: directDNSExclusions)
                     }
                     exclusions.append(contentsOf: endpointExclusions)

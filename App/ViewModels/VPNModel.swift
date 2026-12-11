@@ -153,6 +153,12 @@ final class VPNModel {
     @ObservationIgnored var settingsDebounceTask: Task<Void, Never>?
     @ObservationIgnored var routingSyncDebounceTask: Task<Void, Never>?
     @ObservationIgnored var splitLogsIPCUnavailable = false
+    @ObservationIgnored var userInitiatedDisconnect = false
+    @ObservationIgnored var hotSwitchInFlight = false
+    var isIncludeAllNetworksActive: Bool {
+        effectiveSettings.privacyMode == .strict
+            && (effectiveSettings.routing.mode == .global || splitRuleConfig.finalAction != .direct)
+    }
     @ObservationIgnored let offlineSettingsRoot: URL? = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--test-offline-ui") {

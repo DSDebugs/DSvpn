@@ -291,7 +291,7 @@ extension VPNModel {
         catch { fail(error); return }
         // A valid cache is already ready. Never publish .initial just to rediscover it asynchronously:
         // foregrounding and normal disconnects would briefly animate the green bar back to zero.
-        if !force, pending == nil || !allowOptimization {
+        if !force {
             do {
                 if let account = try accounts.load(kind), let saved = try caches.load(for: configuration),
                    saved.isValid(for: account, now: Date(), family: family, settings: configuration) {
@@ -300,12 +300,16 @@ extension VPNModel {
                     scanning = false; resumablePreparation = false
                     progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: "节点缓存有效")
                     message = "节点缓存有效"
-                    if allowOptimization { try checkpoints.remove(for: configuration) }
+                    try? checkpoints.remove(for: configuration)
                     return
                 }
             } catch { fail(error); return }
         }
         guard allowOptimization else { return }
+        if connected && isIncludeAllNetworksActive {
+            message = "全局强力锁网模式下请先断开 VPN 再重新优选"
+            return
+        }
         if (force && !connected) || cache?.kind != kind || cache?.addressFamily != family {
             if !connected { cache = nil; results = [:]; endpoints = [] }
         }
@@ -337,9 +341,10 @@ extension VPNModel {
                 try? await mgr.saveToPreferences()
             }
             do {
+                let activeCheckpoints: OptimizationCheckpointStore? = connected ? nil : checkpoints
                 let preparation = NodePreparation(accounts: accounts, caches: caches,
-                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: checkpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
-                    family: family, settings: configuration, checkpoints: checkpoints)
+                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: activeCheckpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
+                    family: family, settings: configuration, checkpoints: activeCheckpoints)
                 let ready = try await preparation.prepare(kind: kind, force: force) { [weak self] update in
                     await self?.receive(update, ticket: ticket, kind: kind)
                 }
@@ -428,9 +433,7 @@ extension VPNModel {
             protocolsToPrepare = dualOrder
         } else {
             protocolsToPrepare = dualOrder.filter { kind in
-                let config = configuration.forProtocol(kind).connectionSettings
-                let hasPending = (try? pendingCheckpoint(kind: kind, settings: config)) != nil
-                return hasPending || !hasValidCache(for: kind, family: family, settings: configuration)
+                !hasValidCache(for: kind, family: family, settings: configuration)
             }
         }
 
@@ -462,6 +465,10 @@ extension VPNModel {
         }
 
         guard allowOptimization else { return }
+        if connected && isIncludeAllNetworksActive {
+            message = "全局强力锁网模式下请先断开 VPN 再重新优选"
+            return
+        }
 
         // If one protocol already has a valid cache (single-sided supplement), load it immediately
         // so the user keeps ready nodes and can connect without waiting for the second protocol.
@@ -529,14 +536,15 @@ extension VPNModel {
                 if Task.isCancelled || generation != ticket { cancelledOrBudget = true; break }
                 let stepConfig = configuration.forProtocol(stepKind).connectionSettings
                 do {
+                    let activeCheckpoints: OptimizationCheckpointStore? = connected ? nil : checkpoints
                     let preparation = NodePreparation(
                         accounts: accounts,
                         caches: caches,
                         registration: WARPRegistration(),
-                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: checkpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
+                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: activeCheckpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
                         family: family,
                         settings: stepConfig,
-                        checkpoints: checkpoints
+                        checkpoints: activeCheckpoints
                     )
                     let ready = try await preparation.prepare(kind: stepKind, force: force) { [weak self] update in
                         await self?.receiveDualUpdate(update, ticket: ticket, kind: stepKind, stepIndex: idx, totalSteps: protocolsToPrepare.count)

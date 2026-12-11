@@ -18,7 +18,7 @@ extension VPNModel {
     }
 
     func resumeRoutingSync() {
-        guard routingSyncPending, routingSyncTask == nil, connected, !switching, !measuring else { return }
+        guard routingSyncPending, routingSyncTask == nil, connected, !switching, !measuring, !hotSwitchInFlight else { return }
         routingSyncPending = false
         routingSyncTask = Task { [self] in
             defer { routingSyncTask = nil; resumeRoutingSync() }

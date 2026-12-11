@@ -45,6 +45,7 @@ extension NativeL3Tunnel {
                         restored[0] = UInt8((pending.clientTxID >> 8) & 0xFF)
                         restored[1] = UInt8(pending.clientTxID & 0xFF)
                         self.cacheDirectDNSAnswersLocked(qname: pending.qname, dnsPayload: restored, now: now)
+                        self.cacheDirectDNSPacketLocked(qname: pending.qname, dnsPayload: restored, now: now)
                         let isIPv6Req = !pending.request.isEmpty && (pending.request[0] >> 4) == 6
                         let wrapped = isIPv6Req
                             ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: pending.request, l4Offset: pending.ihl, dnsPayload: restored)
@@ -81,9 +82,26 @@ extension NativeL3Tunnel {
     }
 
     func forwardDirectDNSLocked(qname: String, packet: Data, ihl: Int) {
-        guard privacyMode != .strict else { return }
-        // Use direct domestic UDP DNS (223.5.5.5 / 119.29.29.29) directly in standard/off mode
-        // to avoid URLSession DoH 2-connection head-of-line blocking on multi-domain domestic pages.
+        let dnsOffset = ihl + 8
+        if packet.count >= dnsOffset + 12, let provider,
+           let qtype = Self.extractDirectDNSQuestionType(dnsPayload: packet, offset: dnsOffset) {
+            let cacheKey = "\(qtype):\(qname.lowercased())"
+            let now = ProcessInfo.processInfo.systemUptime
+            if let hit = directDNSPacketCache[cacheKey], hit.expiresAt > now, hit.dnsPayload.count >= 12 {
+                var replyPayload = hit.dnsPayload
+                replyPayload[0] = packet[dnsOffset]
+                replyPayload[1] = packet[dnsOffset + 1]
+                let isIPv6Req = !packet.isEmpty && (packet[0] >> 4) == 6
+                let wrapped = isIPv6Req
+                    ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: packet, l4Offset: ihl, dnsPayload: replyPayload)
+                    : L3PacketFilterRuntime.wrapIPv4DNSResponse(request: packet, ihl: ihl, dnsPayload: replyPayload)
+                if let reply = wrapped {
+                    filterLock.withLock { $0 }?.recordDirectDNSAnswer(qname: qname, dnsPayload: replyPayload)
+                    provider.packetFlow.writePackets([reply], withProtocols: [isIPv6Req ? Self.protoV6 : Self.protoV4])
+                    return
+                }
+            }
+        }
         forwardDirectDNSUDPLocked(qname: qname, packet: packet, ihl: ihl, retried: false)
     }
 
@@ -124,7 +142,7 @@ extension NativeL3Tunnel {
             dohSession = nil
             lastDoHActivityUptime = 0
         }
-        let expiredKeys = pendingDirectDNS.compactMap { (k, v) in (now - v.sentAt >= 1.2) ? k : nil }
+        let expiredKeys = pendingDirectDNS.compactMap { (k, v) in (now - v.sentAt >= 0.6) ? k : nil }
         guard !expiredKeys.isEmpty else { return }
         var retryItems: [(qname: String, request: Data, ihl: Int)] = []
         for k in expiredKeys {
@@ -133,10 +151,12 @@ extension NativeL3Tunnel {
                 retryItems.append((item.qname, item.request, item.ihl))
             }
         }
-        // Fail over between domestic DNS resolvers (223.5.5.5 <-> 119.29.29.29) instead of leaking
-        // domestic queries into overseas WireGuard 1.1.1.1 (which returns unreachable overseas CDN IPs).
+        // Fail over across non-conflicting domestic DNS resolvers on 600ms timeout or .waiting stall.
         if !retryItems.isEmpty {
-            directFallbackDNSIP = (directFallbackDNSIP == "223.5.5.5") ? "119.29.29.29" : "223.5.5.5"
+            if !directDNSCandidates.isEmpty {
+                let idx = directDNSCandidates.firstIndex(of: directFallbackDNSIP) ?? 0
+                directFallbackDNSIP = directDNSCandidates[(idx + 1) % directDNSCandidates.count]
+            }
             if let dns = directDNSSession {
                 dns.setReadHandler({ _, _ in }, maxDatagrams: 0)
                 dns.cancel()
@@ -870,8 +890,46 @@ extension NativeL3Tunnel {
             if let v4 = directDNSCache[host], v4.expiresAt > now { return v4.ip }
             if let v4 = directDNSCache[host], v4.expiresAt + staleHorizon > now { return v4.ip }
         }
-        // In strict privacy mode, never fall back to raw hostname (prevents ISP plaintext DNS).
-        return privacyMode == .strict ? nil : host
+        return host
+    }
+
+    private static func extractDirectDNSQuestionType(dnsPayload: Data, offset: Int) -> UInt16? {
+        guard dnsPayload.count >= offset + 12 else { return nil }
+        var idx = offset + 12
+        var jumps = 0
+        while idx < dnsPayload.count && jumps < 64 {
+            let len = Int(dnsPayload[idx])
+            if len == 0 {
+                idx += 1
+                break
+            }
+            if (len & 0xC0) == 0xC0 {
+                idx += 2
+                break
+            }
+            idx += 1 + len
+            jumps += 1
+        }
+        guard idx + 4 <= dnsPayload.count else { return nil }
+        return (UInt16(dnsPayload[idx]) << 8) | UInt16(dnsPayload[idx + 1])
+    }
+
+    private func cacheDirectDNSPacketLocked(qname: String, dnsPayload: Data, now: TimeInterval) {
+        guard dnsPayload.count >= 12, (dnsPayload[3] & 0x0F) == 0,
+              let qtype = Self.extractDirectDNSQuestionType(dnsPayload: dnsPayload, offset: 0) else { return }
+        let anCount = (UInt16(dnsPayload[6]) << 8) | UInt16(dnsPayload[7])
+        guard anCount > 0 else { return }
+        if directDNSPacketCache.count >= 256 {
+            directDNSPacketCache = directDNSPacketCache.filter { $0.value.expiresAt > now }
+            if directDNSPacketCache.count >= 256 {
+                let dropCount = max(1, directDNSPacketCache.count / 4)
+                for key in directDNSPacketCache.sorted(by: { $0.value.expiresAt < $1.value.expiresAt }).prefix(dropCount).map(\.key) {
+                    directDNSPacketCache.removeValue(forKey: key)
+                }
+            }
+        }
+        let key = "\(qtype):\(qname.lowercased())"
+        directDNSPacketCache[key] = (dnsPayload: dnsPayload, expiresAt: now + 60)
     }
 
     func evictDirectDNSCacheIfNeededLocked(now: TimeInterval) {
