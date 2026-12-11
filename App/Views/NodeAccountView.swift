@@ -850,7 +850,7 @@ private struct CustomDNSEditorSheet: View {
         var text: String
     }
 
-    let language: UserSettings.AppLanguage
+    let language: AppLanguage
     let existingEntry: UserSettings.CustomDNSEntry?
     let onSave: (UserSettings.CustomDNSEntry) -> Void
 
@@ -864,7 +864,7 @@ private struct CustomDNSEditorSheet: View {
     private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: language) }
 
-    init(language: UserSettings.AppLanguage, existingEntry: UserSettings.CustomDNSEntry?, onSave: @escaping (UserSettings.CustomDNSEntry) -> Void) {
+    init(language: AppLanguage, existingEntry: UserSettings.CustomDNSEntry?, onSave: @escaping (UserSettings.CustomDNSEntry) -> Void) {
         self.language = language
         self.existingEntry = existingEntry
         self.onSave = onSave

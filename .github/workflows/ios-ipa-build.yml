@@ -32,23 +32,28 @@ jobs:
 
       - name: Run Rust Core Unit Tests
         id: rust_tests
+        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
           mkdir -p build/logs
-          cargo test --manifest-path RustL3/Cargo.toml -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
+          cargo test --manifest-path RustL3/Cargo.toml --no-fail-fast -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
 
       - name: Build Native Rust L3/L4 Core (Device & Simulator)
         id: rust_build
+        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
           mkdir -p build/logs
-          bash Scripts/build_rust_l3.sh aarch64-apple-ios 2>&1 | tee build/logs/rust-l3-device.log
-          bash Scripts/build_rust_l3.sh aarch64-apple-ios-sim 2>&1 | tee build/logs/rust-l3-sim.log
+          RC=0
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios 2>&1 | tee build/logs/rust-l3-device.log || RC=1
+          bash Scripts/build_rust_l3.sh aarch64-apple-ios-sim 2>&1 | tee build/logs/rust-l3-sim.log || RC=1
+          exit $RC
 
       - name: Generate Xcode Project
         id: bootstrap
+        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
@@ -57,6 +62,8 @@ jobs:
 
       - name: Run Unit Tests (iOS Simulator)
         id: unit_tests
+        if: steps.bootstrap.outcome == 'success'
+        continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
@@ -78,8 +85,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             test 2>&1 | tee build/logs/xcodebuild-test.log
 
-      - name: Build Unsigned Release App
+      - name: Build Unsigned Release App (Device)
         id: release_build
+        if: steps.bootstrap.outcome == 'success'
         continue-on-error: true
         shell: bash
         run: |
@@ -97,8 +105,34 @@ jobs:
             DEVELOPMENT_TEAM="" \
             build 2>&1 | tee build/logs/xcodebuild.log
 
+      - name: Collect Independent Target Diagnostics On Failure
+        id: extra_diag
+        if: steps.bootstrap.outcome == 'success' && (steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success')
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          # Compile PacketTunnel independently so its diagnostics are never masked by an App target failure.
+          xcodebuild \
+            -project DSVPN.xcodeproj \
+            -target PacketTunnel \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build/logs/xcodebuild-packettunnel.log || true
+
       - name: Package Unsigned IPA
-        if: steps.unit_tests.outcome == 'success' && steps.release_build.outcome == 'success'
+        if: >-
+          steps.rust_tests.outcome == 'success' &&
+          steps.rust_build.outcome == 'success' &&
+          steps.bootstrap.outcome == 'success' &&
+          steps.unit_tests.outcome == 'success' &&
+          steps.release_build.outcome == 'success'
         shell: bash
         run: |
           set -o pipefail
@@ -110,7 +144,12 @@ jobs:
           ls -lh build/DSVPN-unsigned.ipa
 
       - name: Upload Unsigned IPA Artifact
-        if: steps.unit_tests.outcome == 'success' && steps.release_build.outcome == 'success'
+        if: >-
+          steps.rust_tests.outcome == 'success' &&
+          steps.rust_build.outcome == 'success' &&
+          steps.bootstrap.outcome == 'success' &&
+          steps.unit_tests.outcome == 'success' &&
+          steps.release_build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: DSVPN-unsigned-ipa
@@ -118,29 +157,74 @@ jobs:
           if-no-files-found: error
 
       - name: Collect Build Error Summary
-        if: failure() || steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success'
+        if: >-
+          always() && (
+            steps.rust_tests.outcome != 'success' ||
+            steps.rust_build.outcome != 'success' ||
+            steps.bootstrap.outcome != 'success' ||
+            steps.unit_tests.outcome != 'success' ||
+            steps.release_build.outcome != 'success'
+          )
         shell: bash
         run: |
           mkdir -p build/logs
           {
-            echo "=== DSVPN Build Error Summary ==="
+            echo "=== DSVPN Full Build & Test Error Summary ==="
             echo "Commit: ${{ github.sha }}"
             echo "Ref: ${{ github.ref }}"
             echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Rust Tests Outcome: ${{ steps.rust_tests.outcome }}"
+            echo "Rust Build Outcome: ${{ steps.rust_build.outcome }}"
+            echo "Bootstrap Outcome: ${{ steps.bootstrap.outcome }}"
             echo "Unit Tests Outcome: ${{ steps.unit_tests.outcome }}"
             echo "Release Build Outcome: ${{ steps.release_build.outcome }}"
             echo ""
-            for lf in build/logs/xcodebuild-test.log build/logs/xcodebuild.log build/logs/bootstrap.log build/logs/rust-l3-test.log build/logs/rust-l3-device.log build/logs/rust-l3-sim.log; do
+            for lf in \
+              build/logs/rust-l3-test.log \
+              build/logs/rust-l3-device.log \
+              build/logs/rust-l3-sim.log \
+              build/logs/bootstrap.log \
+              build/logs/xcodebuild-test.log \
+              build/logs/xcodebuild.log \
+              build/logs/xcodebuild-packettunnel.log; do
               if [ -f "$lf" ]; then
                 echo "=== $lf (All Errors & Failed Tests) ==="
-                grep -n -E "error:|fatal error:|ld: |Undefined symbol|Test Case .* failed|failed -|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*" "$lf" | awk '!seen[$0]++' || tail -n 60 "$lf"
+                if grep -q -E "error:|error\[E|fatal error:|panicked at|ld: |Undefined symbol|Test Case .* failed|failed -|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*" "$lf"; then
+                  grep -n -C 2 -E "error:|error\[E|fatal error:|panicked at|ld: |Undefined symbol|Test Case .* failed|failed -|\*\* BUILD FAILED \*\*|\*\* TEST FAILED \*\*" "$lf" | head -n 400
+                else
+                  echo "(no errors detected)"
+                fi
                 echo ""
               fi
             done
           } > build/logs/error-summary.txt
 
+          # Also publish directly to the GitHub Actions job summary page for one-glance triage.
+          {
+            echo "## DSVPN Build & Test Error Summary"
+            echo ""
+            echo "| Stage | Outcome |"
+            echo "| :--- | :--- |"
+            echo "| Rust Tests | \`${{ steps.rust_tests.outcome }}\` |"
+            echo "| Rust Build | \`${{ steps.rust_build.outcome }}\` |"
+            echo "| XcodeGen Bootstrap | \`${{ steps.bootstrap.outcome }}\` |"
+            echo "| iOS Simulator Unit Tests | \`${{ steps.unit_tests.outcome }}\` |"
+            echo "| Release Device Build | \`${{ steps.release_build.outcome }}\` |"
+            echo ""
+            echo '```text'
+            head -n 300 build/logs/error-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Build Error Logs Artifact
-        if: failure() || steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success'
+        if: >-
+          always() && (
+            steps.rust_tests.outcome != 'success' ||
+            steps.rust_build.outcome != 'success' ||
+            steps.bootstrap.outcome != 'success' ||
+            steps.unit_tests.outcome != 'success' ||
+            steps.release_build.outcome != 'success'
+          )
         uses: actions/upload-artifact@v4
         with:
           name: DSVPN-build-error-logs
@@ -148,8 +232,15 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      - name: Fail Job If Tests or Release Build Failed
-        if: steps.unit_tests.outcome != 'success' || steps.release_build.outcome != 'success'
+      - name: Fail Job If Any Stage Failed
+        if: >-
+          always() && (
+            steps.rust_tests.outcome != 'success' ||
+            steps.rust_build.outcome != 'success' ||
+            steps.bootstrap.outcome != 'success' ||
+            steps.unit_tests.outcome != 'success' ||
+            steps.release_build.outcome != 'success'
+          )
         run: |
-          echo "Unit tests: ${{ steps.unit_tests.outcome }}, Release build: ${{ steps.release_build.outcome }}" >&2
+          echo "Build failed — Rust tests: ${{ steps.rust_tests.outcome }}, Rust build: ${{ steps.rust_build.outcome }}, Bootstrap: ${{ steps.bootstrap.outcome }}, Unit tests: ${{ steps.unit_tests.outcome }}, Release build: ${{ steps.release_build.outcome }}" >&2
           exit 1
