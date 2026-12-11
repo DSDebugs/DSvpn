@@ -236,7 +236,6 @@ extension NativeL3Tunnel {
             if startInTunnelDoTQueryLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing) {
                 return nil
             }
-            if privacyMode == .strict { return nil }
         }
         enqueueInTunnelProxyDNSLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing)
         return nil

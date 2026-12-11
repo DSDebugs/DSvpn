@@ -137,7 +137,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var directTCPTuples: [String: UInt64] = [:]
     var l4Scratch: [UInt8] = []
     var directDNSSession: NWUDPSession?
-    var pendingDirectDNS: [UInt16: (clientTxID: UInt16, request: Data, ihl: Int, qname: String, sentAt: TimeInterval)] = [:]
+    var pendingDirectDNS: [UInt16: (clientTxID: UInt16, request: Data, ihl: Int, qname: String, sentAt: TimeInterval, retried: Bool)] = [:]
     var nextDirectDNSTxID: UInt16 = 1
     var directDNSCache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var directDNSv6Cache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
@@ -767,6 +767,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     self.flushExpiredSNIReassemblyLocked()
                 }
                 self.checkLowMemoryRecoveryLocked()
+                if let session = self.inTunnelDoTSession, !session.tlsReady,
+                   ProcessInfo.processInfo.systemUptime - session.lastActivityAt >= 1.8 {
+                    self.teardownPersistentDoTSessionLocked(fallbackPending: true)
+                }
                 if let handle = self.handle, let udp = self.udpSession, self.inTunnelStack != nil {
                     var toNet: [Data] = []
                     self.pumpInTunnelStackLocked(handle: handle, outgoing: &toNet)

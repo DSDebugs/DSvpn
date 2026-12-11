@@ -398,9 +398,9 @@ extension NativeL3Tunnel {
         guard fallbackPending, let handle, let udp = udpSession else { return }
         var toNet: [Data] = []
         for q in orphaned {
-            if privacyMode != .strict, q.qtype == 1, pendingProxyDNAT[q.qname] != nil {
+            if q.qtype == 1, pendingProxyDNAT[q.qname] != nil {
                 enqueueInTunnelProxyDNSLocked(qname: q.qname, qtype: 1, handle: handle, outgoing: &toNet)
-            } else if privacyMode != .strict, q.qtype == 28, pendingProxyDNATv6[q.qname] != nil {
+            } else if q.qtype == 28, pendingProxyDNATv6[q.qname] != nil {
                 enqueueInTunnelProxyDNSLocked(qname: q.qname, qtype: 28, handle: handle, outgoing: &toNet)
             } else if q.qtype == 1 {
                 if let dropped = pendingProxyDNAT.removeValue(forKey: q.qname) {

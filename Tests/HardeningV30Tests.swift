@@ -287,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.78")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.79")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -330,6 +330,7 @@ final class HardeningV30Tests: XCTestCase {
             preferences: strictSplit, policy: .split(idx), useL4FakeIP: true
         )
         let excluded = strictSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
+        XCTAssertTrue(excluded.contains("127.0.0.0"))
         XCTAssertFalse(excluded.contains("223.5.5.5"))
         XCTAssertFalse(excluded.contains("119.29.29.29"))
 

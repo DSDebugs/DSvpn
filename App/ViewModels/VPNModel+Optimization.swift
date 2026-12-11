@@ -331,6 +331,11 @@ extension VPNModel {
             await previous?.value
             guard generation == ticket else { return }
             if Task.isCancelled { scanning = false; return }
+            if !connected, let mgr = manager, mgr.isOnDemandEnabled {
+                mgr.isOnDemandEnabled = false
+                mgr.onDemandRules = nil
+                try? await mgr.saveToPreferences()
+            }
             do {
                 let preparation = NodePreparation(accounts: accounts, caches: caches,
                     registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: checkpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
@@ -509,6 +514,11 @@ extension VPNModel {
             await previous?.value
             guard generation == ticket else { return }
             if Task.isCancelled { scanning = false; return }
+            if !connected, let mgr = manager, mgr.isOnDemandEnabled {
+                mgr.isOnDemandEnabled = false
+                mgr.onDemandRules = nil
+                try? await mgr.saveToPreferences()
+            }
 
             var failedProtocols: [WARPProtocol] = []
             var lastError: Error?

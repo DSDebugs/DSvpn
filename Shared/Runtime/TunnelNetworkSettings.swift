@@ -67,7 +67,7 @@ enum TunnelNetworkSettings {
                 v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
                               NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
             }
-            var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
+            var exclusions = preferences.privacyMode == .strict ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")] : CNExcludedRoutes.lanRoutes()
             var hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }
                 + (effectiveDoNotSetDNS ? systemDNS : [])
             if preferences.privacyMode == .off {
@@ -100,12 +100,9 @@ enum TunnelNetworkSettings {
                         var v6BypassIncludes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map {
                             NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
                         }
-                        var addV6LocalExcludes = false
+                        let addV6LocalExcludes = false
                         if preferences.addressFamily == .ipv6 {
                             v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
-                        } else {
-                            v6BypassIncludes.append(NEIPv6Route.default())
-                            addV6LocalExcludes = true
                         }
                         if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
                             v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
@@ -139,7 +136,7 @@ enum TunnelNetworkSettings {
                         v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
                                       NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
                     }
-                    var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
+                    var exclusions = preferences.privacyMode == .strict ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")] : CNExcludedRoutes.lanRoutes()
                     if preferences.privacyMode != .strict {
                         let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29"].compactMap { ip in
                             guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }

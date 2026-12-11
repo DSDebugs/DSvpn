@@ -225,6 +225,7 @@ extension VPNModel {
             userInitiatedConnectPending = false
             connectSuccessFeedbackCount &+= 1
         }
+        splitLogsIPCUnavailable = false
         verifiedRuntime = runtimeState
         connectionLocation = trace.location
         if let loc = trace.location { nodeLocations[selected.id] = loc }
@@ -422,7 +423,7 @@ extension VPNModel {
             Diagnostics.record("VPN status=\(statusLabel)", process: "app")
             if [.invalid, .disconnected].contains(status) {
                 trace = ""
-                if foreground && !switching && connectionTask == nil && !authorizingVPN { startPreparation(allowOptimization: settings.autoConnectAfterOptimization) }
+                if foreground && !switching && !scanning && !disconnectingForOptimization && connectionTask == nil && !authorizingVPN && errorMessage == nil { startPreparation(allowOptimization: settings.autoConnectAfterOptimization) }
             }
         }
         verifyRestoredTunnel()

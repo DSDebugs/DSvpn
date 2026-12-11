@@ -151,6 +151,8 @@ final class VPNModel {
     @ObservationIgnored private var observer: NSObjectProtocol?
     @ObservationIgnored var diagnosticsReportTask: Task<String, Never>?
     @ObservationIgnored var settingsDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var routingSyncDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var splitLogsIPCUnavailable = false
     @ObservationIgnored let offlineSettingsRoot: URL? = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--test-offline-ui") {

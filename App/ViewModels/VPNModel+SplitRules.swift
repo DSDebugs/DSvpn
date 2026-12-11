@@ -8,7 +8,13 @@ import UIKit
 extension VPNModel {
     func scheduleRoutingSync() {
         routingSyncPending = true
-        resumeRoutingSync()
+        routingSyncDebounceTask?.cancel()
+        routingSyncDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.routingSyncDebounceTask = nil
+            self.resumeRoutingSync()
+        }
     }
 
     func resumeRoutingSync() {
@@ -44,15 +50,20 @@ extension VPNModel {
     // MARK: - Split Rule Subscriptions & FINAL Policy
 
     func fetchSplitRuleLogs() async -> SplitRuleLogSnapshot? {
-        SplitRuleLogStore.shared.touchViewerHeartbeat()
-        if let session = manager?.connection as? NETunnelProviderSession, session.status == .connected,
-           let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 1.5, using: {
-               try session.sendProviderMessage($0, responseHandler: $1)
-           }),
-           let decoded = try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data) {
-            return decoded
+        Task.detached(priority: .utility) { SplitRuleLogStore.shared.touchViewerHeartbeat() }
+        if !splitLogsIPCUnavailable,
+           let session = manager?.connection as? NETunnelProviderSession, session.status == .connected {
+            if let data = try? await ProviderMessageClient.send(Data("split_logs".utf8), timeout: 0.6, using: {
+                try session.sendProviderMessage($0, responseHandler: $1)
+            }),
+               let decoded = try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data) {
+                return decoded
+            }
+            splitLogsIPCUnavailable = true
         }
-        return SplitRuleLogStore.shared.loadSnapshot()
+        return await Task.detached(priority: .userInitiated) {
+            SplitRuleLogStore.shared.loadSnapshot()
+        }.value
     }
 
     func clearSplitRuleLogs() async {

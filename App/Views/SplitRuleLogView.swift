@@ -179,14 +179,17 @@ struct SplitRuleLogView: View {
         }
         .preferredColorScheme(model.settings.theme.colorScheme)
         .task {
-            snapshot = SplitRuleLogStore.shared.loadSnapshot()
+            let initial = await Task.detached(priority: .userInitiated) {
+                SplitRuleLogStore.shared.loadSnapshot()
+            }.value
+            if !Task.isCancelled { snapshot = initial }
             while !Task.isCancelled {
                 if !paused, model.connected {
-                    if let latest = await model.fetchSplitRuleLogs() {
+                    if let latest = await model.fetchSplitRuleLogs(), latest != snapshot {
                         snapshot = latest
                     }
                 }
-                do { try await Task.sleep(for: .milliseconds(1200)) } catch { break }
+                do { try await Task.sleep(for: .milliseconds(800)) } catch { break }
             }
         }
     }

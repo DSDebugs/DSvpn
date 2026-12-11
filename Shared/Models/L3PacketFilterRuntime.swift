@@ -507,7 +507,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 // returning real IPs so all domestic flows bypass utun/PacketTunnel at the iOS kernel layer.
                 // In IPv4-only mode, return NODATA for AAAA so domestic traffic stays on IPv4 kernel bypass.
                 if finalAction == .direct && effective == .direct {
-                    if !useIPv6FakeIP && qtype == 28 {
+                    if !useIPv6FakeIP && (qtype == 28 || qtype == 65) {
                         if let reply = Self.buildIPv4NoDataResponse(request: packet, ihl: ihl) {
                             return .localReply(reply, AF_INET)
                         }
@@ -579,6 +579,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 log(.reject, "IP-CIDR", "已拦截")
                 if proto == 6, let rst = Self.buildTCPRstResponse(request: packet) { return .localReply(rst, AF_INET) }
                 return .drop
+            }
+            if port == 443 && (ip == 0x0101_0101 || ip == 0x0100_0001) {
+                if proto == 6 || proto == 17 { log(.proxy, "WARP-PROBE", "隧道连通验证") }
+                return .allow
             }
             if index.contains(ip, action: .proxy) || isLearnedProxyIP(ip) {
                 if proto == 6 || proto == 17 { log(.proxy, index.contains(ip, action: .proxy) ? "IP-CIDR" : "SNI-PROXY", "") }

@@ -82,52 +82,12 @@ extension NativeL3Tunnel {
 
     func forwardDirectDNSLocked(qname: String, packet: Data, ihl: Int) {
         guard privacyMode != .strict else { return }
-        let dnsOffset = ihl + 8
-        guard packet.count >= dnsOffset + 12 else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if privacyMode != .off, let url = directDoHURL, now >= directDoHCooldownUntil,
-           inFlightDirectDoHCount < Self.maxInFlightDirectDoH {
-            inFlightDirectDoHCount += 1
-            let dnsPayload = Data(packet[dnsOffset...])
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
-            req.setValue("application/dns-message", forHTTPHeaderField: "Accept")
-            req.httpBody = dnsPayload
-            let session = ensureDoHSessionLocked()
-            session.dataTask(with: req) { [weak self] data, response, error in
-                guard let self else { return }
-                let ok = error == nil && (response as? HTTPURLResponse)?.statusCode == 200 && (data?.count ?? 0) >= 12
-                self.queue.async {
-                    autoreleasepool {
-                        if self.inFlightDirectDoHCount > 0 {
-                            self.inFlightDirectDoHCount -= 1
-                        }
-                        guard self.running else { return }
-                        if ok, let dgram = data, let provider = self.provider {
-                            let nowReply = ProcessInfo.processInfo.systemUptime
-                            self.cacheDirectDNSAnswersLocked(qname: qname, dnsPayload: dgram, now: nowReply)
-                            let isIPv6Req = !packet.isEmpty && (packet[0] >> 4) == 6
-                            let wrapped = isIPv6Req
-                                ? L3PacketFilterRuntime.wrapIPv6DNSResponse(request: packet, l4Offset: ihl, dnsPayload: dgram)
-                                : L3PacketFilterRuntime.wrapIPv4DNSResponse(request: packet, ihl: ihl, dnsPayload: dgram)
-                            if let reply = wrapped {
-                                self.filterLock.withLock { $0 }?.recordDirectDNSAnswer(qname: qname, dnsPayload: dgram)
-                                provider.packetFlow.writePackets([reply], withProtocols: [isIPv6Req ? Self.protoV6 : Self.protoV4])
-                            }
-                        } else {
-                            self.directDoHCooldownUntil = ProcessInfo.processInfo.systemUptime + 30
-                            self.forwardDirectDNSUDPLocked(qname: qname, packet: packet, ihl: ihl)
-                        }
-                    }
-                }
-            }.resume()
-            return
-        }
-        forwardDirectDNSUDPLocked(qname: qname, packet: packet, ihl: ihl)
+        // Use direct domestic UDP DNS (223.5.5.5 / 119.29.29.29) directly in standard/off mode
+        // to avoid URLSession DoH 2-connection head-of-line blocking on multi-domain domestic pages.
+        forwardDirectDNSUDPLocked(qname: qname, packet: packet, ihl: ihl, retried: false)
     }
 
-    private func forwardDirectDNSUDPLocked(qname: String, packet: Data, ihl: Int) {
+    private func forwardDirectDNSUDPLocked(qname: String, packet: Data, ihl: Int, retried: Bool = false) {
         let dnsOffset = ihl + 8
         guard packet.count >= dnsOffset + 12, let dns = ensureDirectDNSSessionLocked() else { return }
         var dnsPayload = Data(packet[dnsOffset...])
@@ -140,7 +100,7 @@ extension NativeL3Tunnel {
         let upstreamTxID = nextDirectDNSTxID
         dnsPayload[0] = UInt8((upstreamTxID >> 8) & 0xFF)
         dnsPayload[1] = UInt8(upstreamTxID & 0xFF)
-        pendingDirectDNS[upstreamTxID] = (clientTxID, packet, ihl, qname, ProcessInfo.processInfo.systemUptime)
+        pendingDirectDNS[upstreamTxID] = (clientTxID, packet, ihl, qname, ProcessInfo.processInfo.systemUptime, retried)
         dns.writeDatagram(dnsPayload) { _ in }
     }
 
@@ -164,36 +124,27 @@ extension NativeL3Tunnel {
             dohSession = nil
             lastDoHActivityUptime = 0
         }
-        let expiredKeys = pendingDirectDNS.compactMap { (k, v) in (now - v.sentAt >= 0.8) ? k : nil }
+        let expiredKeys = pendingDirectDNS.compactMap { (k, v) in (now - v.sentAt >= 1.2) ? k : nil }
         guard !expiredKeys.isEmpty else { return }
-        var fallbackOut: [Data] = []
-        let cap = scratchOut.count
+        var retryItems: [(qname: String, request: Data, ihl: Int)] = []
         for k in expiredKeys {
             guard let item = pendingDirectDNS.removeValue(forKey: k) else { continue }
-            var reqPacket = item.request
-            if reqPacket.count >= 28, (reqPacket[0] >> 4) == 4 {
-                let dstIP = (UInt32(reqPacket[16]) << 24) | (UInt32(reqPacket[17]) << 16) | (UInt32(reqPacket[18]) << 8) | UInt32(reqPacket[19])
-                if Self.isPrivateOrLoopbackIPv4(dstIP) {
-                    _ = reqPacket.withUnsafeMutableBytes { buf -> Int32 in
-                        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                        return dsvpn_l4_rewrite_ipv4(base, buf.count, 0, 0x0101_0101)
-                    }
-                }
-            }
-            let res = reqPacket.withUnsafeBytes { srcBuf -> DSVPNL3Result in
-                guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else {
-                    return DSVPNL3Result(action: DSVPN_L3_ERR, len: 0)
-                }
-                return scratchOut.withUnsafeMutableBufferPointer { dstBuf in
-                    dsvpn_l3_encapsulate(handle, srcBase, reqPacket.count, dstBuf.baseAddress, cap)
-                }
-            }
-            if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
-                fallbackOut.append(Data(scratchOut.prefix(res.len)))
+            if !item.retried {
+                retryItems.append((item.qname, item.request, item.ihl))
             }
         }
-        if !fallbackOut.isEmpty {
-            sendNetworkDatagrams(fallbackOut, via: session)
+        // Fail over between domestic DNS resolvers (223.5.5.5 <-> 119.29.29.29) instead of leaking
+        // domestic queries into overseas WireGuard 1.1.1.1 (which returns unreachable overseas CDN IPs).
+        if !retryItems.isEmpty {
+            directFallbackDNSIP = (directFallbackDNSIP == "223.5.5.5") ? "119.29.29.29" : "223.5.5.5"
+            if let dns = directDNSSession {
+                dns.setReadHandler({ _, _ in }, maxDatagrams: 0)
+                dns.cancel()
+                directDNSSession = nil
+            }
+            for item in retryItems {
+                forwardDirectDNSUDPLocked(qname: item.qname, packet: item.request, ihl: item.ihl, retried: true)
+            }
         }
     }
 
@@ -702,7 +653,6 @@ extension NativeL3Tunnel {
             if startInTunnelDoTQueryLocked(qname: qname, qtype: 1, handle: handle, outgoing: &outgoing) {
                 return nil
             }
-            if privacyMode == .strict { return nil }
         }
         enqueueInTunnelProxyDNSLocked(qname: qname, handle: handle, outgoing: &outgoing)
         return nil

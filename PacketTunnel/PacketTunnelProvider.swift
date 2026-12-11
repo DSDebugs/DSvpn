@@ -298,17 +298,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             lastFlushedLogVersion = nativeL3.routingLogVersion()
             SplitRuleLogStore.shared.saveSnapshot(.empty)
         } else {
-            // 2. Viewer-gated dirty log flush (1.5s when SplitRuleLogView is open; zero background disk churn)
-            if logViewerActive {
-                let ver = nativeL3.routingLogVersion()
-                if ver != lastFlushedLogVersion {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if now - lastLogFlushUptime >= 1.5 {
-                        let snapshot = nativeL3.routingLogSnapshot()
-                        SplitRuleLogStore.shared.saveSnapshot(snapshot)
-                        lastFlushedLogVersion = ver
-                        lastLogFlushUptime = now
-                    }
+            // 2. Dual-rate dirty log flush (0.8s when SplitRuleLogView is open; 5.0s lazy background flush)
+            let ver = nativeL3.routingLogVersion()
+            if ver != lastFlushedLogVersion {
+                let now = ProcessInfo.processInfo.systemUptime
+                let interval: TimeInterval = logViewerActive ? 0.8 : 5.0
+                if now - lastLogFlushUptime >= interval {
+                    let snapshot = nativeL3.routingLogSnapshot()
+                    SplitRuleLogStore.shared.saveSnapshot(snapshot)
+                    lastFlushedLogVersion = ver
+                    lastLogFlushUptime = now
                 }
             }
         }
