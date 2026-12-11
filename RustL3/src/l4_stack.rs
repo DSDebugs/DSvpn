@@ -273,7 +273,10 @@ pub unsafe extern "C" fn dsvpn_l4_connect_tcp(
     let mut sock = tcp::Socket::new(rx_buf, tx_buf);
     let local_v4 = Ipv4Address::from_bits(local_ip);
     if local_ip != 0 {
-        let v4_cidr = IpCidr::new(IpAddress::Ipv4(local_v4), 32);
+        // Use /0 on-link CIDR on the point-to-point TUN interface (matching DSVPNL4Stack::new)
+        // so smoltcp routes all IPv4 destinations directly without gateway indirection while
+        // still owning `local_v4` as the interface source address.
+        let v4_cidr = IpCidr::new(IpAddress::Ipv4(local_v4), 0);
         st.iface.update_ip_addrs(|ip_addrs| {
             if let Some(slot) = ip_addrs.iter_mut().find(|c| matches!(c, IpCidr::Ipv4(_))) {
                 *slot = v4_cidr;
@@ -281,7 +284,6 @@ pub unsafe extern "C" fn dsvpn_l4_connect_tcp(
                 let _ = ip_addrs.push(v4_cidr);
             }
         });
-        let _ = st.iface.routes_mut().add_default_ipv4_route(local_v4);
     }
     let local = (IpAddress::Ipv4(local_v4), local_port);
     let remote = (IpAddress::Ipv4(Ipv4Address::from_bits(remote_ip)), remote_port);
@@ -792,12 +794,15 @@ mod tests {
 
             let mut buf = [0u8; 2048];
             let mut now_ms: i64 = 1000;
+            let mut c_tx = 0usize;
+            let mut s_tx = 0usize;
             for _ in 0..8 {
                 now_ms += 15;
                 dsvpn_l4_poll(client, now_ms);
                 while {
                     let n = dsvpn_l4_pop_packet(client, buf.as_mut_ptr(), buf.len());
                     if n > 0 {
+                        c_tx += 1;
                         assert_eq!(dsvpn_l4_ingest_packet(server, buf.as_ptr(), n as usize), 0);
                         true
                     } else {
@@ -808,6 +813,7 @@ mod tests {
                 while {
                     let n = dsvpn_l4_pop_packet(server, buf.as_mut_ptr(), buf.len());
                     if n > 0 {
+                        s_tx += 1;
                         assert_eq!(dsvpn_l4_ingest_packet(client, buf.as_ptr(), n as usize), 0);
                         true
                     } else {
@@ -818,8 +824,10 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!(dsvpn_l4_tcp_state(client, c_flow), 2);
-            assert_eq!(dsvpn_l4_tcp_state(server, s_flow), 2);
+            let c_state = dsvpn_l4_tcp_state(client, c_flow);
+            let s_state = dsvpn_l4_tcp_state(server, s_flow);
+            assert_eq!(c_state, 2, "client state={c_state}, server state={s_state}, c_tx={c_tx}, s_tx={s_tx}");
+            assert_eq!(s_state, 2, "client state={c_state}, server state={s_state}, c_tx={c_tx}, s_tx={s_tx}");
 
             let req = b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\n\r\n";
             assert_eq!(dsvpn_l4_tcp_send(client, c_flow, req.as_ptr(), req.len()), req.len() as isize);
