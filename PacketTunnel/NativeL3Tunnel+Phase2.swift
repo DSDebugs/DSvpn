@@ -419,64 +419,107 @@ extension NativeL3Tunnel {
     // MARK: - 2 & 3. Dynamic SNI Steering (TCP TLS/HTTP + UDP 443 QUIC Initial)
 
     func evaluateSNISniffLocked(packet: Data, filter: L3PacketFilterRuntime) -> SNISniffDecision {
-        guard packet.count >= 28, (packet[0] >> 4) == 4 else { return .allow }
-        let ihl = Int(packet[0] & 0x0F) * 4
-        guard ihl >= 20, packet.count >= ihl + 8 else { return .allow }
-        let proto = packet[9]
-        guard proto == 6 || proto == 17 else { return .allow }
+        guard !packet.isEmpty else { return .allow }
+        let ipVersion = packet[0] >> 4
+        let l4Offset: Int
+        let proto: UInt8
+        let keyPrefix: String
+        let dstIPv4: UInt32?
+        let dstIPDisplay: String
 
-        let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
-        let dstIP = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
-        let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
-        let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
+        if ipVersion == 4 {
+            guard packet.count >= 28 else { return .allow }
+            let ihl = Int(packet[0] & 0x0F) * 4
+            guard ihl >= 20, packet.count >= ihl + 8 else { return .allow }
+            proto = packet[9]
+            guard proto == 6 || proto == 17 else { return .allow }
+            l4Offset = ihl
+            let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
+            let dstIP = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
+            dstIPv4 = dstIP
+            keyPrefix = "v4:\(proto):\(srcIP):\(dstIP)"
+            dstIPDisplay = Self.ipString(dstIP)
+        } else if ipVersion == 6 {
+            guard packet.count >= 48 else { return .allow }
+            proto = packet[6]
+            guard proto == 6 || proto == 17 else { return .allow }
+            l4Offset = 40
+            dstIPv4 = nil
+            let srcHex = packet[8..<24].map { String(format: "%02x", $0) }.joined()
+            let dstBytes = Data(packet[24..<40])
+            keyPrefix = "v6:\(proto):\(srcHex):\(dstBytes.map { String(format: "%02x", $0) }.joined())"
+            dstIPDisplay = Self.ipv6String(dstBytes)
+        } else {
+            return .allow
+        }
+
+        let srcPort = (UInt16(packet[l4Offset]) << 8) | UInt16(packet[l4Offset + 1])
+        let dstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
 
         let payloadOffset: Int
         let isTCP: Bool
+        var tcpSeq: UInt32 = 0
         if proto == 6 {
-            guard packet.count >= ihl + 20 else { return .allow }
-            let tcpHdrLen = Int(packet[ihl + 12] >> 4) * 4
-            payloadOffset = ihl + tcpHdrLen
+            guard packet.count >= l4Offset + 20 else { return .allow }
+            let tcpHdrLen = Int(packet[l4Offset + 12] >> 4) * 4
+            payloadOffset = l4Offset + tcpHdrLen
             guard tcpHdrLen >= 20, payloadOffset < packet.count else { return .allow }
+            tcpSeq = (UInt32(packet[l4Offset + 4]) << 24)
+                | (UInt32(packet[l4Offset + 5]) << 16)
+                | (UInt32(packet[l4Offset + 6]) << 8)
+                | UInt32(packet[l4Offset + 7])
             isTCP = true
         } else {
             guard dstPort == 443 || dstPort == 8443 else { return .allow }
-            payloadOffset = ihl + 8
+            payloadOffset = l4Offset + 8
             guard packet.count - payloadOffset >= 64 else { return .allow }
             isTCP = false
         }
 
-        let key = "\(proto):\(srcIP):\(srcPort):\(dstIP):\(dstPort)"
+        let key = "\(keyPrefix):\(srcPort):\(dstPort)"
         if sniCheckedFlows.contains(key) { return .allow }
 
         let now = ProcessInfo.processInfo.systemUptime
-        var hostBuf = [UInt8](repeating: 0, count: 256)
         var hostLen = 0
         var shouldMarkChecked = true
 
         if isTCP {
             let payloadLen = packet.count - payloadOffset
             if var pending = sniReassemblyTCP.removeValue(forKey: key) {
-                let remaining = max(0, 4096 - pending.buf.count)
-                if remaining > 0 {
-                    let take = min(remaining, payloadLen)
-                    pending.buf.append(packet[payloadOffset..<(payloadOffset + take)])
-                }
-                pending.packets += 1
-                hostLen = pending.buf.withUnsafeBytes { buf -> Int in
-                    guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return dsvpn_l4_sniff_host(base, pending.buf.count, &hostBuf, hostBuf.count)
-                }
-                let expectedEnd: Int = (pending.buf.count >= 5) ? (5 + ((Int(pending.buf[3]) << 8) | Int(pending.buf[4]))) : 0
-                if hostLen == 0 && pending.packets < 3 && pending.buf.count < 4096 && expectedEnd > pending.buf.count {
-                    sniReassemblyTCP[key] = pending
-                    shouldMarkChecked = false
+                let seqDelta = Int32(bitPattern: tcpSeq &- pending.nextSeq)
+                if seqDelta > 0 {
+                    pending.packets = 99
+                } else {
+                    let overlap = seqDelta < 0 ? Int(-seqDelta) : 0
+                    if overlap < payloadLen {
+                        let start = payloadOffset + overlap
+                        let remaining = max(0, 4096 - pending.buf.count)
+                        let take = min(remaining, payloadLen - overlap)
+                        if take > 0 {
+                            pending.buf.append(packet[start..<(start + take)])
+                            pending.nextSeq &+= UInt32(take)
+                        }
+                        pending.packets += 1
+                    }
+                    hostLen = pending.buf.withUnsafeBytes { buf -> Int in
+                        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                        return sniHostScratch.withUnsafeMutableBufferPointer { hbuf in
+                            dsvpn_l4_sniff_host(base, pending.buf.count, hbuf.baseAddress, hbuf.count)
+                        }
+                    }
+                    let expectedEnd: Int = (pending.buf.count >= 5) ? (5 + ((Int(pending.buf[3]) << 8) | Int(pending.buf[4]))) : 0
+                    if hostLen == 0 && pending.packets < 4 && pending.buf.count < 4096 && expectedEnd > pending.buf.count {
+                        sniReassemblyTCP[key] = pending
+                        shouldMarkChecked = false
+                    }
                 }
             } else {
                 hostLen = packet.withUnsafeBytes { buf -> Int in
                     guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return dsvpn_l4_sniff_host(base.advanced(by: payloadOffset), payloadLen, &hostBuf, hostBuf.count)
+                    return sniHostScratch.withUnsafeMutableBufferPointer { hbuf in
+                        dsvpn_l4_sniff_host(base.advanced(by: payloadOffset), payloadLen, hbuf.baseAddress, hbuf.count)
+                    }
                 }
-                // Post-quantum TLS ClientHello (e.g. X25519MLKEM768) often spans 2 TCP segments; buffer up to 4 KiB / 3 pkts.
                 if hostLen == 0 && payloadLen >= 5 && packet[payloadOffset] == 0x16 && packet[payloadOffset + 1] == 0x03 {
                     let recordLen = (Int(packet[payloadOffset + 3]) << 8) | Int(packet[payloadOffset + 4])
                     if 5 + recordLen > payloadLen && recordLen <= 16_384 {
@@ -485,7 +528,7 @@ extension NativeL3Tunnel {
                             sniReassemblyTCP.removeValue(forKey: oldest)
                         }
                         let take = min(4096, payloadLen)
-                        sniReassemblyTCP[key] = (Data(packet[payloadOffset..<(payloadOffset + take)]), 1, now)
+                        sniReassemblyTCP[key] = (Data(packet[payloadOffset..<(payloadOffset + take)]), tcpSeq &+ UInt32(take), 1, now)
                         shouldMarkChecked = false
                     }
                 }
@@ -498,7 +541,9 @@ extension NativeL3Tunnel {
                 let rc = packet.withUnsafeBytes { buf -> Int in
                     guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                     return pending.buf.withUnsafeMutableBufferPointer { cbuf in
-                        dsvpn_l4_quic_reassemble_sni(base.advanced(by: payloadOffset), payloadLen, cbuf.baseAddress, cbuf.count, &maxLen, &hostBuf, hostBuf.count)
+                        sniHostScratch.withUnsafeMutableBufferPointer { hbuf in
+                            dsvpn_l4_quic_reassemble_sni(base.advanced(by: payloadOffset), payloadLen, cbuf.baseAddress, cbuf.count, &maxLen, hbuf.baseAddress, hbuf.count)
+                        }
                     }
                 }
                 pending.maxLen = maxLen
@@ -509,15 +554,15 @@ extension NativeL3Tunnel {
                     shouldMarkChecked = false
                 }
             } else {
-                // Fast single-packet check first; only allocate 4 KiB reassembly buffer if valid truncated QUIC Initial.
                 let firstByte = packet[payloadOffset]
                 if (firstByte & 0xC0) == 0xC0 {
-                    var cbuf = [UInt8](repeating: 0, count: 4096)
                     var maxLen = 0
                     let rc = packet.withUnsafeBytes { buf -> Int in
                         guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
-                        return cbuf.withUnsafeMutableBufferPointer { cb in
-                            dsvpn_l4_quic_reassemble_sni(base.advanced(by: payloadOffset), payloadLen, cb.baseAddress, cb.count, &maxLen, &hostBuf, hostBuf.count)
+                        return quicScratchBuf.withUnsafeMutableBufferPointer { cb in
+                            sniHostScratch.withUnsafeMutableBufferPointer { hbuf in
+                                dsvpn_l4_quic_reassemble_sni(base.advanced(by: payloadOffset), payloadLen, cb.baseAddress, cb.count, &maxLen, hbuf.baseAddress, hbuf.count)
+                            }
                         }
                     }
                     if rc > 0 {
@@ -527,8 +572,12 @@ extension NativeL3Tunnel {
                            let oldest = sniReassemblyQUIC.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
                             sniReassemblyQUIC.removeValue(forKey: oldest)
                         }
-                        sniReassemblyQUIC[key] = (cbuf, maxLen, 1, now)
+                        sniReassemblyQUIC[key] = (quicScratchBuf, maxLen, 1, now)
                         shouldMarkChecked = false
+                    }
+                    if maxLen > 0 {
+                        let clearLen = min(maxLen, quicScratchBuf.count)
+                        quicScratchBuf.replaceSubrange(0..<clearLen, with: repeatElement(0, count: clearLen))
                     }
                 }
             }
@@ -537,32 +586,43 @@ extension NativeL3Tunnel {
         if shouldMarkChecked {
             markSNIFlowCheckedLocked(key)
         }
-        guard hostLen > 0, let sniffedHost = String(bytes: hostBuf.prefix(hostLen), encoding: .utf8) else { return .allow }
+        guard hostLen > 0, let sniffedHost = String(bytes: sniHostScratch.prefix(hostLen), encoding: .utf8) else { return .allow }
         guard let match = filter.matchDomainForSNI(sniffedHost) else { return .allow }
 
         let protoLabel = isTCP ? "TCP" : "QUIC"
         switch match.action {
         case .reject:
             filter.recordExternalEvent(
-                proto: protoLabel, host: sniffedHost, port: dstPort, ip: Self.ipString(dstIP),
+                proto: protoLabel, host: sniffedHost, port: dstPort, ip: dstIPDisplay,
                 action: .reject, detail: "SNI-\(match.kind)", bytes: UInt64(packet.count),
                 note: isTCP ? "SNI 嗅探已拦截" : "QUIC SNI 已拦截"
             )
             return .reject(isTCP: isTCP)
         case .direct:
-            filter.learnDirectIP(dstIP)
-            filter.recordExternalEvent(
-                proto: protoLabel, host: sniffedHost, port: dstPort, ip: Self.ipString(dstIP),
-                action: .direct, detail: "SNI-\(match.kind)", bytes: UInt64(packet.count),
-                note: isTCP ? "SNI 纠偏(后续直连)" : "QUIC SNI 纠偏直连"
-            )
-            if !isTCP {
-                return .steerDirectUDP(host: sniffedHost, dstIP: dstIP, dstPort: dstPort, ihl: ihl)
+            if let dstIP = dstIPv4 {
+                filter.learnDirectIP(dstIP)
+                filter.recordExternalEvent(
+                    proto: protoLabel, host: sniffedHost, port: dstPort, ip: dstIPDisplay,
+                    action: .direct, detail: "SNI-\(match.kind)", bytes: UInt64(packet.count),
+                    note: isTCP ? "SNI 嗅探纠偏(后续直连)" : "QUIC SNI 纠偏直连"
+                )
+                if !isTCP {
+                    return .steerDirectUDP(host: sniffedHost, dstIP: dstIP, dstPort: dstPort, ihl: l4Offset)
+                }
+            } else {
+                filter.recordExternalEvent(
+                    proto: protoLabel, host: sniffedHost, port: dstPort, ip: dstIPDisplay,
+                    action: .direct, detail: "SNI-\(match.kind)", bytes: UInt64(packet.count),
+                    note: isTCP ? "SNI 嗅探直连" : "QUIC SNI 直连"
+                )
             }
             return .allow
         case .proxy:
-            filter.learnProxyIP(dstIP)
-            return .steerProxy(host: sniffedHost, dstIP: dstIP)
+            if let dstIP = dstIPv4 {
+                filter.learnProxyIP(dstIP)
+                return .steerProxy(host: sniffedHost, dstIP: dstIP)
+            }
+            return .allow
         }
     }
 

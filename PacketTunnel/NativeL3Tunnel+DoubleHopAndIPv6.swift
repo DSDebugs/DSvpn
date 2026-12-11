@@ -113,7 +113,6 @@ extension NativeL3Tunnel {
         proxyDNSv6Cache.removeAll(keepingCapacity: keep)
         pendingProxyDNATv6.removeAll(keepingCapacity: keep)
         proxyRevDNATv6.removeAll(keepingCapacity: keep)
-        inFlightProxyDoHv6.removeAll(keepingCapacity: keep)
     }
 
     // MARK: - 5. IPv6 FakeIP L4 Direct TCP & Proxy IPv6 DNAT
@@ -163,18 +162,17 @@ extension NativeL3Tunnel {
             return
         }
         guard let host, !host.isEmpty else { return }
+        reclaimDirectTCPFlowsUnderCapLocked(now: now)
         while directTCPFlows.count >= Self.maxDirectTCPFlows,
               let oldest = directTCPFlows.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
             closeDirectTCPFlowLocked(flowID: oldest, abort: true)
         }
 
-        // Use NEPacketTunnelProvider.createTCPConnection so iOS resolves `targetHost` via the physical
-        // interface DNS instead of hitting utun FakeIP (eliminating NWConnection FakeIP self-loop).
         guard let targetHost = resolveDirectTargetHostLocked(host: host, preferIPv6: true, now: now) else {
-            if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: packet) {
-                localReplies.append(rst)
-                localProtocols.append(Self.protoV6)
-            }
+            enqueuePendingDirectTCPResolveLocked(
+                host: host, preferIPv6: true, packet: packet, ihl: 40,
+                targetIPv4: 0, targetIPv6: targetIPv6, targetPort: dstPort, now: now
+            )
             return
         }
 

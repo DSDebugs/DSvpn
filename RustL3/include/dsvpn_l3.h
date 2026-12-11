@@ -80,6 +80,7 @@ int32_t dsvpn_l4_tcp_state(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
 void dsvpn_l4_tcp_close(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
 void dsvpn_l4_tcp_abort(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
 void dsvpn_l4_tcp_remove(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
+size_t dsvpn_l4_max_tcp_flows(void);
 size_t dsvpn_l4_active_flow_count(const DSVPNL4Stack * _Nullable stack);
 size_t dsvpn_l4_purge_under_pressure(DSVPNL4Stack * _Nullable stack, size_t max_flows_keep);
 void dsvpn_l4_set_low_memory(DSVPNL4Stack * _Nullable stack, int32_t enabled);

@@ -116,12 +116,44 @@ extension VPNModel {
 
     func hotSwitch(to endpoint: WARPEndpoint, automatic: Bool, measurementCache: NodeCache? = nil,
         routing: TunnelSwitchRequest.RoutingUpdate? = nil) async throws -> ActiveTunnelState {
-        while hotSwitchInFlight {
-            try Task.checkCancellation()
-            try await Task.sleep(for: .milliseconds(50))
+        var acquiredLock = false
+        if hotSwitchInFlight {
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    hotSwitchWaiters.append((id: waiterID, continuation: cont))
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let idx = self.hotSwitchWaiters.firstIndex(where: { $0.id == waiterID }) {
+                        let cancelled = self.hotSwitchWaiters.remove(at: idx)
+                        cancelled.continuation.resume()
+                    }
+                }
+            }
+            if Task.isCancelled {
+                if let idx = hotSwitchWaiters.firstIndex(where: { $0.id == waiterID }) {
+                    hotSwitchWaiters.remove(at: idx)
+                }
+                throw CancellationError()
+            }
+            acquiredLock = true
+        } else {
+            hotSwitchInFlight = true
+            acquiredLock = true
         }
-        hotSwitchInFlight = true
-        defer { hotSwitchInFlight = false }
+        defer {
+            if acquiredLock {
+                if !hotSwitchWaiters.isEmpty {
+                    let next = hotSwitchWaiters.removeFirst()
+                    next.continuation.resume()
+                } else {
+                    hotSwitchInFlight = false
+                }
+            }
+        }
+        try Task.checkCancellation()
         guard systemConnected, let session = manager?.connection as? NETunnelProviderSession,
               let current = runtimeState else { throw WARPError.message("当前隧道不支持热切换，请重新连接一次。") }
         let request = TunnelSwitchRequest(id: UUID(), sessionID: current.sessionID, expectedRevision: current.revision,
@@ -419,6 +451,7 @@ extension VPNModel {
             watchdog.stop()
             stopTrafficPolling()
             runningSettings = nil; runtimeState = nil
+            runningIncludeAllNetworks = false
             stoppingConnection = false
             if connectionTask == nil && (selected.kind != settings.tunnelProtocol
                 || selected.family != settings.connectionSettings.addressFamily && old != status) {
@@ -525,6 +558,7 @@ extension VPNModel {
             config.disconnectOnSleep = false
             let strictLockdown = preferences.privacyMode == .strict
                 && (preferences.routing.mode == .global || splitRuleConfig.finalAction != .direct)
+            self.runningIncludeAllNetworks = strictLockdown
             config.includeAllNetworks = strictLockdown
             config.excludeLocalNetworks = !strictLockdown
             target.protocolConfiguration = config
@@ -534,6 +568,13 @@ extension VPNModel {
             target.onDemandRules = settings.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
         }
 
+        if self.manager == nil && self.managersLoadTimedOut {
+            if let existing = try? await Self.loadManagersWithTimeout(seconds: 6.0),
+               let found = existing.first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == WARPConfiguration.providerID }) {
+                self.manager = found
+                self.managersLoadTimedOut = false
+            }
+        }
         let manager = self.manager ?? NETunnelProviderManager()
         configure(manager)
         do {

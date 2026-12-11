@@ -45,6 +45,11 @@ extension VPNModel {
         let state = try await hotSwitch(to: current.endpoint, automatic: current.automatic,
             routing: .init(preferences: desired, revision: desiredRevision))
         acceptRuntime(state, preservingVerification: true)
+        let desiredLockdown = settings.privacyMode == .strict
+            && (desired.mode == .global || splitRuleConfig.finalAction != .direct)
+        if desiredLockdown != runningIncludeAllNetworks {
+            message = "路由策略已切换；强力锁网级别变更将在重新连接后完全生效"
+        }
     }
 
     // MARK: - Split Rule Subscriptions & FINAL Policy

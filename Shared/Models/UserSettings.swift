@@ -51,7 +51,7 @@ struct UserSettings: Codable, Equatable, Sendable {
             switch self {
             case .off: return "仅使用普通网络解析，适合公司或校园内网排查故障时临时使用"
             case .standard: return "全程加密网址解析，隐藏访问记录，不影响网速和局域网"
-            case .strict: return "断线时自动锁网防偷跑，更安全；可能影响隔空投送与局域网"
+            case .strict: return "全局模式下断线锁网防偷跑；分流直连下强制加密代理 DNS，兼顾国内直连速度"
             }
         }
         init(from decoder: Decoder) throws {

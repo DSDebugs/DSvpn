@@ -385,7 +385,7 @@ final class TrafficStatsStore: @unchecked Sendable {
 
     private func withCrossProcessLock<T>(_ body: () -> T) -> T {
         if let lockURL = try? fileURL(".traffic-stats.lock") {
-            return CrossProcessFileLock.withLock(at: lockURL, body)
+            return CrossProcessFileLock.withRMWLock(at: lockURL, body)
         }
         return body()
     }

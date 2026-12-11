@@ -71,7 +71,7 @@ final class AppGroupPreferences: @unchecked Sendable {
             }
         }
         if let lurl = try? lockURL() {
-            CrossProcessFileLock.withLock(at: lurl) {
+            CrossProcessFileLock.withRMWLock(at: lurl) {
                 apply()
             }
         } else {

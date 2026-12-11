@@ -287,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.82")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.84")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -402,6 +402,15 @@ final class HardeningV30Tests: XCTestCase {
                 XCTFail("Expected NODATA localReply for HTTPS/SVCB on \(domain)")
             }
         }
+
+        // Pure FINAL policy: .cn domains must NOT be hardcoded to direct when FINAL = .reject.
+        let rejectCompiled = CompiledPacketFilter.make(finalAction: .reject, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "r2")
+        let rejectIdx = try! SplitRuleIndex(data: SplitRuleIndex.encode(rejectCompiled))
+        let rejectFilter = L3PacketFilterRuntime(compiled: rejectIdx, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
+        XCTAssertNil(rejectFilter.matchDomainForSNI("example.cn"))
+        if case .localReply = rejectFilter.evaluateOutbound(makeIPv6DNSQuery(domain: "example.cn", qtype: 1)) {} else {
+            XCTFail("Expected NXDOMAIN localReply for unmatched .cn when FINAL = .reject")
+        }
     }
 
     func testIPv6ExtensionHeaderDNSBlocked() {
@@ -510,5 +519,31 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
         XCTAssertEqual(migrated.subscriptions.last?.id, RuleSubscription.logCustomGroupID)
         XCTAssertEqual(migrated.subscriptions.first?.id, RuleSubscription.presetAdBlockID)
+    }
+
+    func testV3084MemoryBudgetsAndAsyncSwitchTransaction() throws {
+        XCTAssertEqual(SplitRuleIndex.maxBytes, 16 * 1024 * 1024)
+        var events: [String] = []
+        let tx = TunnelSwitchTransaction(
+            installUnionRoutes: {},
+            closeConnections: { events.append("close") },
+            reloadTarget: { events.append("reload") },
+            installTargetRoutes: {},
+            saveTarget: { events.append("save") },
+            reloadPrevious: { events.append("rollback") },
+            installPreviousRoutes: {},
+            savePrevious: {}
+        )
+        let exp = expectation(description: "async tx")
+        var txErr: Error?
+        tx.performAsync(
+            installUnionRoutesAsync: { cb in events.append("union"); cb(nil) },
+            installTargetRoutesAsync: { cb in events.append("target"); cb(nil) },
+            installPreviousRoutesAsync: { cb in events.append("prev"); cb(nil) },
+            completion: { err in txErr = err; exp.fulfill() }
+        )
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNil(txErr)
+        XCTAssertEqual(events, ["union", "close", "reload", "close", "target", "save"])
     }
 }

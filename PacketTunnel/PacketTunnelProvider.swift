@@ -53,6 +53,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activePolicy: ProviderRoutingPolicy = .global
     private var installedSettings: NEPacketTunnelNetworkSettings?
     private var settingsOutcomeUnknown = false
+    private var settingsGeneration: UInt64 = 0
+    private var isApplyingSettingsOrSwitching = false
     private var hasCancelledTunnel = false
 
     private func cancelTunnelOnce(_ error: Error) {
@@ -93,6 +95,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let settingsStamp = SplitRuleLogStore.shared.settingsModDate()
                 let indexStamp = SplitRuleLogStore.shared.compiledModDate()
                 settingsOutcomeUnknown = false
+        settingsGeneration &+= 1
+        isApplyingSettingsOrSwitching = false
                 let latest = try UserSettings.load()
                 preferences.routing = latest.routing
                 preferences.privacyMode = latest.privacyMode
@@ -119,7 +123,56 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode, verifyDigest: false)
                 let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu,
                     preferences: preferences, policy: policy, useL4FakeIP: true)
-                try applyNetworkSettings(settings)
+                applyNetworkSettings(settings) { [weak self] result in
+                    guard let self else {
+                        completionHandler(WARPError.message("隧道已释放。"))
+                        return
+                    }
+                    switch result {
+                    case .failure(let error):
+                        self.cleanup()
+                        Diagnostics.record("start failed: \(error.localizedDescription)", process: "tunnel")
+                        completionHandler(error)
+                    case .success:
+                        self.finishStartTunnelLocked(
+                            config: config,
+                            endpoint: endpoint,
+                            family: family,
+                            preferences: preferences,
+                            account: account,
+                            cache: cache,
+                            mtu: mtu,
+                            policy: policy,
+                            settings: settings,
+                            indexStamp: indexStamp,
+                            settingsStamp: settingsStamp,
+                            completionHandler: completionHandler
+                        )
+                    }
+                }
+            } catch {
+                cleanup()
+                Diagnostics.record("start failed: \(error.localizedDescription)", process: "tunnel")
+                completionHandler(error)
+            }
+        }
+    }
+
+    private func finishStartTunnelLocked(
+        config: [String: Any],
+        endpoint: WARPEndpoint,
+        family: IPAddressFamily,
+        preferences: UserSettings,
+        account: WARPAccount,
+        cache: NodeCache,
+        mtu: Int,
+        policy: ProviderRoutingPolicy,
+        settings: NEPacketTunnelNetworkSettings,
+        indexStamp: Date?,
+        settingsStamp: Date?,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        do {
                 installedSettings = settings
                 activeAccount = account
                 activePolicy = policy
@@ -191,20 +244,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 // never disrupt active flows when moving Cellular -> Wi-Fi.
                                 if curPath.isExpensive, let currentMTU = self.appliedMTU {
                                     let desiredMTU = self.preferences.effectiveMTU(for: self.preferences.addressFamily, isWiFi: false)
-                                    if currentMTU > desiredMTU, let state = self.runtimeState, let account = self.activeAccount, let engine = self.nativeL3 {
+                                    if !self.isApplyingSettingsOrSwitching, currentMTU > desiredMTU, let state = self.runtimeState, let account = self.activeAccount, let engine = self.nativeL3 {
                                         engine.configureMTU(desiredMTU)
                                         if let nextSettings = try? TunnelNetworkSettings.makeNativeL3(
                                             endpoint: state.endpoint, account: account, mtu: desiredMTU,
                                             preferences: self.preferences, policy: self.activePolicy,
                                             dynamicDirectIPv4s: engine.directRouteIPs(), useL4FakeIP: true
                                         ) {
-                                            do {
-                                                try self.applyNetworkSettings(nextSettings)
-                                                self.installedSettings = nextSettings
-                                                self.appliedMTU = desiredMTU
-                                                Diagnostics.record("MTU downshifted \(currentMTU) -> \(desiredMTU) on cellular switch", process: "tunnel")
-                                            } catch {
-                                                Diagnostics.record("MTU downshift failed: \(error.localizedDescription)", process: "tunnel")
+                                            self.applyNetworkSettings(nextSettings) { [weak self] result in
+                                                guard let self else { return }
+                                                switch result {
+                                                case .success:
+                                                    self.installedSettings = nextSettings
+                                                    self.appliedMTU = desiredMTU
+                                                    Diagnostics.record("MTU downshifted \(currentMTU) -> \(desiredMTU) on cellular switch", process: "tunnel")
+                                                case .failure(let error):
+                                                    Diagnostics.record("MTU downshift failed: \(error.localizedDescription)", process: "tunnel")
+                                                }
                                             }
                                         }
                                     }
@@ -234,7 +290,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 Diagnostics.record("start failed: \(error.localizedDescription)", process: "tunnel")
                 completionHandler(error)
             }
-        }
     }
 
     private func startTrafficFlushTimer() {
@@ -370,16 +425,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func processPendingFileSwitchRequest() {
         guard !isSleeping, nativeL3 != nil, let req = TunnelSwitchCommandStore.shared.loadRequest() else { return }
         TunnelSwitchCommandStore.shared.removeRequest(id: req.id)
-        let reply: TunnelSwitchReply
-        do {
-            let state = try switchNode(req)
-            reply = TunnelSwitchReply(requestID: req.id, success: true, state: state, error: nil)
-        } catch {
-            let fatal = (error as? TunnelSwitchFailure)?.restored == false
-            reply = TunnelSwitchReply(requestID: req.id, success: false, state: fatal ? nil : runtimeState, error: error.localizedDescription)
-            Diagnostics.record("file hot switch failed restored=\(!fatal): \(error.localizedDescription)", process: "tunnel")
+        switchNode(req) { [weak self] result in
+            guard let self else { return }
+            let reply: TunnelSwitchReply
+            switch result {
+            case .success(let state):
+                reply = TunnelSwitchReply(requestID: req.id, success: true, state: state, error: nil)
+            case .failure(let error):
+                let fatal = (error as? TunnelSwitchFailure)?.restored == false
+                reply = TunnelSwitchReply(requestID: req.id, success: false, state: fatal ? nil : self.runtimeState, error: error.localizedDescription)
+                Diagnostics.record("file hot switch failed restored=\(!fatal): \(error.localizedDescription)", process: "tunnel")
+                if fatal { self.cancelTunnelOnce(error) }
+            }
+            TunnelSwitchCommandStore.shared.writeReply(reply)
         }
-        TunnelSwitchCommandStore.shared.writeReply(reply)
     }
 
     private func checkBlackholeWatchdog(health: NativeL3Tunnel.HealthSnapshot) {
@@ -444,17 +503,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         watchdogStallSinceUptime = nil
         watchdogLastFailoverUptime = now
+        guard !isApplyingSettingsOrSwitching else { return }
         let nextState = current.selecting(nextEndpoint, automatic: true, requestID: UUID(), settings: preferences)
-        do {
-            try commit(nextState, policy: activePolicy, targetAccount: account)
-            Diagnostics.record("in-extension blackhole failover \(currentID) -> \(nextEndpoint.id)", process: "tunnel")
-        } catch {
-            Diagnostics.record("in-extension blackhole failover failed: \(error.localizedDescription)", process: "tunnel")
+        commit(nextState, policy: activePolicy, targetAccount: account) { [weak self] result in
+            switch result {
+            case .success:
+                Diagnostics.record("in-extension blackhole failover \(currentID) -> \(nextEndpoint.id)", process: "tunnel")
+            case .failure(let error):
+                Diagnostics.record("in-extension blackhole failover failed: \(error.localizedDescription)", process: "tunnel")
+                if (error as? TunnelSwitchFailure)?.restored == false { self?.cancelTunnelOnce(error) }
+            }
         }
     }
 
     private func checkAndApplyExternalRoutingChanges() {
-        guard !settingsOutcomeUnknown, let current = runtimeState else { return }
+        guard !settingsOutcomeUnknown, !isApplyingSettingsOrSwitching, let current = runtimeState else { return }
         let compiledMod = SplitRuleLogStore.shared.compiledModDate()
         let settingsMod = SplitRuleLogStore.shared.settingsModDate()
         do {
@@ -481,11 +544,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     endpoint: current.endpoint, settings: desired, automatic: current.automatic,
                     revision: current.revision + 1, lastRequestID: current.lastRequestID,
                     tunOpenCount: current.tunOpenCount, routingRevision: policy.revision)
-                try commit(next, policy: policy)
+                commit(next, policy: policy) { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.lastCompiledModDate = compiledMod
+                        self.lastSettingsModDate = settingsMod
+                    case .failure(let error):
+                        if (error as? TunnelSwitchFailure)?.restored == false { self.cancelTunnelOnce(error) }
+                        Diagnostics.record("auto-reload routing failed: \(error.localizedDescription)", process: "tunnel")
+                    }
+                }
+            } else {
+                lastCompiledModDate = compiledMod
+                lastSettingsModDate = settingsMod
             }
-            // Only acknowledge the generation sampled BEFORE loading, and only after commit.
-            lastCompiledModDate = compiledMod
-            lastSettingsModDate = settingsMod
         } catch {
             if (error as? TunnelSwitchFailure)?.restored == false { cancelTunnelWithError(error) }
             Diagnostics.record("auto-reload routing failed: \(error.localizedDescription)", process: "tunnel")
@@ -538,26 +611,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return cachedTrafficStats
     }
 
-    private func applyNetworkSettings(_ settings: NEPacketTunnelNetworkSettings) throws {
-        guard !settingsOutcomeUnknown else { throw WARPError.message("上一次系统路由设置状态未知，须重新连接。") }
-        let semaphore = DispatchSemaphore(value: 0)
-        let resultBox = LockedBox<Error?>(nil)
-        setTunnelNetworkSettings(settings) { error in
-            resultBox.set(error)
-            semaphore.signal()
+    private func applyNetworkSettings(
+        _ settings: NEPacketTunnelNetworkSettings,
+        timeoutSeconds: TimeInterval = 6,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        guard !settingsOutcomeUnknown else {
+            completion(.failure(WARPError.message("上一次系统路由设置状态未知，须重新连接。")))
+            return
         }
-        guard semaphore.wait(timeout: .now() + 6) == .success else {
-            settingsOutcomeUnknown = true // A late callback cannot be safely ordered with a rollback.
+        settingsGeneration &+= 1
+        let gen = settingsGeneration
+        var settled = false
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            guard let self, !settled, self.settingsGeneration == gen else { return }
+            settled = true
+            self.settingsOutcomeUnknown = true
             let timeoutError = WARPError.message("应用隧道网络设置超时。")
-            Diagnostics.record("setTunnelNetworkSettings timed out (>6s); cancelling tunnel for clean On-Demand restart", process: "tunnel")
-            DispatchQueue.main.async { [weak self] in
-                self?.queue.async { [weak self] in
-                    self?.cancelTunnelOnce(timeoutError)
+            Diagnostics.record("setTunnelNetworkSettings timed out (>\(Int(timeoutSeconds))s)", process: "tunnel")
+            completion(.failure(timeoutError))
+        }
+        queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, !settled, self.settingsGeneration == gen else { return }
+                settled = true
+                timeoutItem.cancel()
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    completion(.success(()))
                 }
             }
-            throw timeoutError
         }
-        if let settingsError = resultBox.get() { throw settingsError }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -642,17 +729,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard messageData.count <= 16 * 1024, let request = try? JSONDecoder().decode(TunnelSwitchRequest.self, from: messageData) else {
                     completionHandler?(try? JSONSerialization.data(withJSONObject: ["error": LocalizedText("无效的切换请求。").localized()])); return
                 }
-                let reply: TunnelSwitchReply
-                do {
-                    let state = try switchNode(request)
-                    reply = TunnelSwitchReply(requestID: request.id, success: true, state: state, error: nil)
-                } catch {
-                    let fatal = (error as? TunnelSwitchFailure)?.restored == false
-                    reply = TunnelSwitchReply(requestID: request.id, success: false, state: fatal ? nil : runtimeState, error: error.localizedDescription)
-                    Diagnostics.record("hot switch failed restored=\(!fatal): \(error.localizedDescription)", process: "tunnel")
-                    if fatal { cancelTunnelWithError(error) }
+                switchNode(request) { [weak self] result in
+                    guard let self else {
+                        completionHandler?(nil)
+                        return
+                    }
+                    let reply: TunnelSwitchReply
+                    switch result {
+                    case .success(let state):
+                        reply = TunnelSwitchReply(requestID: request.id, success: true, state: state, error: nil)
+                    case .failure(let error):
+                        let fatal = (error as? TunnelSwitchFailure)?.restored == false
+                        reply = TunnelSwitchReply(requestID: request.id, success: false, state: fatal ? nil : self.runtimeState, error: error.localizedDescription)
+                        Diagnostics.record("hot switch failed restored=\(!fatal): \(error.localizedDescription)", process: "tunnel")
+                        if fatal { self.cancelTunnelOnce(error) }
+                    }
+                    completionHandler?(try? JSONEncoder().encode(reply))
                 }
-                completionHandler?(try? JSONEncoder().encode(reply)); return
+                return
             }
             let s = nativeL3?.snapshot()
             var reply: [String: Any] = [
@@ -676,120 +770,186 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func switchNode(_ request: TunnelSwitchRequest) throws -> ActiveTunnelState {
-        guard !settingsOutcomeUnknown, let previous = runtimeState, nativeL3 != nil else { throw WARPError.message("隧道尚未就绪。") }
-        try request.validate(current: previous)
-        if previous.lastRequestID == request.id { return previous }
-        let target = request.endpoint
-        var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
-        if let routing = request.routing { nextPreferences.routing = routing.preferences }
-        guard let account = try KeychainAccountStore.forSettings(nextPreferences).load(target.kind) else {
-            throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
-        }
-        let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
-        guard let cache,
-              cache.canExport(for: account, family: nextPreferences.addressFamily)
-              || request.usesMeasurementCache(cache, runningCache: runningCache, account: account, current: previous)
-              || cache.isValid(for: account, now: Date(), family: nextPreferences.addressFamily, settings: nextPreferences),
-              cache.results.contains(where: { $0.endpoint == target }) else {
-            throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
-        }
-
-        var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
-        let indexStamp = SplitRuleLogStore.shared.compiledModDate()
-        // A node-only switch is pinned to the live mapping even if another process has published a new file.
-        let policy: ProviderRoutingPolicy
-        if let routing = request.routing {
-            if routing.preferences.mode == .split && routing.revision != activePolicy.revision {
-                policy = try ProviderRoutingPolicy.load(mode: .split, verifyDigest: false)
-            } else {
-                policy = try policyForUpdate(routing.preferences, indexStamp: indexStamp)
+    private func switchNode(_ request: TunnelSwitchRequest, completion: @escaping (Result<ActiveTunnelState, Error>) -> Void) {
+        do {
+            guard !settingsOutcomeUnknown, !isApplyingSettingsOrSwitching, let previous = runtimeState, nativeL3 != nil else {
+                throw WARPError.message("隧道尚未就绪。")
             }
-            try policy.validate(requestedRevision: routing.revision)
-        } else { policy = activePolicy }
-        next.routingRevision = policy.revision
-        try commit(next, policy: policy, targetAccount: account)
-        runningCache = cache
-        if request.routing != nil { lastCompiledModDate = indexStamp }
-        Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
-        return next
+            try request.validate(current: previous)
+            if previous.lastRequestID == request.id {
+                completion(.success(previous))
+                return
+            }
+            let target = request.endpoint
+            var nextPreferences = preferences.forProtocol(target.kind).withCachePolicy(from: try? UserSettings.load())
+            if let routing = request.routing { nextPreferences.routing = routing.preferences }
+            guard let account = try KeychainAccountStore.forSettings(nextPreferences).load(target.kind) else {
+                throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
+            }
+            let cache = try request.routing == nil ? NodeCacheStore().load(for: nextPreferences) : runningCache
+            guard let cache,
+                  cache.canExport(for: account, family: nextPreferences.addressFamily)
+                  || request.usesMeasurementCache(cache, runningCache: runningCache, account: account, current: previous)
+                  || cache.isValid(for: account, now: Date(), family: nextPreferences.addressFamily, settings: nextPreferences),
+                  cache.results.contains(where: { $0.endpoint == target }) else {
+                throw WARPError.message("目标协议或节点缓存已失效，请断开 VPN 后重新优选。")
+            }
+
+            var next = previous.selecting(target, automatic: request.automatic, requestID: request.id, settings: nextPreferences)
+            let indexStamp = SplitRuleLogStore.shared.compiledModDate()
+            // A node-only switch is pinned to the live mapping even if another process has published a new file.
+            let policy: ProviderRoutingPolicy
+            if let routing = request.routing {
+                if routing.preferences.mode == .split && routing.revision != activePolicy.revision {
+                    policy = try ProviderRoutingPolicy.load(mode: .split, verifyDigest: false)
+                } else {
+                    policy = try policyForUpdate(routing.preferences, indexStamp: indexStamp)
+                }
+                try policy.validate(requestedRevision: routing.revision)
+            } else { policy = activePolicy }
+            next.routingRevision = policy.revision
+            commit(next, policy: policy, targetAccount: account) { [weak self] result in
+                guard let self else {
+                    completion(.failure(WARPError.message("隧道已释放。")))
+                    return
+                }
+                switch result {
+                case .success:
+                    self.runningCache = cache
+                    if request.routing != nil { self.lastCompiledModDate = indexStamp }
+                    Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
+                    completion(.success(next))
+                case .failure(let error):
+                    completion(.failure(error))
+                }
+            }
+        } catch {
+            completion(.failure(error))
+        }
     }
 
     // Coordinator is confined to the provider serial queue; packetFlow batches are independently
     // gated while NE and the data plane change. Keep the actual installed NE object and runtime
     // for rollback: rebuilding old rules from disk could accidentally install a newer generation.
-    private func commit(_ next: ActiveTunnelState, policy: ProviderRoutingPolicy, targetAccount: WARPAccount? = nil) throws {
-        guard !settingsOutcomeUnknown, let previous = runtimeState, let nativeL3,
-              let previousSettings = installedSettings, let previousFilter = nativeL3.currentFilter() else {
-            throw WARPError.message("隧道尚未就绪。")
-        }
-        let changeEndpoint = previous.endpoint != next.endpoint
-        let changePolicy = previous.routingRevision != next.routingRevision
-            || previous.settings.routing != next.settings.routing
-            || previous.settings.privacyMode != next.settings.privacyMode
-            || previous.settings.customDNS != next.settings.customDNS
-            || previous.settings.doNotSetDNS != next.settings.doNotSetDNS
-        if changeEndpoint || changePolicy {
-            guard let oldAccount = activeAccount else { throw WARPError.message("隧道身份不可用。") }
-            let account = changeEndpoint ? (targetAccount ?? oldAccount) : oldAccount
-            let isCellularCommit = lastPathExpensive ?? (defaultPath?.isExpensive ?? false)
-            let mtu = next.settings.effectiveMTU(for: next.settings.addressFamily, isWiFi: !isCellularCommit)
-            nativeL3.configureMTU(mtu)
-            let learned = nativeL3.directRouteIPs()
-            let target = try TunnelNetworkSettings.makeNativeL3(endpoint: next.endpoint, account: account, mtu: mtu,
-                preferences: next.settings, policy: policy, dynamicDirectIPv4s: learned, useL4FakeIP: true)
-            let union: NEPacketTunnelNetworkSettings? = changeEndpoint
-                ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
-                    preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned, useL4FakeIP: true) : nil
-            let targetFilter = changePolicy ? nativeL3.makeFilter(policy, preferences: next.settings) : previousFilter
-            nativeL3.setPolicyTransition(true)
-            do {
-                try TunnelSwitchTransaction(installUnionRoutes: { if let union { try self.applyNetworkSettings(union) } },
-                    closeConnections: {}, reloadTarget: {
+    private func commit(_ next: ActiveTunnelState, policy: ProviderRoutingPolicy, targetAccount: WARPAccount? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
+        do {
+            guard !settingsOutcomeUnknown, !isApplyingSettingsOrSwitching, let previous = runtimeState, let nativeL3,
+                  let previousSettings = installedSettings, let previousFilter = nativeL3.currentFilter() else {
+                throw WARPError.message("隧道尚未就绪。")
+            }
+            let changeEndpoint = previous.endpoint != next.endpoint
+            let changePolicy = previous.routingRevision != next.routingRevision
+                || previous.settings.routing != next.settings.routing
+                || previous.settings.privacyMode != next.settings.privacyMode
+                || previous.settings.customDNS != next.settings.customDNS
+                || previous.settings.doNotSetDNS != next.settings.doNotSetDNS
+            if changeEndpoint || changePolicy {
+                guard let oldAccount = activeAccount else { throw WARPError.message("隧道身份不可用。") }
+                let account = changeEndpoint ? (targetAccount ?? oldAccount) : oldAccount
+                let isCellularCommit = lastPathExpensive ?? (defaultPath?.isExpensive ?? false)
+                let mtu = next.settings.effectiveMTU(for: next.settings.addressFamily, isWiFi: !isCellularCommit)
+                nativeL3.configureMTU(mtu)
+                let learned = nativeL3.directRouteIPs()
+                let target = try TunnelNetworkSettings.makeNativeL3(endpoint: next.endpoint, account: account, mtu: mtu,
+                    preferences: next.settings, policy: policy, dynamicDirectIPv4s: learned, useL4FakeIP: true)
+                let union: NEPacketTunnelNetworkSettings? = changeEndpoint
+                    ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
+                        preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned, useL4FakeIP: true) : nil
+                let targetFilter = changePolicy ? nativeL3.makeFilter(policy, preferences: next.settings) : previousFilter
+                isApplyingSettingsOrSwitching = true
+                nativeL3.setPolicyTransition(true)
+                let tx = TunnelSwitchTransaction(
+                    installUnionRoutes: {},
+                    closeConnections: {},
+                    reloadTarget: {
                         if changeEndpoint { try nativeL3.switchEndpoint(to: next.endpoint, account: account) }
                         if changePolicy {
                             nativeL3.configurePrivacy(preferences: next.settings)
                             nativeL3.installFilter(targetFilter)
                         }
-                    }, installTargetRoutes: { try self.applyNetworkSettings(target) },
-                    saveTarget: { try self.runtimeStore.save(next) }, reloadPrevious: {
+                    },
+                    installTargetRoutes: {},
+                    saveTarget: { try self.runtimeStore.save(next) },
+                    reloadPrevious: {
                         if changePolicy {
                             nativeL3.configurePrivacy(preferences: previous.settings)
                             nativeL3.installFilter(previousFilter)
                         }
                         if changeEndpoint { try nativeL3.switchEndpoint(to: previous.endpoint, account: oldAccount) }
-                    }, installPreviousRoutes: { try self.applyNetworkSettings(previousSettings) },
-                    savePrevious: { try self.runtimeStore.save(previous) }).perform()
-            } catch {
-                if (error as? TunnelSwitchFailure)?.restored != false {
-                    nativeL3.setPolicyTransition(false)
-                } else {
-                    settingsOutcomeUnknown = true
-                    cancelTunnelOnce(error)
-                }
-                throw error
+                    },
+                    installPreviousRoutes: {},
+                    savePrevious: { try self.runtimeStore.save(previous) }
+                )
+                tx.performAsync(
+                    installUnionRoutesAsync: { [weak self] cb in
+                        guard let self, let union else { cb(nil); return }
+                        self.applyNetworkSettings(union) { res in
+                            cb(res.err)
+                        }
+                    },
+                    installTargetRoutesAsync: { [weak self] cb in
+                        guard let self else { cb(WARPError.message("隧道已释放。")); return }
+                        self.applyNetworkSettings(target) { res in
+                            cb(res.err)
+                        }
+                    },
+                    installPreviousRoutesAsync: { [weak self] cb in
+                        guard let self else { cb(WARPError.message("隧道已释放。")); return }
+                        self.applyNetworkSettings(previousSettings) { res in
+                            cb(res.err)
+                        }
+                    },
+                    completion: { [weak self] error in
+                        guard let self else {
+                            completion(.failure(error ?? WARPError.message("隧道已释放。")))
+                            return
+                        }
+                        self.isApplyingSettingsOrSwitching = false
+                        if let error {
+                            if (error as? TunnelSwitchFailure)?.restored != false {
+                                nativeL3.setPolicyTransition(false)
+                            } else {
+                                self.settingsOutcomeUnknown = true
+                                self.cancelTunnelOnce(error)
+                            }
+                            completion(.failure(error))
+                            return
+                        }
+                        if changePolicy {
+                            self.lastFlushedLogVersion = 0
+                            SplitRuleLogStore.shared.saveSnapshot(.empty)
+                        }
+                        nativeL3.setPolicyTransition(false)
+                        if changeEndpoint {
+                            let h = nativeL3.healthSnapshot()
+                            self.watchdogLastTxPackets = h.txPackets
+                            self.watchdogLastRxPackets = h.rxPackets
+                            self.watchdogStallSinceUptime = nil
+                        }
+                        self.lastDirectRouteVersion = nativeL3.directRouteVersion()
+                        self.lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
+                        self.activeAccount = account
+                        self.installedSettings = target
+                        self.appliedMTU = mtu
+                        self.selected = next.endpoint
+                        self.preferences = next.settings
+                        self.activePolicy = policy
+                        self.runtimeState = next
+                        completion(.success(()))
+                    }
+                )
+                return
+            } else {
+                try runtimeStore.save(next)
+                selected = next.endpoint
+                preferences = next.settings
+                activePolicy = policy
+                runtimeState = next
+                completion(.success(()))
             }
-            if changePolicy {
-                lastFlushedLogVersion = 0
-                SplitRuleLogStore.shared.saveSnapshot(.empty)
-            }
-            nativeL3.setPolicyTransition(false)
-            if changeEndpoint {
-                let h = nativeL3.healthSnapshot()
-                watchdogLastTxPackets = h.txPackets
-                watchdogLastRxPackets = h.rxPackets
-                watchdogStallSinceUptime = nil
-            }
-            lastDirectRouteVersion = nativeL3.directRouteVersion()
-            lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
-            activeAccount = account
-            installedSettings = target
-            appliedMTU = mtu
-        } else { try runtimeStore.save(next) }
-        selected = next.endpoint
-        preferences = next.settings
-        activePolicy = policy
-        runtimeState = next
+        } catch {
+            completion(.failure(error))
+        }
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
@@ -828,4 +988,11 @@ private final class LockedBox<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
     func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
     func set(_ newValue: T) { lock.lock(); value = newValue; lock.unlock() }
+}
+
+private extension Result where Success == Void {
+    var err: Failure? {
+        if case .failure(let error) = self { return error }
+        return nil
+    }
 }

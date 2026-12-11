@@ -17,7 +17,7 @@ final class SplitRuleIndex: @unchecked Sendable {
     static let filename = "policy-v1.idx"
     static let maxRules = 750_000
     static let maxGroups = 128
-    static let maxBytes = 48 * 1024 * 1024
+    static let maxBytes = 16 * 1024 * 1024
     static let maxKeywords = 2048
     private static let magic = Data("DSVPNR01".utf8)
     private static let actions: [RuleAction] = [.direct, .proxy, .reject]

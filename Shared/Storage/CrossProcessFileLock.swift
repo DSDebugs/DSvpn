@@ -47,4 +47,14 @@ enum CrossProcessFileLock {
         logger.warning("CrossProcessFileLock timed out after \(timeoutMs)ms for \(lockURL.lastPathComponent, privacy: .public); proceeding with atomic fallback")
         return try body()
     }
+
+    /// Extended bounded lock for read-modify-write sequences (e.g. traffic stats, preferences, account lists)
+    /// to reduce lost updates across main app and PacketTunnel extension without blocking indefinitely.
+    static func withRMWLock<T>(at lockURL: URL, timeoutMs: Int = 120, _ body: () throws -> T) rethrows -> T {
+        if let result = try tryWithLock(at: lockURL, timeoutMs: timeoutMs, body) {
+            return result
+        }
+        logger.warning("CrossProcessFileLock RMW timed out after \(timeoutMs)ms for \(lockURL.lastPathComponent, privacy: .public); proceeding with atomic fallback")
+        return try body()
+    }
 }

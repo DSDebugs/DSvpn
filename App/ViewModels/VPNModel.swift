@@ -155,6 +155,9 @@ final class VPNModel {
     @ObservationIgnored var splitLogsIPCUnavailable = false
     @ObservationIgnored var userInitiatedDisconnect = false
     @ObservationIgnored var hotSwitchInFlight = false
+    @ObservationIgnored var hotSwitchWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+    @ObservationIgnored var managersLoadTimedOut = false
+    @ObservationIgnored var runningIncludeAllNetworks = false
     var isIncludeAllNetworksActive: Bool {
         effectiveSettings.privacyMode == .strict
             && (effectiveSettings.routing.mode == .global || splitRuleConfig.finalAction != .direct)
@@ -308,9 +311,11 @@ final class VPNModel {
         if offlineSettingsRoot != nil { initialized = false; return }
         do {
             let managers = try await Self.loadManagersWithTimeout(seconds: 3.0)
+            managersLoadTimedOut = false
             manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == WARPConfiguration.providerID }
             refreshStatus()
         } catch {
+            managersLoadTimedOut = true
             // Discovering a saved VPN is optional before the user's first connection. System
             // preference authorization or neagent stall errors must not block UI startup.
             Diagnostics.record("VPN preferences not yet available: \(error.localizedDescription)", process: "app")
@@ -334,7 +339,7 @@ final class VPNModel {
         }
     }
 
-    private static func loadManagersWithTimeout(seconds: Double) async throws -> [NETunnelProviderManager] {
+    static func loadManagersWithTimeout(seconds: Double) async throws -> [NETunnelProviderManager] {
         try await withCheckedThrowingContinuation { continuation in
             let lock = NSLock()
             var finished = false

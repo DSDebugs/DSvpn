@@ -8,9 +8,9 @@ use std::slice;
 
 pub(crate) const MAX_L4_PACKET: usize = 65_535;
 const MAX_TCP_FLOWS: usize = 64;
-const TCP_BUF_SIZE: usize = 32 * 1024;
-const TCP_BUF_SIZE_LOW_MEM: usize = 16 * 1024;
-const MAX_TX_QUEUE: usize = 1024;
+const TCP_BUF_SIZE: usize = 24 * 1024;
+const TCP_BUF_SIZE_LOW_MEM: usize = 12 * 1024;
+const MAX_TX_QUEUE: usize = 256;
 const MAX_BUF_POOL: usize = 64;
 
 struct TunDevice {
@@ -532,6 +532,11 @@ pub unsafe extern "C" fn dsvpn_l4_tcp_remove(stack: *mut DSVPNL4Stack, flow_id: 
 }
 
 /// Returns the current number of allocated smoltcp TCP flows.
+#[no_mangle]
+pub extern "C" fn dsvpn_l4_max_tcp_flows() -> usize {
+    MAX_TCP_FLOWS
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dsvpn_l4_active_flow_count(stack: *const DSVPNL4Stack) -> usize {
     if stack.is_null() {

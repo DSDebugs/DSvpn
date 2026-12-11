@@ -137,8 +137,21 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var directTCPTuples: [String: UInt64] = [:]
     var l4Scratch: [UInt8] = []
     var directDNSSession: NWUDPSession?
+    struct PendingDirectTCPResolve {
+        let host: String
+        let preferIPv6: Bool
+        let packet: Data
+        let ihl: Int
+        let targetIPv4: UInt32
+        let targetIPv6: Data
+        let targetPort: UInt16
+        let createdAt: TimeInterval
+    }
     var pendingDirectDNS: [UInt16: (clientTxID: UInt16, request: Data, ihl: Int, qname: String, sentAt: TimeInterval, retried: Bool)] = [:]
+    var pendingDirectTCPResolve: [String: [PendingDirectTCPResolve]] = [:]
+    var inFlightDirectResolveTxIDs: [UInt16: (host: String, preferIPv6: Bool, sentAt: TimeInterval, retried: Bool)] = [:]
     var nextDirectDNSTxID: UInt16 = 1
+    var lastL4ActivityUptime: TimeInterval = 0
     var directDNSCache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var directDNSv6Cache: [String: (ip: String, expiresAt: TimeInterval)] = [:]
     var directDNSPacketCache: [String: (dnsPayload: Data, expiresAt: TimeInterval)] = [:]
@@ -150,22 +163,17 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var nextProxyDNSPort: UInt16 = 45000
     var sniCheckedFlows = Set<String>()
     var sniCheckedOrder: [String] = []
-    var sniReassemblyTCP: [String: (buf: Data, packets: Int, createdAt: TimeInterval)] = [:]
+    var sniReassemblyTCP: [String: (buf: Data, nextSeq: UInt32, packets: Int, createdAt: TimeInterval)] = [:]
     var sniReassemblyQUIC: [String: (buf: [UInt8], maxLen: Int, packets: Int, createdAt: TimeInterval)] = [:]
+    var quicScratchBuf = [UInt8](repeating: 0, count: 4096)
+    var sniHostScratch = [UInt8](repeating: 0, count: 256)
     var isLowMemoryMode = false
     var lastMemoryPressureUptime: TimeInterval = 0
+    var totalPendingToAppBytes: Int = 0
     var privacyMode: UserSettings.PrivacyProtectionMode = .standard
-    var proxyDoHURL: URL? = URL(string: UserSettings.defaultProxyDoHURL)
-    var directDoHURL: URL? = URL(string: UserSettings.defaultDirectDoHURL)
     var directDNSCandidates: [String] = ["223.5.5.5", "119.29.29.29"]
     var directFallbackDNSIP: String = "223.5.5.5"
     var proxyFallbackDNSIPv4: UInt32 = 0x0909_0909
-    var dohSession: URLSession?
-    var lastDoHActivityUptime: TimeInterval = 0
-    var inFlightProxyDoH = Set<String>()
-    var inFlightDirectDoHCount: Int = 0
-    var proxyDoHCooldownUntil: TimeInterval = 0
-    var directDoHCooldownUntil: TimeInterval = 0
     // Phase 2 state: In-Tunnel DoT, Double-Hop SOCKS5, IPv6 FakeIP DNAT
     var inTunnelStack: OpaquePointer?
     var inTunnelLocalPorts = Set<UInt16>()
@@ -181,7 +189,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var proxyDNSv6Cache: [String: (ip: Data, expiresAt: TimeInterval)] = [:]
     var pendingProxyDNATv6: [String: [PendingDNATv6Packet]] = [:]
     var proxyRevDNATv6: [ReverseDNATv6Key: (fakeIPv6: Data, lastUsed: TimeInterval)] = [:]
-    var inFlightProxyDoHv6 = Set<String>()
     // Scheme B: user-space UDP NAT for domestic non-DNS UDP (QUIC/gaming/STUN).
     // All accesses happen on `queue`, so no extra lock is required.
     var directUDPSessions: [String: NWUDPSession] = [:]   // key: "srcIP:srcPort:dstIP:dstPort"
@@ -192,7 +199,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private let writeStateLock = OSAllocatedUnfairLock<(generation: UInt64, inFlight: Int, hadErrors: Bool)>(initialState: (0, 0, false))
 
     private static let writeErrorReconnectThreshold = 5
-    private static let maxPendingRXBatches = 64
+    private static let maxPendingRXBatches = 16
     private static let maxRXBatchesPerSlice = 16
     private static let maxInFlightWrites = 128
     private static let l4ActiveTickIntervalMs = 20
@@ -201,10 +208,11 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private static let idleThresholdSeconds: TimeInterval = 3.0
     static let protoV4 = NSNumber(value: AF_INET)
     static let protoV6 = NSNumber(value: AF_INET6)
-    static let maxDirectTCPFlows = 128
+    static let maxDirectTCPFlows: Int = max(1, Int(dsvpn_l4_max_tcp_flows()))
+    static let directTCPReclaimThreshold: Int = max(1, (maxDirectTCPFlows * 85) / 100)
+    static let maxGlobalPendingToAppBytes: Int = 1_572_864
     static let maxDirectUDPFlows = 128
     static let maxDirectUDPInFlightWrites = 128
-    static let maxInFlightDirectDoH = 16
     static let directDNSStaleGraceSeconds: TimeInterval = 300
     static let directUDPIdleTimeout: TimeInterval = 60
 
@@ -223,6 +231,13 @@ final class NativeL3Tunnel: @unchecked Sendable {
         self.queue.setSpecific(key: queueKey, value: 1)
     }
 
+    private func syncOnQueue<T>(_ work: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return work()
+        }
+        return queue.sync(execute: work)
+    }
+
     deinit {
         stop()
     }
@@ -233,7 +248,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
         let handle = try makeHandle(account: account)
         let session = try makeUDPSession(endpoint: endpoint)
-        queue.sync {
+        syncOnQueue {
             self.teardownLocked()
             self.handle = handle
             self.currentKind = endpoint.kind
@@ -265,7 +280,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         }
         let nextHandle = try makeHandle(account: account)
         let nextSession = try makeUDPSession(endpoint: endpoint)
-        queue.sync {
+        syncOnQueue {
             self.sessionStateObs?.invalidate(); self.sessionStateObs = nil
             self.betterPathObs?.invalidate(); self.betterPathObs = nil
             self.teardownPersistentDoTSessionLocked(fallbackPending: true)
@@ -302,19 +317,17 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     func configurePrivacy(preferences: UserSettings) {
-        queue.sync {
+        syncOnQueue {
             privacyMode = preferences.privacyMode
             let customV4List = Set(preferences.customIPv4DNSServers())
             let availableDirect = ["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].filter { !customV4List.contains($0) }
             directDNSCandidates = availableDirect.isEmpty ? ["223.6.6.6", "119.28.28.28"] : Array(availableDirect.prefix(2))
             directFallbackDNSIP = directDNSCandidates[0]
-            directDoHURL = nil
+            directDNSPacketCache.removeAll(keepingCapacity: true)
             let customV4 = Self.parseIPv4(preferences.customIPv4DNSServers().first)
             if preferences.privacyMode == .off {
-                proxyDoHURL = nil
                 proxyFallbackDNSIPv4 = customV4 ?? 0x0101_0101
             } else {
-                proxyDoHURL = preferences.preferredProxyDoHURL() ?? URL(string: UserSettings.defaultProxyDoHURL)
                 proxyFallbackDNSIPv4 = customV4 ?? 0x0909_0909
             }
             let dot = preferences.preferredInTunnelDoTEndpoint()
@@ -325,16 +338,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
             // only enable userspace TCP+TLS DoT over smoltcp in strict mode or explicit tls:// DNS.
             useInTunnelDoT = (preferences.privacyMode == .strict)
                 || (preferences.privacyMode != .off && preferences.preferredProxyDoTServerName() != nil)
-            if preferences.privacyMode != .standard {
-                dohSession?.invalidateAndCancel()
-                dohSession = nil
-                inFlightDirectDoHCount = 0
-            }
             teardownPersistentDoTSessionLocked(fallbackPending: false)
-            proxyDoHCooldownUntil = 0
-            directDoHCooldownUntil = 0
-            inFlightProxyDoH.removeAll(keepingCapacity: true)
-            inFlightProxyDoHv6.removeAll(keepingCapacity: true)
         }
     }
 
@@ -377,7 +381,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     // Drain packet batches on their own queue before changing generation. Do not inherit
     // DNS answers, policy decisions or outstanding direct sockets from the old ruleset.
     func configureMTU(_ mtu: Int) {
-        queue.sync {
+        syncOnQueue {
             currentMTU = UInt16(max(1280, min(1500, mtu)))
             if let st = l4Stack { dsvpn_l4_set_mtu(st, currentMTU) }
             if let st = inTunnelStack { dsvpn_l4_set_mtu(st, currentMTU) }
@@ -385,7 +389,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     func installFilter(_ filter: L3PacketFilterRuntime) {
-        queue.sync {
+        syncOnQueue {
             resetDirectDNSSessionLocked()
             resetDirectUDPFlowsLocked()
             resetDirectTCPFlowsLocked()
@@ -407,7 +411,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
 
     var policyTransition = false
     func setPolicyTransition(_ active: Bool) {
-        queue.sync {
+        syncOnQueue {
             policyTransition = active
             if active {
                 resetDirectDNSSessionLocked()
@@ -577,8 +581,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
         if isExplicitRecovery {
             resetDirectTCPFlowsLocked()
         }
-        proxyDoHCooldownUntil = 0
-        directDoHCooldownUntil = 0
         handle = nextHandle
         udpSession = nextSession
         consecutiveWriteErrors = 0
@@ -594,14 +596,9 @@ final class NativeL3Tunnel: @unchecked Sendable {
     }
 
     func stop() {
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
-            running = false
-            teardownLocked()
-        } else {
-            queue.sync {
-                self.running = false
-                self.teardownLocked()
-            }
+        syncOnQueue {
+            self.running = false
+            self.teardownLocked()
         }
     }
 
@@ -676,9 +673,6 @@ final class NativeL3Tunnel: @unchecked Sendable {
         resetDirectUDPFlowsLocked(releaseCapacity: true)
         resetDirectTCPFlowsLocked(releaseCapacity: true)
         resetProxyDNATLocked(releaseCapacity: true)
-        dohSession?.invalidateAndCancel()
-        dohSession = nil
-        inFlightDirectDoHCount = 0
         if let st = l4Stack {
             dsvpn_l4_free(st)
             l4Stack = nil
@@ -709,15 +703,25 @@ final class NativeL3Tunnel: @unchecked Sendable {
         startTimerLocked()
     }
 
+    func markL4ActivityLocked() {
+        lastL4ActivityUptime = ProcessInfo.processInfo.systemUptime
+        syncTimerCadenceLocked()
+    }
+
     private func desiredTimerIntervalMsLocked() -> Int {
         guard powerState == .active else { return Self.idleTickIntervalMs }
-        if !directTCPFlows.isEmpty || inTunnelDoTSession != nil {
+        let now = ProcessInfo.processInfo.systemUptime
+        let hasActiveL4Work = !pendingDirectTCPResolve.isEmpty
+            || !(inTunnelDoTSession?.inFlightByTxID.isEmpty ?? true)
+            || (inTunnelDoTSession.map { !$0.isTLSReady } ?? false)
+            || directTCPFlows.values.contains(where: { !$0.pendingToApp.isEmpty || !$0.pendingWrite.isEmpty })
+        if hasActiveL4Work || ((!directTCPFlows.isEmpty || inTunnelDoTSession != nil) && (now - lastL4ActivityUptime) < 2.0) {
             return Self.l4ActiveTickIntervalMs
         }
         return Self.activeTickIntervalMs
     }
 
-    private func syncTimerCadenceLocked() {
+    func syncTimerCadenceLocked() {
         guard running, powerState != .sleeping else { return }
         let desired = desiredTimerIntervalMsLocked()
         if timer == nil || timerIntervalMs != desired {
@@ -756,7 +760,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                 if !controlPackets.isEmpty {
                     self.sendNetworkDatagrams(controlPackets, via: session)
                 }
-                if !self.pendingDirectDNS.isEmpty || self.dohSession != nil {
+                if !self.pendingDirectDNS.isEmpty || !self.inFlightDirectResolveTxIDs.isEmpty || !self.pendingDirectTCPResolve.isEmpty {
                     self.flushExpiredDirectDNSLocked(handle: handle, session: session)
                 }
                 self.flushExpiredDirectUDPFlowsLocked()
@@ -785,6 +789,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     if self.directTCPFlows.isEmpty,
                        self.directUDPSessions.isEmpty,
                        self.pendingDirectDNS.isEmpty,
+                       self.pendingDirectTCPResolve.isEmpty,
+                       self.inFlightDirectResolveTxIDs.isEmpty,
                        self.pendingProxyDNAT.isEmpty,
                        self.pendingProxyDNATv6.isEmpty,
                        self.inFlightProxyDNS.isEmpty,
@@ -980,7 +986,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     self?.drainRXSliceLocked(for: session)
                 }
             }
-        }, maxDatagrams: 64)
+        }, maxDatagrams: 32)
     }
 
     /// Processes at most `maxRXBatchesPerSlice` RX batches per turn then yields `self.queue` so

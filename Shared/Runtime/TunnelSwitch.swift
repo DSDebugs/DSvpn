@@ -266,4 +266,71 @@ struct TunnelSwitchTransaction {
             throw TunnelSwitchFailure(message: "热切换失败，已保留原节点：\(error.localizedDescription)", restored: true)
         }
     }
+
+    func performAsync(
+        installUnionRoutesAsync: @escaping (@escaping (Error?) -> Void) -> Void,
+        installTargetRoutesAsync: @escaping (@escaping (Error?) -> Void) -> Void,
+        installPreviousRoutesAsync: @escaping (@escaping (Error?) -> Void) -> Void,
+        completion: @escaping (Error?) -> Void
+    ) {
+        var changedCore = false
+        var attemptedSave = false
+
+        func rollback(for cause: Error) {
+            do {
+                if changedCore {
+                    closeConnections()
+                    try reloadPrevious()
+                }
+            } catch {
+                completion(TunnelSwitchFailure(message: "热切换失败且无法恢复原隧道，VPN 已停止，请手动重新连接。", restored: false))
+                return
+            }
+            installPreviousRoutesAsync { restoreErr in
+                if restoreErr != nil {
+                    completion(TunnelSwitchFailure(message: "热切换失败且无法恢复原隧道，VPN 已停止，请手动重新连接。", restored: false))
+                    return
+                }
+                if attemptedSave {
+                    do {
+                        try savePrevious()
+                    } catch {
+                        completion(TunnelSwitchFailure(message: "热切换失败且无法恢复原隧道，VPN 已停止，请手动重新连接。", restored: false))
+                        return
+                    }
+                }
+                completion(TunnelSwitchFailure(message: "热切换失败，已保留原节点：\(cause.localizedDescription)", restored: true))
+            }
+        }
+
+        installUnionRoutesAsync { unionErr in
+            if let unionErr {
+                rollback(for: unionErr)
+                return
+            }
+            closeConnections()
+            do {
+                try reloadTarget()
+                changedCore = true
+            } catch {
+                changedCore = (error as? TunnelReloadFailure)?.mayHaveChangedCore ?? true
+                rollback(for: error)
+                return
+            }
+            closeConnections()
+            installTargetRoutesAsync { targetErr in
+                if let targetErr {
+                    rollback(for: targetErr)
+                    return
+                }
+                attemptedSave = true
+                do {
+                    try saveTarget()
+                    completion(nil)
+                } catch {
+                    rollback(for: error)
+                }
+            }
+        }
+    }
 }

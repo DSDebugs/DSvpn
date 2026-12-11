@@ -208,11 +208,32 @@ struct KeychainAccountStore: AccountStoring {
         return account
     }
 
+    private func fallbackLockURL() throws -> URL {
+        try fallbackDirectory().appendingPathComponent(".\(slot.rawValue)-account.lock")
+    }
+
     private func saveToFallback(_ account: WARPAccount) throws {
         let url = try fallbackURL(account.kind)
+        let lockURL = try fallbackLockURL()
         let data = try JSONEncoder().encode(account)
-        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try CrossProcessFileLock.withRMWLock(at: lockURL) {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+    }
+
+    private func healKeychainIfNeeded(_ account: WARPAccount) {
+        guard let request = keychainQuery(account.kind),
+              let encoded = try? JSONEncoder().encode(account) else { return }
+        let attributes: [String: Any] = [
+            kSecValueData as String: encoded,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+        }
+        _ = status
     }
 
     func loadSafe(_ kind: WARPProtocol) -> WARPAccount? {
@@ -233,6 +254,7 @@ struct KeychainAccountStore: AccountStoring {
                     let kcStamp = account.updatedAt ?? account.createdAt
                     let mirrorStamp = mirrored.updatedAt ?? mirrored.createdAt
                     if mirrorStamp > kcStamp {
+                        healKeychainIfNeeded(mirrored)
                         return mirrored
                     }
                 }
@@ -245,7 +267,10 @@ struct KeychainAccountStore: AccountStoring {
                 throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
             }
         }
-        if let mirrored { return mirrored }
+        if let mirrored {
+            healKeychainIfNeeded(mirrored)
+            return mirrored
+        }
         return try loadFromFallback(kind)
     }
 
@@ -299,8 +324,18 @@ struct KeychainAccountStore: AccountStoring {
 }
 
 struct PersonalAccountLibraryStore: Sendable {
+    private static let processLock = NSLock()
     private let storageKey = "personal.library"
     private let fallbackFilename = "personal-library.json"
+    private func lockURL() throws -> URL {
+        let dir = try WARPConfiguration.container().appendingPathComponent("warp-accounts", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication, .posixPermissions: 0o700]
+        )
+        return dir.appendingPathComponent(".personal-library.lock")
+    }
 
     private func keychainQuery() -> [String: Any]? {
         guard let group = AppIdentity.effectiveKeychainGroup else { return nil }
@@ -377,8 +412,11 @@ struct PersonalAccountLibraryStore: Sendable {
         let data = try JSONEncoder().encode(envelope)
         func writeFallback() throws {
             let url = try fallbackURL()
-            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            let lurl = try lockURL()
+            try CrossProcessFileLock.withRMWLock(at: lurl) {
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
         }
         if let query = keychainQuery() {
             let attributes: [String: Any] = [
@@ -400,6 +438,10 @@ struct PersonalAccountLibraryStore: Sendable {
 
     @discardableResult
     func upsert(_ account: WARPAccount) throws -> [WARPAccount] {
+        Self.processLock.lock()
+        defer { Self.processLock.unlock() }
+        let lurl = try lockURL()
+        return try CrossProcessFileLock.withRMWLock(at: lurl) {
         var list = (try? loadAll()) ?? []
         list.removeAll { existing in
             if existing.fingerprint == account.fingerprint { return true }
@@ -410,14 +452,20 @@ struct PersonalAccountLibraryStore: Sendable {
         list.insert(account, at: 0)
         try saveAll(list)
         return list
+        }
     }
 
     @discardableResult
     func remove(fingerprint: String) throws -> [WARPAccount] {
-        var list = (try? loadAll()) ?? []
-        list.removeAll { $0.fingerprint == fingerprint }
-        try saveAll(list)
-        return list
+        Self.processLock.lock()
+        defer { Self.processLock.unlock() }
+        let lurl = try lockURL()
+        return try CrossProcessFileLock.withRMWLock(at: lurl) {
+            var list = (try? loadAll()) ?? []
+            list.removeAll { $0.fingerprint == fingerprint }
+            try saveAll(list)
+            return list
+        }
     }
 
     func clear() throws {

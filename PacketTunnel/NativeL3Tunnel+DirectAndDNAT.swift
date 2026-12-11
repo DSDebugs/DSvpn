@@ -15,6 +15,9 @@ extension NativeL3Tunnel {
             directDNSSession = nil
         }
         pendingDirectDNS.removeAll(keepingCapacity: !releaseCapacity)
+        pendingDirectTCPResolve.removeAll(keepingCapacity: !releaseCapacity)
+        inFlightDirectResolveTxIDs.removeAll(keepingCapacity: !releaseCapacity)
+        directDNSPacketCache.removeAll(keepingCapacity: !releaseCapacity)
     }
 
     private func ensureDirectDNSSessionLocked() -> NWUDPSession? {
@@ -40,6 +43,10 @@ extension NativeL3Tunnel {
                     for dgram in datagrams {
                         guard dgram.count >= 12 else { continue }
                         let upstreamTxID = (UInt16(dgram[0]) << 8) | UInt16(dgram[1])
+                        if let internalResolve = self.inFlightDirectResolveTxIDs.removeValue(forKey: upstreamTxID) {
+                            self.completeInternalDirectResolveLocked(host: internalResolve.host, preferIPv6: internalResolve.preferIPv6, dnsPayload: dgram, now: now, provider: provider)
+                            continue
+                        }
                         guard let pending = self.pendingDirectDNS.removeValue(forKey: upstreamTxID) else { continue }
                         var restored = dgram
                         restored[0] = UInt8((pending.clientTxID >> 8) & 0xFF)
@@ -64,21 +71,6 @@ extension NativeL3Tunnel {
         }, maxDatagrams: 32)
         directDNSSession = dns
         return dns
-    }
-
-    func ensureDoHSessionLocked() -> URLSession {
-        lastDoHActivityUptime = ProcessInfo.processInfo.systemUptime
-        if let existing = dohSession { return existing }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 1.5
-        config.timeoutIntervalForResource = 2.0
-        config.httpMaximumConnectionsPerHost = 2
-        config.waitsForConnectivity = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        let session = URLSession(configuration: config)
-        dohSession = session
-        return session
     }
 
     func forwardDirectDNSLocked(qname: String, packet: Data, ihl: Int) {
@@ -122,28 +114,10 @@ extension NativeL3Tunnel {
         dns.writeDatagram(dnsPayload) { _ in }
     }
 
-    private static func isPrivateOrLoopbackIPv4(_ ip: UInt32) -> Bool {
-        let b0 = (ip >> 24) & 0xFF
-        let b1 = (ip >> 16) & 0xFF
-        return b0 == 10
-            || b0 == 127
-            || (b0 == 172 && (16...31).contains(b1))
-            || (b0 == 192 && b1 == 168)
-            || (b0 == 100 && (64...127).contains(b1))
-            || (b0 == 169 && b1 == 254)
-    }
-
     func flushExpiredDirectDNSLocked(handle: OpaquePointer, session: NWUDPSession) {
         let now = ProcessInfo.processInfo.systemUptime
-        // Reclaim idle URLSession DoH stack after 60s to preserve PacketTunnel 50MB Jetsam headroom.
-        if let activeDoH = dohSession, inFlightDirectDoHCount == 0, inFlightProxyDoH.isEmpty,
-           lastDoHActivityUptime > 0, now - lastDoHActivityUptime >= 60 {
-            activeDoH.finishTasksAndInvalidate()
-            dohSession = nil
-            lastDoHActivityUptime = 0
-        }
         let expiredKeys = pendingDirectDNS.compactMap { (k, v) in (now - v.sentAt >= 0.6) ? k : nil }
-        guard !expiredKeys.isEmpty else { return }
+        let expiredResolveKeys = inFlightDirectResolveTxIDs.compactMap { (k, v) in (now - v.sentAt >= 0.6) ? k : nil }
         var retryItems: [(qname: String, request: Data, ihl: Int)] = []
         for k in expiredKeys {
             guard let item = pendingDirectDNS.removeValue(forKey: k) else { continue }
@@ -151,8 +125,15 @@ extension NativeL3Tunnel {
                 retryItems.append((item.qname, item.request, item.ihl))
             }
         }
+        var retryResolves: [(host: String, preferIPv6: Bool)] = []
+        for k in expiredResolveKeys {
+            guard let item = inFlightDirectResolveTxIDs.removeValue(forKey: k) else { continue }
+            if !item.retried {
+                retryResolves.append((item.host, item.preferIPv6))
+            }
+        }
         // Fail over across non-conflicting domestic DNS resolvers on 600ms timeout or .waiting stall.
-        if !retryItems.isEmpty {
+        if !retryItems.isEmpty || !retryResolves.isEmpty {
             if !directDNSCandidates.isEmpty {
                 let idx = directDNSCandidates.firstIndex(of: directFallbackDNSIP) ?? 0
                 directFallbackDNSIP = directDNSCandidates[(idx + 1) % directDNSCandidates.count]
@@ -164,6 +145,30 @@ extension NativeL3Tunnel {
             }
             for item in retryItems {
                 forwardDirectDNSUDPLocked(qname: item.qname, packet: item.request, ihl: item.ihl, retried: true)
+            }
+            for item in retryResolves {
+                triggerInternalDirectResolveLocked(host: item.host, preferIPv6: item.preferIPv6, retried: true)
+            }
+        }
+        if !pendingDirectTCPResolve.isEmpty, let provider {
+            var rstPackets: [Data] = []
+            var rstProtos: [NSNumber] = []
+            for (key, list) in pendingDirectTCPResolve {
+                let remaining = list.filter { now - $0.createdAt < 3.0 }
+                for item in list where now - item.createdAt >= 3.0 {
+                    if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: item.packet) {
+                        rstPackets.append(rst)
+                        rstProtos.append(item.preferIPv6 ? Self.protoV6 : Self.protoV4)
+                    }
+                }
+                if remaining.isEmpty {
+                    pendingDirectTCPResolve.removeValue(forKey: key)
+                } else {
+                    pendingDirectTCPResolve[key] = remaining
+                }
+            }
+            if !rstPackets.isEmpty {
+                provider.packetFlow.writePackets(rstPackets, withProtocols: rstProtos)
             }
         }
     }
@@ -189,7 +194,10 @@ extension NativeL3Tunnel {
             }
             let targetHost: String
             if let host {
-                guard let resolved = resolveDirectTargetHostLocked(host: host, preferIPv6: false, now: now) else { return }
+                guard let resolved = resolveDirectTargetHostLocked(host: host, preferIPv6: false, now: now) else {
+                    triggerInternalDirectResolveLocked(host: host, preferIPv6: false, retried: false)
+                    return
+                }
                 targetHost = resolved
             } else {
                 targetHost = Self.ipString(targetIP)
@@ -350,6 +358,7 @@ extension NativeL3Tunnel {
             return
         }
 
+        reclaimDirectTCPFlowsUnderCapLocked(now: now)
         while directTCPFlows.count >= Self.maxDirectTCPFlows,
               let oldest = directTCPFlows.min(by: { $0.value.lastActive < $1.value.lastActive })?.key {
             closeDirectTCPFlowLocked(flowID: oldest, abort: true)
@@ -358,10 +367,10 @@ extension NativeL3Tunnel {
         let targetHost: String
         if let host {
             guard let resolved = resolveDirectTargetHostLocked(host: host, preferIPv6: false, now: now) else {
-                if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: packet) {
-                    localReplies.append(rst)
-                    localProtocols.append(Self.protoV4)
-                }
+                enqueuePendingDirectTCPResolveLocked(
+                    host: host, preferIPv6: false, packet: packet, ihl: ihl,
+                    targetIPv4: targetIP, targetIPv6: Data(), targetPort: targetPort, now: now
+                )
                 return
             }
             targetHost = resolved
@@ -393,11 +402,12 @@ extension NativeL3Tunnel {
         }
         // Immediately bind the new listening socket to this SYN's 4-tuple before any next SYN in the same batch.
         _ = dsvpn_l4_poll(l4Stack, Int64(now * 1000))
+        markL4ActivityLocked()
         startDirectTCPReadLocked(flow: flow)
     }
 
     func startDirectTCPReadLocked(flow: DirectTCPFlow) {
-        guard running, !flow.reading, !flow.eofFromServer, flow.pendingToApp.isEmpty else { return }
+        guard running, !flow.reading, !flow.eofFromServer, flow.pendingToApp.isEmpty, totalPendingToAppBytes < Self.maxGlobalPendingToAppBytes else { return }
         flow.reading = true
         let flowID = flow.flowID
         let handleChunk: (Data?, Bool) -> Void = { [weak self] data, isEOF in
@@ -407,12 +417,13 @@ extension NativeL3Tunnel {
                     guard self.running, let cur = self.directTCPFlows[flowID], let l4Stack = self.l4Stack else { return }
                     cur.reading = false
                     cur.lastActive = ProcessInfo.processInfo.systemUptime
+                    self.markL4ActivityLocked()
                     if let data, !data.isEmpty {
                         self.statsLock.withLock {
                             $0.rx &+= UInt64(data.count)
                             $0.pOut &+= 1
                         }
-                        cur.pendingToApp.append(data)
+                        self.appendPendingToAppLocked(data, to: cur)
                         self.drainDirectTCPToAppLocked(flow: cur, l4Stack: l4Stack)
                         self.pollL4AndPumpLocked()
                     }
@@ -450,12 +461,7 @@ extension NativeL3Tunnel {
                 return Int(dsvpn_l4_tcp_send(l4Stack, flow.flowID, base, chunkCount))
             }
             if written <= 0 { break }
-            flow.pendingToApp.removeFirst(written)
-            if flow.pendingToApp.isEmpty {
-                flow.pendingToApp = Data()
-            } else if flow.pendingToApp.startIndex >= 4096 {
-                flow.pendingToApp = Data(flow.pendingToApp)
-            }
+            consumePendingToAppLocked(written, from: flow)
         }
         if flow.pendingToApp.isEmpty && flow.eofFromServer {
             dsvpn_l4_tcp_close(l4Stack, flow.flowID)
@@ -537,6 +543,7 @@ extension NativeL3Tunnel {
                 flow.pendingWrite.append(chunk)
                 totalPendingWriteBytes += n
                 flow.lastActive = ProcessInfo.processInfo.systemUptime
+                markL4ActivityLocked()
                 statsLock.withLock {
                     $0.tx &+= UInt64(n)
                     $0.pIn &+= 1
@@ -553,6 +560,11 @@ extension NativeL3Tunnel {
             let st = dsvpn_l4_tcp_state(l4Stack, flowID)
             if st <= 0 || (st == 3 && flow.eofFromApp && flow.eofFromServer) {
                 closeDirectTCPFlowLocked(flowID: flowID, abort: false)
+            }
+        }
+        if totalPendingToAppBytes < Self.maxGlobalPendingToAppBytes {
+            for flow in directTCPFlows.values where !flow.reading && !flow.eofFromServer && flow.pendingToApp.isEmpty {
+                startDirectTCPReadLocked(flow: flow)
             }
         }
         if needSecondPoll {
@@ -609,8 +621,53 @@ extension NativeL3Tunnel {
         }
     }
 
+    func appendPendingToAppLocked(_ data: Data, to flow: DirectTCPFlow) {
+        guard !data.isEmpty else { return }
+        flow.pendingToApp.append(data)
+        totalPendingToAppBytes += data.count
+    }
+
+    func consumePendingToAppLocked(_ count: Int, from flow: DirectTCPFlow) {
+        guard count > 0 else { return }
+        let removed = min(count, flow.pendingToApp.count)
+        flow.pendingToApp.removeFirst(removed)
+        totalPendingToAppBytes = max(0, totalPendingToAppBytes - removed)
+        if flow.pendingToApp.isEmpty {
+            flow.pendingToApp = Data()
+        } else if flow.pendingToApp.startIndex >= 4096 {
+            flow.pendingToApp = Data(flow.pendingToApp)
+        }
+    }
+
+    func reclaimDirectTCPFlowsUnderCapLocked(now: TimeInterval) {
+        guard directTCPFlows.count >= Self.directTCPReclaimThreshold else { return }
+        if let l4Stack {
+            let closing = directTCPFlows
+                .filter { (id, _) in
+                    let st = dsvpn_l4_tcp_state(l4Stack, id)
+                    return st <= 0 || st == 3
+                }
+                .sorted { $0.value.lastActive < $1.value.lastActive }
+                .map(\.key)
+            for id in closing where directTCPFlows.count >= Self.directTCPReclaimThreshold {
+                closeDirectTCPFlowLocked(flowID: id, abort: true)
+            }
+        }
+        if directTCPFlows.count >= Self.directTCPReclaimThreshold {
+            let stale = directTCPFlows
+                .filter { now - $0.value.lastActive >= 30.0 }
+                .sorted { $0.value.lastActive < $1.value.lastActive }
+                .map(\.key)
+            for id in stale where directTCPFlows.count >= Self.directTCPReclaimThreshold {
+                closeDirectTCPFlowLocked(flowID: id, abort: true)
+            }
+        }
+    }
+
     func closeDirectTCPFlowLocked(flowID: UInt64, abort: Bool) {
         guard let flow = directTCPFlows.removeValue(forKey: flowID) else { return }
+        totalPendingToAppBytes = max(0, totalPendingToAppBytes - flow.pendingToApp.count)
+        flow.pendingToApp = Data()
         directTCPTuples.removeValue(forKey: flow.tupleKey)
         flow.cancel()
         if let l4Stack {
@@ -633,6 +690,7 @@ extension NativeL3Tunnel {
         }
         directTCPFlows.removeAll(keepingCapacity: !releaseCapacity)
         directTCPTuples.removeAll(keepingCapacity: !releaseCapacity)
+        totalPendingToAppBytes = 0
         if hadFlows {
             drainL4RepliesLocked()
         }
@@ -880,17 +938,109 @@ extension NativeL3Tunnel {
     }
 
     func resolveDirectTargetHostLocked(host: String, preferIPv6: Bool, now: TimeInterval) -> String? {
+        if Self.isIPLiteral(host) { return host }
+        let key = host.lowercased()
         let staleHorizon = Self.directDNSStaleGraceSeconds
         if preferIPv6 {
-            if let v6 = directDNSv6Cache[host], v6.expiresAt > now { return v6.ip }
-            if let v4 = directDNSCache[host], v4.expiresAt > now { return v4.ip }
-            if let v6 = directDNSv6Cache[host], v6.expiresAt + staleHorizon > now { return v6.ip }
-            if let v4 = directDNSCache[host], v4.expiresAt + staleHorizon > now { return v4.ip }
+            if let v6 = directDNSv6Cache[key] ?? directDNSv6Cache[host], v6.expiresAt > now { return v6.ip }
+            if let v4 = directDNSCache[key] ?? directDNSCache[host], v4.expiresAt > now { return v4.ip }
+            if let v6 = directDNSv6Cache[key] ?? directDNSv6Cache[host], v6.expiresAt + staleHorizon > now { return v6.ip }
+            if let v4 = directDNSCache[key] ?? directDNSCache[host], v4.expiresAt + staleHorizon > now { return v4.ip }
         } else {
-            if let v4 = directDNSCache[host], v4.expiresAt > now { return v4.ip }
-            if let v4 = directDNSCache[host], v4.expiresAt + staleHorizon > now { return v4.ip }
+            if let v4 = directDNSCache[key] ?? directDNSCache[host], v4.expiresAt > now { return v4.ip }
+            if let v4 = directDNSCache[key] ?? directDNSCache[host], v4.expiresAt + staleHorizon > now { return v4.ip }
         }
-        return host
+        return nil
+    }
+
+    private static func isIPLiteral(_ value: String) -> Bool {
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, value, &addr4) == 1 { return true }
+        var addr6 = in6_addr()
+        return inet_pton(AF_INET6, value, &addr6) == 1
+    }
+
+    func enqueuePendingDirectTCPResolveLocked(
+        host: String,
+        preferIPv6: Bool,
+        packet: Data,
+        ihl: Int,
+        targetIPv4: UInt32,
+        targetIPv6: Data,
+        targetPort: UInt16,
+        now: TimeInterval
+    ) {
+        let key = host.lowercased()
+        var list = pendingDirectTCPResolve[key] ?? []
+        if pendingDirectTCPResolve.count >= 64 && pendingDirectTCPResolve[key] == nil {
+            if let oldestKey = pendingDirectTCPResolve.min(by: {
+                ($0.value.first?.createdAt ?? 0) < ($1.value.first?.createdAt ?? 0)
+            })?.key {
+                pendingDirectTCPResolve.removeValue(forKey: oldestKey)
+            }
+        }
+        if list.count < 16 {
+            list.append(PendingDirectTCPResolve(
+                host: host, preferIPv6: preferIPv6, packet: packet, ihl: ihl,
+                targetIPv4: targetIPv4, targetIPv6: targetIPv6, targetPort: targetPort, createdAt: now
+            ))
+            pendingDirectTCPResolve[key] = list
+        }
+        triggerInternalDirectResolveLocked(host: host, preferIPv6: preferIPv6, retried: false)
+        markL4ActivityLocked()
+    }
+
+    func triggerInternalDirectResolveLocked(host: String, preferIPv6: Bool, retried: Bool) {
+        let key = host.lowercased()
+        if !retried, inFlightDirectResolveTxIDs.values.contains(where: { $0.host == key && $0.preferIPv6 == preferIPv6 }) {
+            return
+        }
+        guard let dns = ensureDirectDNSSessionLocked() else { return }
+        if inFlightDirectResolveTxIDs.count >= 128,
+           let oldest = inFlightDirectResolveTxIDs.min(by: { $0.value.sentAt < $1.value.sentAt })?.key {
+            inFlightDirectResolveTxIDs.removeValue(forKey: oldest)
+        }
+        nextDirectDNSTxID = nextDirectDNSTxID &+ 1
+        if nextDirectDNSTxID == 0 { nextDirectDNSTxID = 1 }
+        let txID = nextDirectDNSTxID
+        let qtype: UInt16 = preferIPv6 ? 28 : 1
+        guard let payload = buildDNSQueryPayload(qname: host, qtype: qtype, txID: txID) else { return }
+        inFlightDirectResolveTxIDs[txID] = (host: key, preferIPv6: preferIPv6, sentAt: ProcessInfo.processInfo.systemUptime, retried: retried)
+        dns.writeDatagram(payload) { _ in }
+    }
+
+    private func completeInternalDirectResolveLocked(host: String, preferIPv6: Bool, dnsPayload: Data, now: TimeInterval, provider: NEPacketTunnelProvider) {
+        let key = host.lowercased()
+        cacheDirectDNSAnswersLocked(qname: key, dnsPayload: dnsPayload, now: now)
+        guard let queued = pendingDirectTCPResolve.removeValue(forKey: key), !queued.isEmpty else { return }
+        var replies: [Data] = []
+        var protos: [NSNumber] = []
+        if resolveDirectTargetHostLocked(host: key, preferIPv6: preferIPv6, now: now) != nil {
+            for item in queued {
+                if item.preferIPv6 {
+                    handleDirectTCPv6Locked(
+                        host: item.host, targetIPv6: item.targetIPv6, targetPort: item.targetPort,
+                        packet: item.packet, localReplies: &replies, localProtocols: &protos
+                    )
+                } else {
+                    handleDirectTCPLocked(
+                        host: item.host, targetIP: item.targetIPv4, targetPort: item.targetPort,
+                        packet: item.packet, ihl: item.ihl, localReplies: &replies, localProtocols: &protos
+                    )
+                }
+            }
+            pollL4AndPumpLocked()
+        } else {
+            for item in queued {
+                if let rst = L3PacketFilterRuntime.buildTCPRstResponse(request: item.packet) {
+                    replies.append(rst)
+                    protos.append(item.preferIPv6 ? Self.protoV6 : Self.protoV4)
+                }
+            }
+        }
+        if !replies.isEmpty {
+            provider.packetFlow.writePackets(replies, withProtocols: protos)
+        }
     }
 
     private static func extractDirectDNSQuestionType(dnsPayload: Data, offset: Int) -> UInt16? {
@@ -976,7 +1126,6 @@ extension NativeL3Tunnel {
         let keep = !releaseCapacity
         proxyDNSCache.removeAll(keepingCapacity: keep)
         inFlightProxyDNS.removeAll(keepingCapacity: keep)
-        inFlightProxyDoH.removeAll(keepingCapacity: keep)
         pendingProxyDNAT.removeAll(keepingCapacity: keep)
         proxyRevDNAT.removeAll(keepingCapacity: keep)
         directDNSCache.removeAll(keepingCapacity: keep)

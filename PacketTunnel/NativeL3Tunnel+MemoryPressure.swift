@@ -64,6 +64,7 @@ extension NativeL3Tunnel {
         if isCritical {
             directDNSCache.removeAll(keepingCapacity: false)
             directDNSv6Cache.removeAll(keepingCapacity: false)
+            directDNSPacketCache.removeAll(keepingCapacity: false)
             proxyDNSCache.removeAll(keepingCapacity: false)
             proxyDNSv6Cache.removeAll(keepingCapacity: false)
             sniCheckedFlows.removeAll(keepingCapacity: false)
@@ -72,9 +73,6 @@ extension NativeL3Tunnel {
             sniReassemblyQUIC.removeAll(keepingCapacity: false)
             pendingProxyDNAT.removeAll(keepingCapacity: false)
             pendingProxyDNATv6.removeAll(keepingCapacity: false)
-            dohSession?.invalidateAndCancel()
-            dohSession = nil
-            inFlightDirectDoHCount = 0
             if let session = inTunnelDoTSession,
                session.queuedQueries.isEmpty && session.inFlightByTxID.isEmpty {
                 teardownPersistentDoTSessionLocked(fallbackPending: false)
@@ -83,6 +81,7 @@ extension NativeL3Tunnel {
             let now = ProcessInfo.processInfo.systemUptime
             directDNSCache = directDNSCache.filter { $0.value.expiresAt > now }
             directDNSv6Cache = directDNSv6Cache.filter { $0.value.expiresAt > now }
+            directDNSPacketCache = directDNSPacketCache.filter { $0.value.expiresAt > now }
             proxyDNSCache = proxyDNSCache.filter { $0.value.expiresAt > now }
             proxyDNSv6Cache = proxyDNSv6Cache.filter { $0.value.expiresAt > now }
             if sniCheckedFlows.count > 256 {

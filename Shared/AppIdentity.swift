@@ -5,7 +5,7 @@ import os
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.82"
+    static let fallbackVersion = "3.0.84"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -56,22 +56,30 @@ enum AppIdentity {
         return "\(effectiveBundleID).PacketTunnel"
     }
 
-    private static let adoptedAppGroupLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private static let appGroupStateLock = OSAllocatedUnfairLock<(adopted: String?, cachedDefault: String?)>(initialState: (nil, nil))
 
     /// Adopts the host app's verified App Group inside PacketTunnel to eliminate p12 re-signing split-brain.
     static func adoptProviderAppGroup(_ candidate: String?) {
         guard let candidate, !candidate.isEmpty,
               FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil else { return }
-        adoptedAppGroupLock.withLock { $0 = candidate }
+        appGroupStateLock.withLock { $0.adopted = candidate }
     }
 
     static var effectiveAppGroup: String {
-        if let adopted = adoptedAppGroupLock.withLock({ $0 }) { return adopted }
-        return defaultEffectiveAppGroup
+        if let existing = appGroupStateLock.withLock({ $0.adopted ?? $0.cachedDefault }) {
+            return existing
+        }
+        let resolved = computeDefaultEffectiveAppGroup()
+        return appGroupStateLock.withLock { st in
+            if let adopted = st.adopted { return adopted }
+            if let cached = st.cachedDefault { return cached }
+            st.cachedDefault = resolved
+            return resolved
+        }
     }
 
-    /// Resolves and caches the default App Group deterministically, prioritizing the bundle-matched group.
-    private static let defaultEffectiveAppGroup: String = {
+    /// Resolves the default App Group deterministically, prioritizing the bundle-matched group.
+    private static func computeDefaultEffectiveAppGroup() -> String {
         let fm = FileManager.default
         let derived = "group.\(effectiveBundleID)"
         if fm.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
@@ -94,7 +102,7 @@ enum AppIdentity {
             }
         }
         return provisioningGroups.first ?? appGroup
-    }()
+    }
 
     /// Resolves a valid Keychain Access Group matching the signed P12 Team ID and entitlements.
     static var effectiveKeychainGroup: String? {

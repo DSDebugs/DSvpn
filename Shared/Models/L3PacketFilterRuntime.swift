@@ -105,7 +105,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         if let hit = stateLock.withLock({ $0.fakeIPv4DecisionCache[fakeIP] }) {
             return hit
         }
-        let match = index.domainMatch(qname) ?? ((qname == "cn" || qname.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+        let match = index.domainMatch(qname)
         let decision = (action: match?.action ?? finalAction, detail: match?.kind ?? "FINAL")
         cacheFakeIPv4Decision(fakeIP, action: decision.action, detail: decision.detail)
         return decision
@@ -124,7 +124,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         if let hit = stateLock.withLock({ $0.fakeIPv6DecisionCache[fakeIPv6] }) {
             return hit
         }
-        let match = index?.domainMatch(qname) ?? ((qname == "cn" || qname.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+        let match = index?.domainMatch(qname)
         let decision = (action: match?.action ?? finalAction, detail: match?.kind ?? "FINAL")
         cacheFakeIPv6Decision(fakeIPv6, action: decision.action, detail: decision.detail)
         return decision
@@ -132,10 +132,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
 
     func matchDomainForSNI(_ host: String) -> (action: RuleAction, kind: String)? {
         guard let index else { return nil }
-        if let m = index.domainMatch(host) { return m }
-        let lower = host.lowercased()
-        if lower == "cn" || lower.hasSuffix(".cn") { return (.direct, "CN-TLD") }
-        return nil
+        return index.domainMatch(host)
     }
 
     /// Promotes a single real IPv4 address (e.g. discovered via SNI dynamic steering on HTTPDNS traffic)
@@ -360,7 +357,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                dnsNextHdr == 17, packet.count >= dnsL4Offset + 20,
                packet[dnsL4Offset + 2] == 0, packet[dnsL4Offset + 3] == 53,
                let (q, qtype) = Self.extractDNSQuery(packet: packet, dnsOffset: dnsL4Offset + 8) {
-                let match = index?.domainMatch(q) ?? ((q == "cn" || q.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+                let match = index?.domainMatch(q)
                 let effective = match?.action ?? finalAction
                 let detail = match?.kind ?? "FINAL"
                 if effective == .reject {
@@ -495,7 +492,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 if FakeIPPool.shouldBypassFakeIP(q) {
                     return .directDNS(qname: q, originalPacket: packet, ihl: ihl)
                 }
-                let match = index.domainMatch(q) ?? ((q == "cn" || q.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
+                let match = index.domainMatch(q)
                 let effective = match?.action ?? finalAction
                 let detail = match?.kind ?? "FINAL"
                 if effective == .reject {
