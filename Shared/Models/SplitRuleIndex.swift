@@ -153,6 +153,18 @@ final class SplitRuleIndex: @unchecked Sendable {
     func cidrs(for action: RuleAction, limit: Int) throws -> [IPv4CIDR] {
         let n = ips[Self.slot(action)].count; guard n <= limit else { throw Failure.budget }; return (0..<n).map { cidr(action, $0) }
     }
+    /// Non-throwing prefix-first reader: prioritizes broader supernets (/8~/24) over /32 leaves
+    /// so kernel route tables never overflow or drop broad proxy/reject blocks due to fine-grained leaves.
+    func cidrs(for action: RuleAction, maxCount: Int) -> (cidrs: [IPv4CIDR], truncated: Int) {
+        let n = ips[Self.slot(action)].count
+        guard maxCount > 0 else { return ([], n) }
+        guard n > maxCount else { return ((0..<n).map { cidr(action, $0) }, 0) }
+        let sorted = (0..<n).map { cidr(action, $0) }.sorted {
+            if $0.prefix != $1.prefix { return $0.prefix < $1.prefix }
+            return $0.network < $1.network
+        }
+        return (Array(sorted.prefix(maxCount)), n - maxCount)
+    }
     func safeDirectCIDRs(limit: Int) -> [IPv4CIDR] {
         guard limit > 0, !hasProtectedDomainRules, finalAction != .reject else { return [] }
         var result: [IPv4CIDR] = []
@@ -164,6 +176,7 @@ final class SplitRuleIndex: @unchecked Sendable {
         }
         return result
     }
+    func overlaps(_ c: IPv4CIDR, action a: RuleAction) -> Bool { overlaps(c, a) }
     private func overlaps(_ c: IPv4CIDR, _ a: RuleAction) -> Bool {
         var lo = 0, hi = ips[Self.slot(a)].count
         while lo < hi { let m = (lo+hi)/2; if cidr(a,m).end < c.start { lo = m+1 } else { hi = m } }

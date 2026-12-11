@@ -52,6 +52,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeAccount: WARPAccount?
     private var activePolicy: ProviderRoutingPolicy = .global
     private var installedSettings: NEPacketTunnelNetworkSettings?
+    private var activeRouteMode: RouteCaptureMode = .global
+    private var activeIncludedRoutes: Int = 1
+    private var activeExcludedRoutes: Int = 0
     private var settingsOutcomeUnknown = false
     private var settingsGeneration: UInt64 = 0
     private var isApplyingSettingsOrSwitching = false
@@ -121,8 +124,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let isCellularStart = self.defaultPath?.isExpensive ?? false
                 let mtu = preferences.effectiveMTU(for: family, isWiFi: !isCellularStart)
                 let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode, verifyDigest: false)
-                let settings = try TunnelNetworkSettings.makeNativeL3(endpoint: endpoint, account: account, mtu: mtu,
+                let routePlan = try TunnelNetworkSettings.makeNativeL3Plan(endpoint: endpoint, account: account, mtu: mtu,
                     preferences: preferences, policy: policy, useL4FakeIP: true)
+                let settings = routePlan.settings
                 applyNetworkSettings(settings) { [weak self] result in
                     guard let self else {
                         completionHandler(WARPError.message("隧道已释放。"))
@@ -143,7 +147,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             cache: cache,
                             mtu: mtu,
                             policy: policy,
-                            settings: settings,
+                            routePlan: routePlan,
                             indexStamp: indexStamp,
                             settingsStamp: settingsStamp,
                             completionHandler: completionHandler
@@ -167,13 +171,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         cache: NodeCache,
         mtu: Int,
         policy: ProviderRoutingPolicy,
-        settings: NEPacketTunnelNetworkSettings,
+        routePlan: TunnelRoutePlan,
         indexStamp: Date?,
         settingsStamp: Date?,
         completionHandler: @escaping (Error?) -> Void
     ) {
         do {
-                installedSettings = settings
+                installedSettings = routePlan.settings
+                activeRouteMode = routePlan.mode
+                activeIncludedRoutes = routePlan.includedCount
+                activeExcludedRoutes = routePlan.excludedCount
                 activeAccount = account
                 activePolicy = policy
                 appliedMTU = mtu
@@ -246,16 +253,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                     let desiredMTU = self.preferences.effectiveMTU(for: self.preferences.addressFamily, isWiFi: false)
                                     if !self.isApplyingSettingsOrSwitching, currentMTU > desiredMTU, let state = self.runtimeState, let account = self.activeAccount, let engine = self.nativeL3 {
                                         engine.configureMTU(desiredMTU)
-                                        if let nextSettings = try? TunnelNetworkSettings.makeNativeL3(
+                                        if let nextPlan = try? TunnelNetworkSettings.makeNativeL3Plan(
                                             endpoint: state.endpoint, account: account, mtu: desiredMTU,
                                             preferences: self.preferences, policy: self.activePolicy,
                                             dynamicDirectIPv4s: engine.directRouteIPs(), useL4FakeIP: true
                                         ) {
-                                            self.applyNetworkSettings(nextSettings) { [weak self] result in
+                                            self.applyNetworkSettings(nextPlan.settings) { [weak self] result in
                                                 guard let self else { return }
                                                 switch result {
                                                 case .success:
-                                                    self.installedSettings = nextSettings
+                                                    self.installedSettings = nextPlan.settings
+                                                    self.activeRouteMode = nextPlan.mode
+                                                    self.activeIncludedRoutes = nextPlan.includedCount
+                                                    self.activeExcludedRoutes = nextPlan.excludedCount
                                                     self.appliedMTU = desiredMTU
                                                     Diagnostics.record("MTU downshifted \(currentMTU) -> \(desiredMTU) on cellular switch", process: "tunnel")
                                                 case .failure(let error):
@@ -283,7 +293,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 runtimeState = state
                 runningCache = cache
                 let rssMB = Self.processMemoryFootprint() / 1_048_576
-                Diagnostics.record("tunnel started core=BoringTun-L3 mtu=\(mtu) routing=\(preferences.routing.mode.rawValue) rss=\(rssMB)MiB", process: "tunnel")
+                Diagnostics.record("tunnel started core=BoringTun-L3 mtu=\(mtu) routing=\(preferences.routing.mode.rawValue) route=\(routePlan.mode.summary) included=\(routePlan.includedCount) excluded=\(routePlan.excludedCount) rss=\(rssMB)MiB", process: "tunnel")
                 completionHandler(nil)
             } catch {
                 cleanup()
@@ -392,6 +402,49 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 3. Lightweight stat()-only check for split rules or mode updates
         if maintenanceIntervalMs >= 10_000 || maintenanceTickCount % 2 == 0 {
             checkAndApplyExternalRoutingChanges()
+        }
+
+        // 3.5 Throttled dynamic direct-route refresh for split(FINAL=.proxy) without strict mode
+        if case .split(let index) = activePolicy,
+           index.finalAction == .proxy,
+           preferences.privacyMode != .strict,
+           !settingsOutcomeUnknown,
+           !isApplyingSettingsOrSwitching,
+           let account = activeAccount,
+           let currentEndpoint = selected {
+            let directVer = nativeL3.directRouteVersion()
+            let delta = directVer &- lastDirectRouteVersion
+            let now = ProcessInfo.processInfo.systemUptime
+            if delta >= 8 && (now - lastDirectRouteRefreshUptime >= 60.0) {
+                let learned = nativeL3.directRouteIPs()
+                if learned.count >= 8 {
+                    let isCellular = lastPathExpensive ?? (defaultPath?.isExpensive ?? false)
+                    let mtu = appliedMTU ?? preferences.effectiveMTU(for: preferences.addressFamily, isWiFi: !isCellular)
+                    if let plan = try? TunnelNetworkSettings.makeNativeL3Plan(
+                        endpoint: currentEndpoint, account: account, mtu: mtu,
+                        preferences: preferences, policy: activePolicy,
+                        dynamicDirectIPv4s: learned, useL4FakeIP: true
+                    ) {
+                        isApplyingSettingsOrSwitching = true
+                        applyNetworkSettings(plan.settings) { [weak self] result in
+                            guard let self else { return }
+                            self.isApplyingSettingsOrSwitching = false
+                            self.lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
+                            switch result {
+                            case .success:
+                                self.lastDirectRouteVersion = directVer
+                                self.installedSettings = plan.settings
+                                self.activeRouteMode = plan.mode
+                                self.activeIncludedRoutes = plan.includedCount
+                                self.activeExcludedRoutes = plan.excludedCount
+                                Diagnostics.record("dynamic direct routes refreshed count=\(learned.count) mode=\(plan.mode.summary)", process: "tunnel")
+                            case .failure(let error):
+                                Diagnostics.record("dynamic direct routes refresh failed: \(error.localizedDescription)", process: "tunnel")
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 4. In-extension blackhole watchdog (TX rising + 0 RX for >= 8s -> auto-failover without main app)
@@ -692,7 +745,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         switchDirWatcher?.cancel()
         switchDirWatcher = nil
         settingsOutcomeUnknown = false
-        installedSettings = nil; activeAccount = nil; activePolicy = .global
+        installedSettings = nil; activeRouteMode = .global; activeIncludedRoutes = 1; activeExcludedRoutes = 0; activeAccount = nil; activePolicy = .global
         runtimeState = nil; runningCache = nil; tunOpenCount = 0; started = nil
     }
 
@@ -758,6 +811,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "dnsIssued": !preferences.doNotSetDNS,
                 "dnsLeakProtection": preferences.dnsLeakProtection,
                 "privacyMode": preferences.privacyMode.rawValue,
+                "routeMode": activeRouteMode.summary,
+                "includedRoutes": activeIncludedRoutes,
+                "excludedRoutes": activeExcludedRoutes,
                 "packetsFromSystem": s?.packetsFromSystem ?? 0,
                 "packetsToSystem": s?.packetsToSystem ?? 0,
                 "memoryBytes": Self.processMemoryFootprint(),
@@ -850,8 +906,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let mtu = next.settings.effectiveMTU(for: next.settings.addressFamily, isWiFi: !isCellularCommit)
                 nativeL3.configureMTU(mtu)
                 let learned = nativeL3.directRouteIPs()
-                let target = try TunnelNetworkSettings.makeNativeL3(endpoint: next.endpoint, account: account, mtu: mtu,
+                let targetPlan = try TunnelNetworkSettings.makeNativeL3Plan(endpoint: next.endpoint, account: account, mtu: mtu,
                     preferences: next.settings, policy: policy, dynamicDirectIPv4s: learned, useL4FakeIP: true)
+                let target = targetPlan.settings
                 let union: NEPacketTunnelNetworkSettings? = changeEndpoint
                     ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
                         preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned, useL4FakeIP: true) : nil
@@ -930,6 +987,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         self.lastDirectRouteRefreshUptime = ProcessInfo.processInfo.systemUptime
                         self.activeAccount = account
                         self.installedSettings = target
+                        self.activeRouteMode = targetPlan.mode
+                        self.activeIncludedRoutes = targetPlan.includedCount
+                        self.activeExcludedRoutes = targetPlan.excludedCount
                         self.appliedMTU = mtu
                         self.selected = next.endpoint
                         self.preferences = next.settings

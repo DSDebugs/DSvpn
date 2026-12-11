@@ -177,6 +177,11 @@ extension VPNModel {
             let reply = try? await ProviderMessageClient.send(Data("status".utf8), timeout: 5) { try session.sendProviderMessage($0, responseHandler: $1) }
             if let reply, let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] {
                 text += "Provider MTU: \(object["mtu"] ?? "") · DNS issued: \(object["dnsIssued"] ?? "")\n端点：\(object["endpoint"] ?? "")\n上行包：\(object["packetsFromSystem"] ?? 0) · 下行包：\(object["packetsToSystem"] ?? 0)\n内存：\((object["memoryBytes"] as? Int64 ?? 0) / 1024 / 1024) MB\n"
+                if let routeMode = object["routeMode"] as? String {
+                    let inc = object["includedRoutes"] as? Int ?? 0
+                    let exc = object["excludedRoutes"] as? Int ?? 0
+                    text += "路由姿态：\(routeMode) · 包含：\(inc) · 排除：\(exc)\n"
+                }
                 if let runtime = object["runtime"], let data = try? JSONSerialization.data(withJSONObject: runtime),
                    let state = try? JSONDecoder().decode(ActiveTunnelState.self, from: data) {
                     text += "Live tunnel: session=\(state.sessionID) revision=\(state.revision) tunOpens=\(state.tunOpenCount) endpoint=\(state.endpoint.id) started=\(state.startedAt.timeIntervalSince1970)\n"

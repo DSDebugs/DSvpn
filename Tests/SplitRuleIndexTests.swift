@@ -112,4 +112,23 @@ final class SplitRuleIndexTests: XCTestCase {
             XCTAssertEqual(rejReply[31] & 15, 3)
         } else { XCTFail("expected NXDOMAIN for ads.example") }
     }
+
+    func testPrefixFirstCIDRBudgetAndOverlaps() throws {
+        func c(_ s: String) -> IPv4CIDR { IPv4CIDR(cidrString: s)! }
+        let leaves = (0..<10).map { IPv4CIDR(network: 0x01000000 + UInt32($0 * 2), prefix: 32) }
+        let supernets = [c("8.0.0.0/8"), c("198.51.100.0/24"), c("203.0.113.0/24")]
+        let idx = try index(policy([], ips: [[], leaves + supernets, [c("192.0.2.0/24")]]))
+
+        let res = idx.cidrs(for: .proxy, maxCount: 5)
+        XCTAssertEqual(res.truncated, 8)
+        XCTAssertEqual(res.cidrs.count, 5)
+        XCTAssertEqual(res.cidrs[0], c("8.0.0.0/8"))
+        XCTAssertEqual(res.cidrs[1], c("198.51.100.0/24"))
+        XCTAssertEqual(res.cidrs[2], c("203.0.113.0/24"))
+        XCTAssertTrue(res.cidrs[3].prefix == 32 && res.cidrs[4].prefix == 32)
+
+        XCTAssertTrue(idx.overlaps(c("8.8.8.0/24"), action: .proxy))
+        XCTAssertTrue(idx.overlaps(c("192.0.2.128/25"), action: .reject))
+        XCTAssertFalse(idx.overlaps(c("172.16.0.0/16"), action: .proxy))
+    }
 }

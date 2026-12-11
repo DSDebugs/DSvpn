@@ -28,12 +28,51 @@ enum ProviderRoutingPolicy {
     }
 }
 
+enum RouteCaptureMode: Equatable, Sendable {
+    case global
+    case kernelBypass(included: Int, budget: Int, truncatedReject: Int)
+    case fullCapture(reason: String)
+
+    var summary: String {
+        switch self {
+        case .global:
+            return "global"
+        case .kernelBypass(let included, let budget, let truncatedReject):
+            if truncatedReject > 0 {
+                return "kernel-bypass(included=\(included)/\(budget), truncatedReject=\(truncatedReject))"
+            }
+            return "kernel-bypass(included=\(included)/\(budget))"
+        case .fullCapture(let reason):
+            return "full-capture(reason=\(reason))"
+        }
+    }
+}
+
+struct TunnelRoutePlan: @unchecked Sendable {
+    let settings: NEPacketTunnelNetworkSettings
+    let mode: RouteCaptureMode
+    let includedCount: Int
+    let excludedCount: Int
+}
+
 enum TunnelNetworkSettings {
     static let routeBudget = 350
+    static let includedRouteBudget = 1500
+    static let excludedRouteBudget = 350
 
     static func makeNativeL3(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings,
         policy: ProviderRoutingPolicy, systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [],
         dynamicDirectIPv4s: [IPv4CIDR] = [], useL4FakeIP: Bool = false) throws -> NEPacketTunnelNetworkSettings {
+        try makeNativeL3Plan(
+            endpoint: endpoint, account: account, mtu: mtu, preferences: preferences,
+            policy: policy, systemDNS: systemDNS, additionalEndpoints: additionalEndpoints,
+            dynamicDirectIPv4s: dynamicDirectIPv4s, useL4FakeIP: useL4FakeIP
+        ).settings
+    }
+
+    static func makeNativeL3Plan(endpoint: WARPEndpoint, account: WARPAccount, mtu: Int, preferences: UserSettings,
+        policy: ProviderRoutingPolicy, systemDNS: [String] = [], additionalEndpoints: [WARPEndpoint] = [],
+        dynamicDirectIPv4s: [IPv4CIDR] = [], useL4FakeIP: Bool = false) throws -> TunnelRoutePlan {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
         guard IPAddressFamily.ipv4.contains(account.ipv4) else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
         guard (policy.revision != nil) == (preferences.routing.mode == .split) else { throw WARPError.message("路由索引与模式不匹配。") }
@@ -57,6 +96,7 @@ enum TunnelNetworkSettings {
         var v6Includes: [NEIPv6Route] = [NEIPv6Route.default()]
         var v6Excludes: [NEIPv6Route] = []
         v4.includedRoutes = [NEIPv4Route.default()]
+        var routeMode: RouteCaptureMode = .global
         switch policy {
         case .global:
             // Global keeps LAN exceptions unless strict Kill Switch is enabled, and never leaks
@@ -85,48 +125,52 @@ enum TunnelNetworkSettings {
                     if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
                     return nil
                 }
-                // Kernel-bypass whitelist fast path: when finalAction == .direct (and not strict Kill Switch),
-                // capture ONLY FakeIP (198.18.0.0/15), DNS resolvers, and explicit proxy/reject CIDRs so 100%
-                // of domestic traffic flows natively through iOS Wi-Fi/5G without touching utun or PacketTunnel.
+                // Kernel-bypass whitelist fast path: when finalAction == .direct, capture ONLY
+                // P0 (FakeIP + DNS), P1 (.proxy CIDRs), and P2 (.reject CIDRs up to remaining budget)
+                // so domestic traffic flows natively through iOS Wi-Fi/5G without touching utun.
                 var appliedKernelBypass = false
                 if index.finalAction == .direct, !effectiveDoNotSetDNS {
                     let fakeIPv4PoolCIDR = IPv4CIDR(network: 0xC612_0000, prefix: 15) // 198.18.0.0/15
-                    var includeCIDRs = Set<IPv4CIDR>([fakeIPv4PoolCIDR])
-                    includeCIDRs.formUnion(dnsV4)
-                    if let proxyCIDRs = try? index.cidrs(for: .proxy, limit: routeBudget),
-                       let rejectCIDRs = try? index.cidrs(for: .reject, limit: routeBudget) {
-                        includeCIDRs.formUnion(proxyCIDRs)
-                        includeCIDRs.formUnion(rejectCIDRs)
-                        var v6BypassIncludes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map {
-                            NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
-                        }
-                        let addV6LocalExcludes = false
-                        if preferences.addressFamily == .ipv6 {
-                            v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
-                        }
-                        if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
-                            v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
-                            let directDNSExclusions: [NEIPv4Route] = Array(["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].compactMap { ip -> NEIPv4Route? in
-                                guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
-                                return cidr.neIPv4Route
-                            }.prefix(2))
-                            v4.excludedRoutes = directDNSExclusions + endpointExclusions
-                            v6Includes = v6BypassIncludes
-                            if addV6LocalExcludes {
-                                v6Excludes.append(contentsOf: [
-                                    NEIPv6Route(destinationAddress: "fe80::", networkPrefixLength: 10),
-                                    NEIPv6Route(destinationAddress: "fc00::", networkPrefixLength: 7)
-                                ])
-                            }
-                            appliedKernelBypass = true
-                        } else {
-                            Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "TunnelNetworkSettings")
-                                .warning("Kernel-bypass split routes exceeded budget (\(includeCIDRs.count + v6BypassIncludes.count)/\(routeBudget)); falling back to full-capture FakeIP mode.")
-                        }
-                    } else {
-                        Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "TunnelNetworkSettings")
-                            .warning("Split proxy/reject CIDR count exceeded routeBudget (\(routeBudget)); falling back to full-capture FakeIP mode.")
+                    var p0CIDRs = Set<IPv4CIDR>([fakeIPv4PoolCIDR])
+                    p0CIDRs.formUnion(dnsV4)
+                    var v6BypassIncludes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map {
+                        NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
                     }
+                    if preferences.addressFamily == .ipv6 {
+                        v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
+                    }
+                    let remainingAfterP0 = includedRouteBudget - p0CIDRs.count - v6BypassIncludes.count
+                    let proxySlice = index.cidrs(for: .proxy, maxCount: max(0, remainingAfterP0))
+                    var includeCIDRs = p0CIDRs
+                    includeCIDRs.formUnion(proxySlice.cidrs)
+                    if proxySlice.truncated == 0 && (includeCIDRs.count + v6BypassIncludes.count <= includedRouteBudget) {
+                        let remainingForReject = max(0, includedRouteBudget - includeCIDRs.count - v6BypassIncludes.count)
+                        let rejectSlice = index.cidrs(for: .reject, maxCount: remainingForReject)
+                        includeCIDRs.formUnion(rejectSlice.cidrs)
+                        while includeCIDRs.count + v6BypassIncludes.count > includedRouteBudget,
+                              let extra = rejectSlice.cidrs.last(where: { !p0CIDRs.contains($0) && !proxySlice.cidrs.contains($0) && includeCIDRs.contains($0) }) {
+                            includeCIDRs.remove(extra)
+                        }
+                        v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
+                        let directDNSExclusions: [NEIPv4Route] = Array(["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].compactMap { ip -> NEIPv4Route? in
+                            guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
+                            return cidr.neIPv4Route
+                        }.prefix(2))
+                        v4.excludedRoutes = directDNSExclusions + endpointExclusions
+                        v6Includes = v6BypassIncludes
+                        routeMode = .kernelBypass(
+                            included: includeCIDRs.count + v6BypassIncludes.count,
+                            budget: includedRouteBudget,
+                            truncatedReject: rejectSlice.truncated
+                        )
+                        appliedKernelBypass = true
+                    } else {
+                        routeMode = .fullCapture(reason: "proxy-cidr-overflow")
+                        Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "TunnelNetworkSettings")
+                            .warning("Split proxy CIDRs exceeded includedRouteBudget (\(includedRouteBudget)); falling back to full-capture FakeIP mode.")
+                    }
+                } else {
+                    routeMode = .fullCapture(reason: effectiveDoNotSetDNS ? "do-not-set-dns" : "final-\(index.finalAction.rawValue)")
                 }
                 if !appliedKernelBypass {
                     // Full-capture FakeIP mode (for finalAction == .proxy/.reject or strict Kill Switch).
@@ -143,9 +187,32 @@ enum TunnelNetworkSettings {
                             return cidr.neIPv4Route
                         }.prefix(2))
                         exclusions.append(contentsOf: directDNSExclusions)
+                        if index.finalAction == .proxy {
+                            let cnAndDynamic = CNExcludedRoutes.cnRoutes(limit: 200) + dynamicDirectIPv4s.map(\.neIPv4Route)
+                            let safeBypass = cnAndDynamic.filter { route in
+                                guard let cidr = Self.cidr(from: route), cidr.prefix > 0 else { return false }
+                                return !dnsV4.contains(where: { cidr.overlaps($0) })
+                                    && !index.overlaps(cidr, action: .proxy)
+                                    && !index.overlaps(cidr, action: .reject)
+                            }
+                            exclusions.append(contentsOf: safeBypass)
+                        }
                     }
                     exclusions.append(contentsOf: endpointExclusions)
-                    v4.excludedRoutes = exclusions
+                    var seen = Set<String>()
+                    let deduped = exclusions.filter { route in
+                        let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
+                        return seen.insert(key).inserted
+                    }
+                    if deduped.count > excludedRouteBudget {
+                        let mandatoryKeys = Set(endpointExclusions.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" })
+                        let mandatory = deduped.filter { mandatoryKeys.contains("\($0.destinationAddress)/\($0.destinationSubnetMask)") }
+                        let optional = deduped.filter { !mandatoryKeys.contains("\($0.destinationAddress)/\($0.destinationSubnetMask)") }
+                        let keepOptional = max(0, excludedRouteBudget - mandatory.count)
+                        v4.excludedRoutes = Array(optional.prefix(keepOptional)) + mandatory
+                    } else {
+                        v4.excludedRoutes = deduped
+                    }
                 }
             } else if index.finalAction == .direct {
                 guard !index.hasProtectedDomainRules, !effectiveDoNotSetDNS || !systemDNS.isEmpty else {
@@ -198,7 +265,12 @@ enum TunnelNetworkSettings {
         if !effectiveDoNotSetDNS {
             settings.dnsSettings = makeDNSSettings(preferences: preferences, policy: policy, fallbackServers: dnsServers)
         }
-        return settings
+        return TunnelRoutePlan(
+            settings: settings,
+            mode: routeMode,
+            includedCount: v4.includedRoutes?.count ?? 0,
+            excludedCount: v4.excludedRoutes?.count ?? 0
+        )
     }
 
     private static func makeDNSSettings(

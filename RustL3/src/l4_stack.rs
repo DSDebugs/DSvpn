@@ -330,6 +330,16 @@ pub unsafe extern "C" fn dsvpn_l4_poll(stack: *mut DSVPNL4Stack, now_ms: i64) ->
     st.last_poll_ms = clamped;
     let ts = Instant::from_millis(clamped);
     let _ = st.iface.poll(ts, &mut st.device, &mut st.sockets);
+    if st.flows.is_empty() && st.device.tx_queue.is_empty() && st.device.rx_queue.is_empty() {
+        if st.device.free_pool.len() > 8 {
+            st.device.free_pool.truncate(8);
+            st.device.free_pool.shrink_to_fit();
+        }
+        if st.device.rx_free_pool.len() > 8 {
+            st.device.rx_free_pool.truncate(8);
+            st.device.rx_free_pool.shrink_to_fit();
+        }
+    }
     st.device.tx_queue.len() as i32
 }
 
@@ -860,6 +870,22 @@ mod tests {
 
             dsvpn_l4_free(client);
             dsvpn_l4_free(server);
+        }
+    }
+
+    #[test]
+    fn idle_free_pools_shrink_to_budget() {
+        unsafe {
+            let stack = dsvpn_l4_new(1380);
+            assert!(!stack.is_null());
+            for _ in 0..24 {
+                (&mut *stack).device.free_pool.push(vec![0u8; 1500]);
+                (&mut *stack).device.rx_free_pool.push(vec![0u8; 1500]);
+            }
+            let _ = dsvpn_l4_poll(stack, 1000);
+            assert!((&*stack).device.free_pool.len() <= 8);
+            assert!((&*stack).device.rx_free_pool.len() <= 8);
+            dsvpn_l4_free(stack);
         }
     }
 }

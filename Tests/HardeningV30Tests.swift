@@ -287,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.84")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.1.0")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -545,5 +545,12 @@ final class HardeningV30Tests: XCTestCase {
         wait(for: [exp], timeout: 2.0)
         XCTAssertNil(txErr)
         XCTAssertEqual(events, ["union", "close", "reload", "close", "target", "save"])
+    }
+
+    func testV310RouteCaptureModeSummaryAndCounts() {
+        XCTAssertEqual(RouteCaptureMode.global.summary, "global")
+        XCTAssertEqual(RouteCaptureMode.kernelBypass(included: 120, budget: 1500, truncatedReject: 0).summary, "kernel-bypass(included=120/1500)")
+        XCTAssertEqual(RouteCaptureMode.kernelBypass(included: 1500, budget: 1500, truncatedReject: 14).summary, "kernel-bypass(included=1500/1500, truncatedReject=14)")
+        XCTAssertEqual(RouteCaptureMode.fullCapture(reason: "proxy-cidr-overflow").summary, "full-capture(reason=proxy-cidr-overflow)")
     }
 }
