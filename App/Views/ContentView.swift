@@ -6,7 +6,6 @@ struct ContentView: View {
     @Environment(\.colorScheme) var colorScheme
     @Namespace var routingSwitchNamespace
     @Namespace var protocolSwitchNamespace
-    @Namespace var privacySwitchNamespace
     @State var path: [Destination] = []
     @State var showingNodePicker = false
     private enum HomeAlert {
@@ -142,7 +141,6 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.28), value: model.connected)
         .animation(.easeInOut(duration: 0.25), value: model.showsPreparationDetail)
         .id(model.settings.language)
-        .disabled(model.preparingApp || model.authorizingVPN)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
@@ -186,7 +184,6 @@ struct ContentView: View {
                         .foregroundStyle(.primary)
                 }
                 .tint(.primary)
-                .disabled(model.preparingApp || model.authorizingVPN)
                 .accessibilityLabel(t("设置"))
                 .accessibilityIdentifier("settingsButton")
             }
@@ -307,7 +304,7 @@ struct ContentView: View {
                 .accessibilityLabel(t(model.active ? "断开连接" : "连接 WARP"))
                 .accessibilityValue(t(LocalizedText(model.statusLabel)))
                 .accessibilityIdentifier("connectButton")
-                .disabled(model.switching || model.disconnectingForOptimization || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
+                .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.disconnectingForOptimization || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
                 .sensoryFeedback(.success, trigger: model.connectSuccessFeedbackCount)
 
                 // Right: Status & Exit Info Stack
@@ -556,6 +553,8 @@ struct ContentView: View {
                             .strokeBorder(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.04), lineWidth: 0.75)
                     )
             )
+            .animation(.easeInOut(duration: 0.18), value: mode)
+            .sensoryFeedback(.selection, trigger: model.settings.privacyMode)
             .accessibilityIdentifier("homePrivacyModePicker")
 
             Text(t(LocalizedText(mode.homeShortCaption)))
@@ -581,9 +580,7 @@ struct ContentView: View {
             guard !isSelected else { return }
             var value = model.settings
             value.privacyMode = option
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                try? model.applySettings(value)
-            }
+            try? model.applySettings(value)
         } label: {
             Text(t(LocalizedText(option.label)))
                 .font(.caption.weight(isSelected ? .semibold : .medium))
@@ -595,9 +592,9 @@ struct ContentView: View {
                         privacyModeActivePill(option: option, isDark: isDark, pillTint: pillTint)
                     }
                 }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: model.settings.privacyMode)
     }
 
     @ViewBuilder
@@ -613,7 +610,6 @@ struct ContentView: View {
             .fill(LinearGradient(colors: [topColor, bottomColor], startPoint: .top, endPoint: .bottom))
             .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 0.75))
             .shadow(color: shadowBase.opacity(shadowOpacity), radius: 3, y: 1)
-            .matchedGeometryEffect(id: "privacyActivePill", in: privacySwitchNamespace)
     }
 
     func cardSurface(cornerRadius: CGFloat) -> some View {

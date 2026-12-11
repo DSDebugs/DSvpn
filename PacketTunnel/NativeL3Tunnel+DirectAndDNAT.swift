@@ -695,9 +695,10 @@ extension NativeL3Tunnel {
             pendingProxyDNAT[qname] = list
         }
 
-        // P1-01: Avoid URLSession DoH inside PacketTunnel (which routes through utun and deadlocks on FakeIP).
-        // Use persistent multiplexed In-Tunnel DoT (RFC 7858 port 853 over WARP) directly.
-        if privacyMode != .off {
+        // P1-01: In strict mode or explicit tls:// DNS, use persistent multiplexed In-Tunnel DoT (853 over WARP).
+        // In standard mode, proxy DNS is already encrypted end-to-end inside WireGuard, so direct in-tunnel UDP DNS
+        // avoids TCP-over-UDP head-of-line blocking and keeps multi-domain image/web loading snappy.
+        if useInTunnelDoT {
             if startInTunnelDoTQueryLocked(qname: qname, qtype: 1, handle: handle, outgoing: &outgoing) {
                 return nil
             }

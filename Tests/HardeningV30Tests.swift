@@ -7,8 +7,8 @@ final class HardeningV30Tests: XCTestCase {
         settings.mtu = 0
         // Backward-compatible property stays 1280
         XCTAssertEqual(settings.effectiveMTU, 1280)
-        // Smart path MTU: 1380 on IPv4 Wi-Fi, 1280 on cellular or IPv6
-        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: true), 1380)
+        // Safe path MTU: unified 1280 across Wi-Fi and cellular to prevent PMTU blackhole stalls
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: true), 1280)
         XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: false), 1280)
         XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: true), 1280)
         XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: false), 1280)
@@ -118,7 +118,7 @@ final class HardeningV30Tests: XCTestCase {
         let byID = Dictionary(uniqueKeysWithValues: cfg.subscriptions.map { ($0.id, $0.url) })
         XCTAssertEqual(byID[RuleSubscription.presetAdBlockID], "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml")
         XCTAssertEqual(byID[RuleSubscription.presetAIRulesID], "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt")
-        XCTAssertEqual(byID[RuleSubscription.presetOverseasProxyID], "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml")
+        XCTAssertEqual(byID[RuleSubscription.presetOverseasProxyID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt")
         XCTAssertEqual(byID[RuleSubscription.presetTelegramCIDRID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt")
     }
 
@@ -271,7 +271,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testRuleFetcherFallbackMirrors() {
-        let jsd = SplitRuleFetcher.fallbackURLs(for: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml")
+        let jsd = SplitRuleFetcher.fallbackURLs(for: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt")
         XCTAssertEqual(jsd.count, 2)
         XCTAssertTrue(jsd[0].hasPrefix("https://fastly.jsdelivr.net/gh/"))
         XCTAssertTrue(jsd[1].hasPrefix("https://testingcf.jsdelivr.net/gh/"))
@@ -287,7 +287,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.72")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "3.0.75")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -379,5 +379,49 @@ final class HardeningV30Tests: XCTestCase {
         let fullHTTP = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8) + chunkedPayload
         XCTAssertTrue(NodeQualityProbe.verified(fullHTTP))
         XCTAssertEqual(NodeQualityProbe.parseLocation(fullHTTP)?.colo, "SJC")
+    }
+
+    func testPrivacyModeToggleDoesNotInvalidateMeasurementFingerprint() {
+        var s = UserSettings()
+        s.privacyMode = .off
+        let fpOff = s.measurementFingerprint
+        s.privacyMode = .standard
+        let fpStd = s.measurementFingerprint
+        s.privacyMode = .strict
+        let fpStrict = s.measurementFingerprint
+        XCTAssertEqual(fpOff, fpStd)
+        XCTAssertEqual(fpStd, fpStrict)
+    }
+
+    func testCompileAndPublishHasNoHiddenBuiltInProxyDomains() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-pure-final-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let store = SplitRuleStore(home: tmp)
+        let compiled = try store.compileAndPublish(config: SplitRuleConfig.default())
+        XCTAssertEqual(compiled.finalAction, .direct)
+        XCTAssertTrue(compiled.effectiveDomainGroups.isEmpty)
+        let index = try store.loadIndex()
+        XCTAssertNil(index.domainMatch("www.youtube.com"))
+        XCTAssertNil(index.domainMatch("googlevideo.com"))
+    }
+
+    func testPresetSeedV6MigratesProxyLiteToLoyalsoldierProxy() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-seed-v6-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var legacy = SplitRuleConfig.default()
+        legacy.presetSeedVersion = 5
+        if let idx = legacy.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetOverseasProxyID }) {
+            legacy.subscriptions[idx].url = "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml"
+            legacy.subscriptions[idx].lastUpdatedAt = Date()
+        }
+        let store = SplitRuleStore(home: tmp)
+        try store.saveConfigChecked(legacy)
+        let migrated = store.loadConfig()
+        XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
+        let overseas = migrated.subscriptions.first(where: { $0.id == RuleSubscription.presetOverseasProxyID })
+        XCTAssertEqual(overseas?.url, "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt")
+        XCTAssertNil(overseas?.lastUpdatedAt)
     }
 }

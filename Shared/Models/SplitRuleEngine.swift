@@ -505,7 +505,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
             RuleSubscription(
                 id: presetOverseasProxyID,
                 name: "海外代理",
-                url: "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml",
+                url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt",
                 action: .proxy,
                 enabled: true,
                 updateInterval: .days3,
@@ -545,7 +545,7 @@ struct ParsedRuleSet: Codable, Sendable {
 }
 
 struct SplitRuleConfig: Codable, Equatable, Sendable {
-    static let currentPresetSeedVersion = 5
+    static let currentPresetSeedVersion = 6
 
     var subscriptions: [RuleSubscription]
     var finalAction: RuleAction
@@ -883,6 +883,21 @@ final class SplitRuleStore: @unchecked Sendable {
                     if let pair = urlUpgrades[config.subscriptions[i].id],
                        config.subscriptions[i].url.trimmingCharacters(in: .whitespacesAndNewlines) == pair.old {
                         config.subscriptions[i].url = pair.new
+                    }
+                }
+            }
+            if previousSeedVersion < 6 {
+                // v3.0.74 rule-source upgrade: switch built-in Overseas Proxy preset from ProxyLite (which excludes Google/YouTube)
+                // to Loyalsoldier/clash-rules proxy.txt (pure domain-suffix, 0 keywords, daily updated), and clear lastUpdatedAt
+                // so the new full list syncs immediately without overwriting any user-edited URL.
+                let oldProxyLite = "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ProxyLite/ProxyLite.yaml"
+                let newLoyalsoldier = "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt"
+                for i in config.subscriptions.indices {
+                    if config.subscriptions[i].id == RuleSubscription.presetOverseasProxyID,
+                       config.subscriptions[i].url.trimmingCharacters(in: .whitespacesAndNewlines) == oldProxyLite {
+                        config.subscriptions[i].url = newLoyalsoldier
+                        config.subscriptions[i].lastUpdatedAt = nil
+                        config.subscriptions[i].lastError = nil
                     }
                 }
             }

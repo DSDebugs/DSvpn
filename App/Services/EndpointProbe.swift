@@ -36,10 +36,25 @@ enum EndpointProbe {
         let maxWorkers = min(8, max(4, tier.workers))
         Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) workers=\(maxWorkers) engine=rust-pure", process: "probe")
         var waves = 0
+        var didResetCursorForSupplement = false
+        let minimumDesiredNodes = min(3, targetCount)
         while state.completed.count < targetCount {
             try Task.checkCancellation()
-            let remaining = state.candidates.dropFirst(state.cursor)
-            if state.pending.isEmpty && remaining.isEmpty { break }
+            var remaining = state.candidates.dropFirst(state.cursor)
+            if state.pending.isEmpty && remaining.isEmpty {
+                if !didResetCursorForSupplement,
+                   state.completed.count < minimumDesiredNodes,
+                   !state.candidates.isEmpty,
+                   now + 6 < deadline {
+                    didResetCursorForSupplement = true
+                    try await journal.resetCursorForSupplement()
+                    state = await journal.snapshot()
+                    remaining = state.candidates.dropFirst(state.cursor)
+                    Diagnostics.record("selection supplement reset cursor=0 completed=\(state.completed.count)/\(targetCount)", process: "probe")
+                } else {
+                    break
+                }
+            }
             do {
                 guard now < deadline else { throw BudgetReached() }
                 if state.pending.isEmpty || (waves == 1 && state.pending.count < targetCount && !remaining.isEmpty) {

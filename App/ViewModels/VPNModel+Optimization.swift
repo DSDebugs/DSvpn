@@ -954,13 +954,21 @@ extension VPNModel {
         }.min()
     }
 
-    /// Compares the lowest measured/probed latency across both AWG and WG caches and picks the faster protocol.
+    /// Compares both AWG and WG caches and picks the faster healthy protocol.
+    /// Avoids locking Auto mode onto a crippled 1-2 node cache when the sibling protocol has >= 3 nodes.
     func bestCachedProtocol(family: IPAddressFamily? = nil) -> WARPProtocol {
         let targetFamily = family ?? settings.addressFamily
+        let awgCount = (try? caches.load(.awg, family: targetFamily))?.results.count ?? 0
+        let wgCount = (try? caches.load(.wg, family: targetFamily))?.results.count ?? 0
         let awgLatency = lowestLatency(for: .awg, family: targetFamily)
         let wgLatency = lowestLatency(for: .wg, family: targetFamily)
         switch (awgLatency, wgLatency) {
         case let (a?, w?):
+            let awgComplete = awgCount >= 3
+            let wgComplete = wgCount >= 3
+            if awgComplete != wgComplete {
+                return awgComplete ? .awg : .wg
+            }
             return w < a ? .wg : .awg
         case (.some, nil):
             return .awg

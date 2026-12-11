@@ -173,6 +173,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var inTunnelDoTIP: String = "9.9.9.9"
     var inTunnelDoTSNI: String = "dns.quad9.net"
     var inTunnelDoTPort: UInt16 = 853
+    var useInTunnelDoT: Bool = false
+    private var timerIntervalMs: Int = 0
     var memoryPressureSource: DispatchSourceMemoryPressure?
     var proxyDNSv6Cache: [String: (ip: Data, expiresAt: TimeInterval)] = [:]
     var pendingProxyDNATv6: [String: [PendingDNATv6Packet]] = [:]
@@ -188,9 +190,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
     private let writeStateLock = OSAllocatedUnfairLock<(generation: UInt64, inFlight: Int, hadErrors: Bool)>(initialState: (0, 0, false))
 
     private static let writeErrorReconnectThreshold = 5
-    private static let maxPendingRXBatches = 24
-    private static let maxRXBatchesPerSlice = 8
-    private static let maxInFlightWrites = 64
+    private static let maxPendingRXBatches = 64
+    private static let maxRXBatchesPerSlice = 16
+    private static let maxInFlightWrites = 128
+    private static let l4ActiveTickIntervalMs = 20
     private static let activeTickIntervalMs = 250
     private static let idleTickIntervalMs = 5_000
     private static let idleThresholdSeconds: TimeInterval = 3.0
@@ -322,6 +325,10 @@ final class NativeL3Tunnel: @unchecked Sendable {
             inTunnelDoTIP = dot.ip
             inTunnelDoTSNI = dot.sni
             inTunnelDoTPort = dot.port
+            // Standard mode already tunnels proxy DNS inside WireGuard's ChaCha20-Poly1305 encryption;
+            // only enable userspace TCP+TLS DoT over smoltcp in strict mode or explicit tls:// DNS.
+            useInTunnelDoT = (preferences.privacyMode == .strict)
+                || (preferences.privacyMode != .off && preferences.preferredProxyDoTServerName() != nil)
             if preferences.privacyMode != .standard {
                 dohSession?.invalidateAndCancel()
                 dohSession = nil
@@ -654,6 +661,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
         sentReadyHandshake = false
         timer?.cancel()
         timer = nil
+        timerIntervalMs = 0
         stopMemoryPressureMonitorLocked()
         if let session = udpSession {
             session.setReadHandler({ _, _ in }, maxDatagrams: 0)
@@ -691,19 +699,38 @@ final class NativeL3Tunnel: @unchecked Sendable {
         if next == .sleeping {
             timer?.cancel()
             timer = nil
+            timerIntervalMs = 0
             return
         }
         startTimerLocked()
+    }
+
+    private func desiredTimerIntervalMsLocked() -> Int {
+        guard powerState == .active else { return Self.idleTickIntervalMs }
+        if !directTCPFlows.isEmpty || inTunnelDoTSession != nil {
+            return Self.l4ActiveTickIntervalMs
+        }
+        return Self.activeTickIntervalMs
+    }
+
+    private func syncTimerCadenceLocked() {
+        guard running, powerState != .sleeping else { return }
+        let desired = desiredTimerIntervalMsLocked()
+        if timer == nil || timerIntervalMs != desired {
+            startTimerLocked()
+        }
     }
 
     private func startTimerLocked() {
         timer?.cancel()
         guard powerState != .sleeping else {
             timer = nil
+            timerIntervalMs = 0
             return
         }
-        let intervalMs = powerState == .active ? Self.activeTickIntervalMs : Self.idleTickIntervalMs
-        let leewayMs = powerState == .active ? 50 : 1_000
+        let intervalMs = desiredTimerIntervalMsLocked()
+        timerIntervalMs = intervalMs
+        let leewayMs = intervalMs <= Self.l4ActiveTickIntervalMs ? 5 : (powerState == .active ? 50 : 1_000)
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + .milliseconds(intervalMs), repeating: .milliseconds(intervalMs), leeway: .milliseconds(leewayMs))
         t.setEventHandler { [weak self] in
@@ -746,17 +773,22 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     if !toNet.isEmpty { self.sendNetworkDatagrams(toNet, via: udp) }
                 }
                 // Downshift to 5s idle cadence when no active L4/UDP/DNS flows and no recent packet I/O.
-                if self.powerState == .active,
-                   self.directTCPFlows.isEmpty,
-                   self.directUDPSessions.isEmpty,
-                   self.pendingDirectDNS.isEmpty,
-                   self.pendingProxyDNAT.isEmpty,
-                   self.pendingProxyDNATv6.isEmpty,
-                   self.inFlightProxyDNS.isEmpty,
-                   (self.inTunnelDoTSession?.inFlightByTxID.isEmpty ?? true) {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if now - self.lastPacketActivityUptime >= Self.idleThresholdSeconds {
-                        self.setPowerStateLocked(.idle)
+                if self.powerState == .active {
+                    if self.directTCPFlows.isEmpty,
+                       self.directUDPSessions.isEmpty,
+                       self.pendingDirectDNS.isEmpty,
+                       self.pendingProxyDNAT.isEmpty,
+                       self.pendingProxyDNATv6.isEmpty,
+                       self.inFlightProxyDNS.isEmpty,
+                       (self.inTunnelDoTSession?.inFlightByTxID.isEmpty ?? true) {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - self.lastPacketActivityUptime >= Self.idleThresholdSeconds {
+                            self.setPowerStateLocked(.idle)
+                        } else {
+                            self.syncTimerCadenceLocked()
+                        }
+                    } else {
+                        self.syncTimerCadenceLocked()
                     }
                 }
             }
@@ -820,6 +852,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                     case .steerDirectUDP(let host, let dstIP, let dstPort, let ihl):
                                         self.forwardDirectUDPLocked(host: host, targetIP: dstIP, targetPort: dstPort, packet: packet, ihl: ihl)
                                         continue
+                                    case .steerProxy:
+                                        break
                                     }
                                 }
                             case .drop:
@@ -836,6 +870,16 @@ final class NativeL3Tunnel: @unchecked Sendable {
                                     continue
                                 }
                             case .directUDP(let host, let targetIP, let targetPort, let origPacket, let ihl):
+                                if host == nil, filter.useFakeIP, (targetPort == 443 || targetPort == 8443),
+                                   case .steerProxy(let sniffedHost, let dstIP) = self.evaluateSNISniffLocked(packet: origPacket, filter: filter) {
+                                    filter.recordExternalEvent(
+                                        proto: "QUIC", host: sniffedHost, port: targetPort, ip: Self.ipString(dstIP),
+                                        action: .proxy, detail: "SNI-PROXY", bytes: UInt64(origPacket.count),
+                                        note: "QUIC SNI 纠偏代理"
+                                    )
+                                    wirePacket = origPacket
+                                    break
+                                }
                                 self.forwardDirectUDPLocked(host: host, targetIP: targetIP, targetPort: targetPort, packet: origPacket, ihl: ihl)
                                 continue
                             case .directTCP(let host, let targetIP, let targetPort, let origPacket, let ihl):
@@ -877,6 +921,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
                     }
                     if didIngestL4 {
                         self.pollL4AndPumpLocked()
+                        self.syncTimerCadenceLocked()
                     }
 
                     if !localReplies.isEmpty, let provider = self.provider {

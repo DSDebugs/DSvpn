@@ -247,11 +247,11 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
     var effectiveMTU: Int { mtu == 0 ? 1280 : mtu }
-    /// Smart path MTU: uses 1380 on IPv4 Wi-Fi when set to auto (0) to reduce packet fragmentation overhead,
-    /// while keeping 1280 on cellular or IPv6 paths for maximum compatibility.
+    /// Safe path MTU: defaults to 1280 when set to auto (0) across Wi-Fi and cellular
+    /// to match Cloudflare WARP's safe inner MTU and prevent IPv4 PPPoE/carrier PMTU blackholes.
     func effectiveMTU(for family: IPAddressFamily, isWiFi: Bool) -> Int {
         guard mtu == 0 else { return mtu }
-        return (family == .ipv4 && isWiFi) ? 1380 : 1280
+        return 1280
     }
     var protocolKey: String { tunnelProtocol.rawValue }
     var connectionSettings: Self { self }
@@ -363,8 +363,8 @@ struct UserSettings: Codable, Equatable, Sendable {
     }
 
     var measurementFingerprint: String {
-        let components = ["warp-trace-v4", connectionSettings.addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
-            String(dnsLeakProtection), String(doNotSetDNS), strength.rawValue, String(probeTimeout)]
+        let components = ["warp-trace-v5", connectionSettings.addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
+            String(doNotSetDNS), strength.rawValue, String(probeTimeout)]
         return SHA256.hash(data: Data(components.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
     }
     var supportsLegacyCache: Bool {

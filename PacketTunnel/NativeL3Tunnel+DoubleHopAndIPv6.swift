@@ -232,7 +232,7 @@ extension NativeL3Tunnel {
             pendingProxyDNATv6[qname] = list
         }
 
-        if privacyMode != .off {
+        if useInTunnelDoT {
             if startInTunnelDoTQueryLocked(qname: qname, qtype: 28, handle: handle, outgoing: &outgoing) {
                 return nil
             }

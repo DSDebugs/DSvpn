@@ -15,6 +15,7 @@ extension NativeL3Tunnel {
         case allow
         case reject(isTCP: Bool)
         case steerDirectUDP(host: String, dstIP: UInt32, dstPort: UInt16, ihl: Int)
+        case steerProxy(host: String, dstIP: UInt32)
     }
 
     struct PendingDNATv6Packet {
@@ -560,7 +561,8 @@ extension NativeL3Tunnel {
             }
             return .allow
         case .proxy:
-            return .allow
+            filter.learnProxyIP(dstIP)
+            return .steerProxy(host: sniffedHost, dstIP: dstIP)
         }
     }
 

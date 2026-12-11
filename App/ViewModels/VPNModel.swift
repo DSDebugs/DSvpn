@@ -299,12 +299,12 @@ final class VPNModel {
         selected = WARPEndpoint.placeholder(for: settings)
         if offlineSettingsRoot != nil { initialized = false; return }
         do {
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let managers = try await Self.loadManagersWithTimeout(seconds: 3.0)
             manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == WARPConfiguration.providerID }
             refreshStatus()
         } catch {
             // Discovering a saved VPN is optional before the user's first connection. System
-            // preference authorization errors must not stop internet access or registration.
+            // preference authorization or neagent stall errors must not block UI startup.
             Diagnostics.record("VPN preferences not yet available: \(error.localizedDescription)", process: "app")
         }
         observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: nil, queue: .main) { [weak self] notification in
@@ -323,6 +323,33 @@ final class VPNModel {
         } else { startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization) }
         if foreground && settings.accountMode == .personal {
             Task { [weak self] in await self?.syncPersonalAccountStatusIfNeeded(force: false) }
+        }
+    }
+
+    private static func loadManagersWithTimeout(seconds: Double) async throws -> [NETunnelProviderManager] {
+        try await withCheckedThrowingContinuation { continuation in
+            let lock = NSLock()
+            var finished = false
+            let finish: (Result<[NETunnelProviderManager], Error>) -> Void = { result in
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                lock.unlock()
+                continuation.resume(with: result)
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+                finish(.failure(WARPError.message("读取系统 VPN 配置超时，已跳过等待。")))
+            }
+            NETunnelProviderManager.loadAllFromPreferences { managers, error in
+                if let error {
+                    finish(.failure(error))
+                } else {
+                    finish(.success(managers ?? []))
+                }
+            }
         }
     }
 

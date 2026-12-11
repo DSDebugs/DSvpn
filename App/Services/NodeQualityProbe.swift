@@ -255,7 +255,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
 
     func runWithLocation(timeout: TimeInterval) async throws -> NodeQualityProbe.TraceOutcome {
         let startedAt = ProcessInfo.processInfo.systemUptime
-        let kaTimeout = min(timeout, max(1.5, timeout * 0.55))
+        let kaTimeout = min(timeout, max(3.2, timeout * 0.72))
         do {
             return try await runKeepAlive(timeout: kaTimeout)
         } catch is CancellationError {

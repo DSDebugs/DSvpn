@@ -41,6 +41,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var directIPSetLookup = Set<UInt32>()
         var directIPCandidateHits: [UInt32: Int] = [:]
         var directIPVersion: UInt64 = 0
+        var proxyIPSet: [UInt32] = []
+        var proxyIPSetLookup = Set<UInt32>()
         // O(1) per-FakeIP policy decision caches (safe because `index` is immutable per runtime instance).
         var fakeIPv4DecisionCache: [UInt32: (action: RuleAction, detail: String)] = [:]
         var fakeIPv6DecisionCache: [Data: (action: RuleAction, detail: String)] = [:]
@@ -146,6 +148,24 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
 
     func isLearnedDirectIP(_ ip: UInt32) -> Bool {
         stateLock.withLock { $0.directIPSetLookup.contains(ip) }
+    }
+
+    /// Promotes a real IPv4 address discovered via SNI sniffing on direct-candidate traffic
+    /// (e.g. YouTube/Google QUIC or HTTPDNS) into the proxy override set.
+    func learnProxyIP(_ ip: UInt32) {
+        stateLock.withLock { st in
+            if st.proxyIPSetLookup.contains(ip) { return }
+            if st.proxyIPSet.count >= 256 {
+                let removed = st.proxyIPSet.removeFirst()
+                st.proxyIPSetLookup.remove(removed)
+            }
+            st.proxyIPSet.append(ip)
+            st.proxyIPSetLookup.insert(ip)
+        }
+    }
+
+    func isLearnedProxyIP(_ ip: UInt32) -> Bool {
+        stateLock.withLock { $0.proxyIPSetLookup.contains(ip) }
     }
 
     func recordExternalEvent(proto: String, host: String, port: UInt16, ip: String, action: RuleAction, detail: String, bytes: UInt64, note: String) {
@@ -256,6 +276,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if !st.directIPCandidateHits.isEmpty {
                 freed += st.directIPCandidateHits.count
                 st.directIPCandidateHits.removeAll(keepingCapacity: false)
+            }
+            if st.proxyIPSet.count > 128 {
+                let dropCount = st.proxyIPSet.count - 128
+                for _ in 0..<dropCount {
+                    let ip = st.proxyIPSet.removeFirst()
+                    st.proxyIPSetLookup.remove(ip)
+                }
+                freed += dropCount
             }
             return freed
         }
@@ -552,8 +580,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 if proto == 6, let rst = Self.buildTCPRstResponse(request: packet) { return .localReply(rst, AF_INET) }
                 return .drop
             }
-            if index.contains(ip, action: .proxy) {
-                if proto == 6 || proto == 17 { log(.proxy, "IP-CIDR", "") }
+            if index.contains(ip, action: .proxy) || isLearnedProxyIP(ip) {
+                if proto == 6 || proto == 17 { log(.proxy, index.contains(ip, action: .proxy) ? "IP-CIDR" : "SNI-PROXY", "") }
                 return .allow
             }
             let directIP = index.contains(ip, action: .direct)

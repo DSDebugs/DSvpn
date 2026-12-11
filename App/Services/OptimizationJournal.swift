@@ -32,6 +32,10 @@ actor OptimizationJournal {
         value.pending.append(contentsOf: passed)
         try save()
     }
+    func resetCursorForSupplement() throws {
+        value.cursor = 0
+        try save()
+    }
     func finish(_ result: ProbeResult?, endpoint: WARPEndpoint? = nil, maxCompleted: Int? = nil) throws {
         if let result {
             value.completed.append(result)
