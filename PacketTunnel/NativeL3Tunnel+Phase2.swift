@@ -298,6 +298,7 @@ extension NativeL3Tunnel {
 
     private func readRawFromDoTSessionLoopback(session: InTunnelDoTSession, rawConn: NWConnection) {
         rawConn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self, weak session] data, _, isComplete, error in
+            autoreleasepool {
             guard let self, let session, !session.closed else { return }
             if let data, !data.isEmpty {
                 guard session.pendingToTunnel.count + data.count <= 131_072 else {
@@ -318,11 +319,13 @@ extension NativeL3Tunnel {
                 return
             }
             self.readRawFromDoTSessionLoopback(session: session, rawConn: rawConn)
+            }
         }
     }
 
     private func readDoTSessionResponsesLocked(session: InTunnelDoTSession, tlsConn: NWConnection) {
         tlsConn.receive(minimumIncompleteLength: 2, maximumLength: 8192) { [weak self, weak session] data, _, isComplete, error in
+            autoreleasepool {
             guard let self, let session, !session.closed else { return }
             if let data, !data.isEmpty {
                 guard session.rxTLSBuf.count + data.count <= 131_072 else {
@@ -338,6 +341,7 @@ extension NativeL3Tunnel {
                 return
             }
             self.readDoTSessionResponsesLocked(session: session, tlsConn: tlsConn)
+            }
         }
     }
 

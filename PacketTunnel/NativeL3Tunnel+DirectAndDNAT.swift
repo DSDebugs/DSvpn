@@ -66,6 +66,7 @@ extension NativeL3Tunnel {
     }
 
     func ensureDoHSessionLocked() -> URLSession {
+        lastDoHActivityUptime = ProcessInfo.processInfo.systemUptime
         if let existing = dohSession { return existing }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 1.5
@@ -143,20 +144,48 @@ extension NativeL3Tunnel {
         dns.writeDatagram(dnsPayload) { _ in }
     }
 
+    private static func isPrivateOrLoopbackIPv4(_ ip: UInt32) -> Bool {
+        let b0 = (ip >> 24) & 0xFF
+        let b1 = (ip >> 16) & 0xFF
+        return b0 == 10
+            || b0 == 127
+            || (b0 == 172 && (16...31).contains(b1))
+            || (b0 == 192 && b1 == 168)
+            || (b0 == 100 && (64...127).contains(b1))
+            || (b0 == 169 && b1 == 254)
+    }
+
     func flushExpiredDirectDNSLocked(handle: OpaquePointer, session: NWUDPSession) {
         let now = ProcessInfo.processInfo.systemUptime
+        // Reclaim idle URLSession DoH stack after 60s to preserve PacketTunnel 50MB Jetsam headroom.
+        if let activeDoH = dohSession, inFlightDirectDoHCount == 0, inFlightProxyDoH.isEmpty,
+           lastDoHActivityUptime > 0, now - lastDoHActivityUptime >= 60 {
+            activeDoH.finishTasksAndInvalidate()
+            dohSession = nil
+            lastDoHActivityUptime = 0
+        }
         let expiredKeys = pendingDirectDNS.compactMap { (k, v) in (now - v.sentAt >= 0.8) ? k : nil }
         guard !expiredKeys.isEmpty else { return }
         var fallbackOut: [Data] = []
         let cap = scratchOut.count
         for k in expiredKeys {
             guard let item = pendingDirectDNS.removeValue(forKey: k) else { continue }
-            let res = item.request.withUnsafeBytes { srcBuf -> DSVPNL3Result in
+            var reqPacket = item.request
+            if reqPacket.count >= 28, (reqPacket[0] >> 4) == 4 {
+                let dstIP = (UInt32(reqPacket[16]) << 24) | (UInt32(reqPacket[17]) << 16) | (UInt32(reqPacket[18]) << 8) | UInt32(reqPacket[19])
+                if Self.isPrivateOrLoopbackIPv4(dstIP) {
+                    _ = reqPacket.withUnsafeMutableBytes { buf -> Int32 in
+                        guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                        return dsvpn_l4_rewrite_ipv4(base, buf.count, 0, 0x0101_0101)
+                    }
+                }
+            }
+            let res = reqPacket.withUnsafeBytes { srcBuf -> DSVPNL3Result in
                 guard let srcBase = srcBuf.bindMemory(to: UInt8.self).baseAddress else {
                     return DSVPNL3Result(action: DSVPN_L3_ERR, len: 0)
                 }
                 return scratchOut.withUnsafeMutableBufferPointer { dstBuf in
-                    dsvpn_l3_encapsulate(handle, srcBase, item.request.count, dstBuf.baseAddress, cap)
+                    dsvpn_l3_encapsulate(handle, srcBase, reqPacket.count, dstBuf.baseAddress, cap)
                 }
             }
             if res.action == DSVPN_L3_WRITE_TO_NETWORK, res.len > 0 {
@@ -209,8 +238,10 @@ extension NativeL3Tunnel {
                 }
                 guard let datagrams, !datagrams.isEmpty else { return }
                 self.queue.async {
-                    guard self.directUDPSessions[flowKey] === s else { return }
-                    self.handleDirectUDPReplyLocked(flowKey: flowKey, datagrams: datagrams)
+                    autoreleasepool {
+                        guard self.directUDPSessions[flowKey] === s else { return }
+                        self.handleDirectUDPReplyLocked(flowKey: flowKey, datagrams: datagrams)
+                    }
                 }
             }, maxDatagrams: 32)
             directUDPSessions[flowKey] = s
@@ -323,7 +354,9 @@ extension NativeL3Tunnel {
                 guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 return dsvpn_l4_ingest_packet(l4Stack, base, packet.count)
             }
-            if rc != 0 {
+            if rc == -2 {
+                pumpDirectTCPStackLocked()
+            } else if rc != 0 {
                 closeDirectTCPFlowLocked(flowID: existingID, abort: true)
             }
             return
@@ -563,16 +596,18 @@ extension NativeL3Tunnel {
         let onComplete: (Error?) -> Void = { [weak self] error in
             guard let self else { return }
             self.queue.async {
-                guard let cur = self.directTCPFlows[flowID] else { return }
-                cur.writing = false
-                if error != nil {
-                    self.closeDirectTCPFlowLocked(flowID: flowID, abort: true)
-                    return
-                }
-                if !cur.pendingWrite.isEmpty {
-                    self.flushDirectTCPWriteLocked(flow: cur)
-                } else if cur.eofFromApp {
-                    cur.writeClose()
+                autoreleasepool {
+                    guard let cur = self.directTCPFlows[flowID] else { return }
+                    cur.writing = false
+                    if error != nil {
+                        self.closeDirectTCPFlowLocked(flowID: flowID, abort: true)
+                        return
+                    }
+                    if !cur.pendingWrite.isEmpty {
+                        self.flushDirectTCPWriteLocked(flow: cur)
+                    } else if cur.eofFromApp {
+                        cur.writeClose()
+                    }
                 }
             }
         }

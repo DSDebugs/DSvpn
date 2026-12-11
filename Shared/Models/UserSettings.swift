@@ -376,7 +376,11 @@ struct UserSettings: Codable, Equatable, Sendable {
         let url = directory.appendingPathComponent("settings.json")
         if FileManager.default.fileExists(atPath: url.path) {
             let decoded = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-            return try decoded.validated()
+            let validated = try decoded.validated()
+            if decoded.language == .system {
+                try? validated.save(root: root)
+            }
+            return validated
         }
         var value = Self()
         let legacy = directory.appendingPathComponent("network-preferences.json")

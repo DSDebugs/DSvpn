@@ -311,9 +311,8 @@ extension VPNModel {
                     manager.connection.stopVPNTunnel()
                     try? await Task.sleep(for: .seconds(5))
                     if !Task.isCancelled, let self, self.stoppingConnection {
-                        if self.manager?.connection.status != .disconnecting {
-                            self.stoppingConnection = false
-                        }
+                        self.stoppingConnection = false
+                        try? await self.manager?.loadFromPreferences()
                         self.refreshStatus()
                     }
                 } else {
@@ -326,9 +325,8 @@ extension VPNModel {
                 defer { self?.stopTask = nil }
                 try? await Task.sleep(for: .seconds(5))
                 if !Task.isCancelled, let self, self.stoppingConnection {
-                    if self.manager?.connection.status != .disconnecting {
-                        self.stoppingConnection = false
-                    }
+                    self.stoppingConnection = false
+                    try? await self.manager?.loadFromPreferences()
                     self.refreshStatus()
                 }
             }
@@ -511,7 +509,7 @@ extension VPNModel {
             config.serverAddress = endpoint.transportEndpoint.address
             config.providerConfiguration = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
                 "family": preferences.addressFamily.rawValue, "settings": encodedSettings, "endpoint": encodedEndpoint,
-                "sessionID": UUID().uuidString, "automatic": automatic]
+                "sessionID": UUID().uuidString, "automatic": automatic, "appGroup": AppIdentity.effectiveAppGroup]
             config.disconnectOnSleep = false
             config.includeAllNetworks = preferences.privacyMode == .strict
             config.excludeLocalNetworks = preferences.privacyMode != .strict

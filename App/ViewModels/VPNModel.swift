@@ -97,7 +97,7 @@ final class VPNModel {
     var displaySelected: WARPEndpoint { measurementOrigin?.endpoint ?? selected }
     var displayAutomatic: Bool { measurementOrigin?.automatic ?? automaticSelection }
     var selectionUnavailable: Bool { switching || scanning || measuring || disconnectingForOptimization || active && !connected }
-    var nodeSwitchingUnavailable: Bool { switching || measuring || disconnectingForOptimization || (active && !connected) }
+    var nodeSwitchingUnavailable: Bool { switching || measuring || disconnectingForOptimization || (active && !connected && !restoredVerificationDegraded) }
     var canChangeProtocol: Bool { !switching && !measuring && !disconnectingForOptimization && (!active || connected) }
     var routingUsesGlobalFallback: Bool {
         guard settings.routing.mode == .split else { return false }
@@ -588,7 +588,7 @@ final class VPNModel {
                 if !interfaceKey.isEmpty { self.watchdog.handlePathUpdate(interfaceKey: interfaceKey) }
             }
         }
-        monitor.start(queue: DispatchQueue(label: "com.DSVPN.ui.pathmonitor", qos: .utility))
+        monitor.start(queue: DispatchQueue(label: AppIdentity.effectiveBundleID + ".ui.pathmonitor", qos: .utility))
         pathMonitor = monitor
     }
 

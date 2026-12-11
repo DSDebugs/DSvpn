@@ -295,7 +295,7 @@ pub unsafe extern "C" fn dsvpn_l4_ingest_packet(
     let st = &mut *stack;
     let slice = slice::from_raw_parts(pkt, pkt_len);
     if st.device.rx_queue.len() >= MAX_TX_QUEUE {
-        return -1;
+        return -2;
     }
     let buf = st.device.alloc_copy(slice);
     st.device.rx_queue.push_back(buf);
@@ -606,6 +606,15 @@ pub unsafe extern "C" fn dsvpn_l4_set_low_memory(stack: *mut DSVPNL4Stack, enabl
         return;
     }
     (&mut *stack).low_memory_mode = enabled != 0;
+}
+
+/// Dynamically updates the smoltcp TunDevice MTU (e.g. Wi-Fi 1380 -> Cellular 1280 downshift).
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_l4_set_mtu(stack: *mut DSVPNL4Stack, mtu: u16) {
+    if stack.is_null() {
+        return;
+    }
+    (&mut *stack).device.mtu = (mtu as usize).clamp(576, 4096);
 }
 
 #[cfg(test)]

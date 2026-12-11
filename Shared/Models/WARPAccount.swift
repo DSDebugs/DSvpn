@@ -326,33 +326,55 @@ struct PersonalAccountLibraryStore: Sendable {
         (try? loadAll()) ?? []
     }
 
+    private struct StoredLibraryEnvelope: Codable {
+        var updatedAt: TimeInterval
+        var accounts: [WARPAccount]
+    }
+
+    private static func decodeLibrary(_ data: Data) throws -> StoredLibraryEnvelope {
+        if let envelope = try? JSONDecoder().decode(StoredLibraryEnvelope.self, from: data) {
+            return envelope
+        }
+        let legacy = try JSONDecoder().decode([WARPAccount].self, from: data)
+        return StoredLibraryEnvelope(updatedAt: 0, accounts: legacy)
+    }
+
     func loadAll() throws -> [WARPAccount] {
+        var kcEnvelope: StoredLibraryEnvelope?
+        var kcFatalStatus: OSStatus?
         if var request = keychainQuery() {
             request[kSecReturnData as String] = true
             request[kSecMatchLimit as String] = kSecMatchLimitOne
             var item: CFTypeRef?
             let status = SecItemCopyMatching(request as CFDictionary, &item)
             if status == errSecSuccess, let data = item as? Data {
-                return try JSONDecoder().decode([WARPAccount].self, from: data)
-            }
-            if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                if let url = try? fallbackURL(),
-                   FileManager.default.fileExists(atPath: url.path),
-                   let data = try? Data(contentsOf: url),
-                   let mirrored = try? JSONDecoder().decode([WARPAccount].self, from: data) {
-                    return mirrored
-                }
-                throw WARPError.message("无法读取个人账号列表（钥匙串 \(status)）。")
+                kcEnvelope = try? Self.decodeLibrary(data)
+            } else if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
+                kcFatalStatus = status
             }
         }
-        let url = try fallbackURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode([WARPAccount].self, from: data)
+
+        var mirrorEnvelope: StoredLibraryEnvelope?
+        if let url = try? fallbackURL(),
+           FileManager.default.fileExists(atPath: url.path),
+           let data = try? Data(contentsOf: url) {
+            mirrorEnvelope = try? Self.decodeLibrary(data)
+        }
+
+        if let kc = kcEnvelope, let mirror = mirrorEnvelope {
+            return mirror.updatedAt > kc.updatedAt ? mirror.accounts : kc.accounts
+        }
+        if let kc = kcEnvelope { return kc.accounts }
+        if let mirror = mirrorEnvelope { return mirror.accounts }
+        if let status = kcFatalStatus {
+            throw WARPError.message("无法读取个人账号列表（钥匙串 \(status)）。")
+        }
+        return []
     }
 
     private func saveAll(_ accounts: [WARPAccount]) throws {
-        let data = try JSONEncoder().encode(accounts)
+        let envelope = StoredLibraryEnvelope(updatedAt: Date().timeIntervalSince1970, accounts: accounts)
+        let data = try JSONEncoder().encode(envelope)
         func writeFallback() throws {
             let url = try fallbackURL()
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])

@@ -316,9 +316,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     return .drop
                 }
             }
-            if !isGlobalMode, packet[6] == 17, packet.count >= 60,
-               packet[42] == 0, packet[43] == 53,
-               let (q, qtype) = Self.extractDNSQuery(packet: packet, dnsOffset: 48) {
+            if !isGlobalMode, let (dnsNextHdr, dnsL4Offset) = Self.extractIPv6TransportHeader(packet: packet),
+               dnsNextHdr == 17, packet.count >= dnsL4Offset + 20,
+               packet[dnsL4Offset + 2] == 0, packet[dnsL4Offset + 3] == 53,
+               let (q, qtype) = Self.extractDNSQuery(packet: packet, dnsOffset: dnsL4Offset + 8) {
                 let match = index?.domainMatch(q) ?? ((q == "cn" || q.hasSuffix(".cn")) ? (.direct, "CN-TLD") : nil)
                 let effective = match?.action ?? finalAction
                 let detail = match?.kind ?? "FINAL"
@@ -403,6 +404,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                         return .drop
                     }
                 }
+            }
+            // In IPv4-only split mode, drop non-FakeIPv6 traffic so iOS Happy Eyeballs falls back to IPv4 split routing.
+            if !isGlobalMode && !useIPv6FakeIP && finalAction == .direct {
+                return .drop
             }
             return finalAction == .reject ? .drop : .allow
         }
@@ -615,7 +620,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let key = FlowKey(proto: proto, ip: srcIP, port: srcPort)
         stateLock.withLock { st in
             if let id = st.activeFlows[key], var bytes = st.flowBytes[id] {
-                bytes.rx &+= UInt64(packet.count); st.flowBytes[id] = bytes; st.logVersion &+= 1
+                bytes.rx &+= UInt64(packet.count); st.flowBytes[id] = bytes
             }
         }
     }
@@ -632,7 +637,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let key = FlowKey(proto: protoNum, ip: dstIP, port: dstPort)
         stateLock.withLock { st in
             if let id = st.activeFlows[key], var b = st.flowBytes[id] {
-                b.tx &+= bytes; st.flowBytes[id] = b; st.logVersion &+= 1; return
+                b.tx &+= bytes; st.flowBytes[id] = b; return
             }
             let ip = Self.ipString(dstIP), host = hostOverride ?? st.ipToDomain[dstIP] ?? ip
             let id = appendEntry(state: &st, proto: protoNum == 6 ? "TCP" : protoNum == 17 ? "UDP" : "IP", host: host, port: dstPort, ip: ip, action: action, detail: ruleDetail, bytes: bytes, note: note)

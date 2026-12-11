@@ -53,6 +53,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activePolicy: ProviderRoutingPolicy = .global
     private var installedSettings: NEPacketTunnelNetworkSettings?
     private var settingsOutcomeUnknown = false
+    private var hasCancelledTunnel = false
+
+    private func cancelTunnelOnce(_ error: Error) {
+        guard !hasCancelledTunnel else { return }
+        hasCancelledTunnel = true
+        cancelTunnelWithError(error)
+    }
 
     private static func processMemoryFootprint() -> UInt64 {
         var info = task_vm_info_data_t()
@@ -69,6 +76,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.async { [self] in
             do {
                 signal(SIGPIPE, SIG_IGN)
+                if let earlyConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration {
+                    AppIdentity.adoptProviderAppGroup(earlyConfig["appGroup"] as? String)
+                }
+                hasCancelledTunnel = false
                 Diagnostics.rotatePreservingTail("tunnel", maxLines: 40)
                 guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
                       let endpoint = WARPEndpoint.fromProviderConfiguration(config),
@@ -201,7 +212,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 self.nativeL3?.reconnectForWake(reason: reason)
                             }
                             self.pathDebounceItem = work
-                            self.queue.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
+                            self.queue.asyncAfter(deadline: .now() + .milliseconds(500), execute: work)
                         }
                     }
                 }
@@ -287,16 +298,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             lastFlushedLogVersion = nativeL3.routingLogVersion()
             SplitRuleLogStore.shared.saveSnapshot(.empty)
         } else {
-            // 2. Dual-rate dirty log flush (1.5s when SplitRuleLogView is active, 15s in background)
-            let ver = nativeL3.routingLogVersion()
-            if ver != lastFlushedLogVersion {
-                let now = ProcessInfo.processInfo.systemUptime
-                let minInterval: TimeInterval = logViewerActive ? 1.5 : 15.0
-                if now - lastLogFlushUptime >= minInterval {
-                    let snapshot = nativeL3.routingLogSnapshot()
-                    SplitRuleLogStore.shared.saveSnapshot(snapshot)
-                    lastFlushedLogVersion = ver
-                    lastLogFlushUptime = now
+            // 2. Viewer-gated dirty log flush (1.5s when SplitRuleLogView is open; zero background disk churn)
+            if logViewerActive {
+                let ver = nativeL3.routingLogVersion()
+                if ver != lastFlushedLogVersion {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - lastLogFlushUptime >= 1.5 {
+                        let snapshot = nativeL3.routingLogSnapshot()
+                        SplitRuleLogStore.shared.saveSnapshot(snapshot)
+                        lastFlushedLogVersion = ver
+                        lastLogFlushUptime = now
+                    }
                 }
             }
         }
@@ -540,7 +552,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let timeoutError = WARPError.message("应用隧道网络设置超时。")
             Diagnostics.record("setTunnelNetworkSettings timed out (>6s); cancelling tunnel for clean On-Demand restart", process: "tunnel")
             DispatchQueue.main.async { [weak self] in
-                self?.cancelTunnelWithError(timeoutError)
+                self?.queue.async { [weak self] in
+                    self?.cancelTunnelOnce(timeoutError)
+                }
             }
             throw timeoutError
         }
@@ -752,7 +766,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     nativeL3.setPolicyTransition(false)
                 } else {
                     settingsOutcomeUnknown = true
-                    cancelTunnelWithError(error)
+                    cancelTunnelOnce(error)
                 }
                 throw error
             }

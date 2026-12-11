@@ -159,6 +159,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     var directFallbackDNSIP: String = "223.5.5.5"
     var proxyFallbackDNSIPv4: UInt32 = 0x0909_0909
     var dohSession: URLSession?
+    var lastDoHActivityUptime: TimeInterval = 0
     var inFlightProxyDoH = Set<String>()
     var inFlightDirectDoHCount: Int = 0
     var proxyDoHCooldownUntil: TimeInterval = 0
@@ -198,7 +199,7 @@ final class NativeL3Tunnel: @unchecked Sendable {
     static let maxDirectTCPFlows = 64
     static let maxDirectUDPFlows = 128
     static let maxDirectUDPInFlightWrites = 128
-    static let maxInFlightDirectDoH = 64
+    static let maxInFlightDirectDoH = 16
     static let directDNSStaleGraceSeconds: TimeInterval = 300
     static let directUDPIdleTimeout: TimeInterval = 60
 
@@ -350,6 +351,8 @@ final class NativeL3Tunnel: @unchecked Sendable {
     func configureMTU(_ mtu: Int) {
         queue.sync {
             currentMTU = UInt16(max(1280, min(1500, mtu)))
+            if let st = l4Stack { dsvpn_l4_set_mtu(st, currentMTU) }
+            if let st = inTunnelStack { dsvpn_l4_set_mtu(st, currentMTU) }
         }
     }
 

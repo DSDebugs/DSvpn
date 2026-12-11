@@ -83,6 +83,7 @@ void dsvpn_l4_tcp_remove(DSVPNL4Stack * _Nullable stack, uint64_t flow_id);
 size_t dsvpn_l4_active_flow_count(const DSVPNL4Stack * _Nullable stack);
 size_t dsvpn_l4_purge_under_pressure(DSVPNL4Stack * _Nullable stack, size_t max_flows_keep);
 void dsvpn_l4_set_low_memory(DSVPNL4Stack * _Nullable stack, int32_t enabled);
+void dsvpn_l4_set_mtu(DSVPNL4Stack * _Nullable stack, uint16_t mtu);
 
 size_t dsvpn_l4_sniff_host(const uint8_t * _Nullable payload, size_t payload_len, uint8_t * _Nullable out_buf, size_t out_cap);
 size_t dsvpn_l4_sniff_quic_sni(const uint8_t * _Nullable udp_payload, size_t payload_len, uint8_t * _Nullable out_buf, size_t out_cap);

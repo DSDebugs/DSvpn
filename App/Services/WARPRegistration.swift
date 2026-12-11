@@ -488,16 +488,26 @@ struct WARPRegistration: WARPRegistering {
 
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
-        let verifyQueue = DispatchQueue(label: "com.DSVPN.reg.tls.verify")
+        let verifyQueue = DispatchQueue(label: AppIdentity.effectiveBundleID + ".reg.tls.verify")
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
             let ref = sec_trust_copy_ref(trust).takeRetainedValue()
             let policy = SecPolicyCreateSSL(true, host as CFString)
-            complete(SecTrustSetPolicies(ref, policy) == errSecSuccess && SecTrustEvaluateWithError(ref, nil))
+            guard SecTrustSetPolicies(ref, policy) == errSecSuccess else {
+                complete(false)
+                return
+            }
+            _ = SecTrustSetNetworkFetchAllowed(ref, false)
+            let status = SecTrustEvaluateAsyncWithError(ref, verifyQueue) { _, result, _ in
+                complete(result)
+            }
+            if status != errSecSuccess {
+                complete(false)
+            }
         }, verifyQueue)
 
         let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
         let conn = NWConnection(host: NWEndpoint.Host(resolvedIP), port: nwPort, using: params)
-        let queue = DispatchQueue(label: "com.DSVPN.reg.doh.http")
+        let queue = DispatchQueue(label: AppIdentity.effectiveBundleID + ".reg.doh.http")
 
         var path = url.path.isEmpty ? "/" : url.path
         if let query = url.query, !query.isEmpty { path += "?\(query)" }

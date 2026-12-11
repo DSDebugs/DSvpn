@@ -48,7 +48,9 @@ enum TunnelNetworkSettings {
         let dnsServers = customIPs.isEmpty
             ? (preferences.privacyMode != .off ? defaultProtectedServers : defaultPlainServers)
             : customIPs
-        let dnsHosts = preferences.doNotSetDNS ? systemDNS : dnsServers
+        // Split routing relies on FakeIP virtual DNS; ignore doNotSetDNS when split mode is active.
+        let effectiveDoNotSetDNS = (policy == .global || !useL4FakeIP) ? preferences.doNotSetDNS : false
+        let dnsHosts = effectiveDoNotSetDNS ? systemDNS : dnsServers
         let dnsV4 = dnsHosts.compactMap { IPv4CIDR(cidrString: $0) }
         var v6Includes: [NEIPv6Route] = [NEIPv6Route.default()]
         var v6Excludes: [NEIPv6Route] = []
@@ -57,7 +59,7 @@ enum TunnelNetworkSettings {
         case .global:
             // Global keeps LAN exceptions unless strict Kill Switch is enabled, and never leaks
             // domestic DNS resolvers (223.5.5.5 / 119.29.29.29) when privacy protection is active.
-            if preferences.doNotSetDNS {
+            if effectiveDoNotSetDNS {
                 v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
                                      NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
                 v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
@@ -65,7 +67,7 @@ enum TunnelNetworkSettings {
             }
             var exclusions = preferences.privacyMode == .strict ? [] : CNExcludedRoutes.lanRoutes()
             var hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }
-                + (preferences.doNotSetDNS ? systemDNS : [])
+                + (effectiveDoNotSetDNS ? systemDNS : [])
             if preferences.privacyMode == .off {
                 hosts.append(contentsOf: ["223.5.5.5", "119.29.29.29"])
             }
@@ -85,7 +87,7 @@ enum TunnelNetworkSettings {
                 // capture ONLY FakeIP (198.18.0.0/15), DNS resolvers, and explicit proxy/reject CIDRs so 100%
                 // of domestic traffic flows natively through iOS Wi-Fi/5G without touching utun or PacketTunnel.
                 var appliedKernelBypass = false
-                if index.finalAction == .direct, preferences.privacyMode != .strict, !preferences.doNotSetDNS {
+                if index.finalAction == .direct, preferences.privacyMode != .strict, !effectiveDoNotSetDNS {
                     let fakeIPv4PoolCIDR = IPv4CIDR(network: 0xC612_0000, prefix: 15) // 198.18.0.0/15
                     var includeCIDRs = Set<IPv4CIDR>([fakeIPv4PoolCIDR])
                     includeCIDRs.formUnion(dnsV4)
@@ -105,9 +107,8 @@ enum TunnelNetworkSettings {
                         }
                         if includeCIDRs.count + v6BypassIncludes.count <= routeBudget {
                             v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
-                            let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29"].compactMap { ip in
-                                guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
-                                return cidr.neIPv4Route
+                            let directDNSExclusions: [NEIPv4Route] = (preferences.privacyMode == .strict ? [] : ["223.5.5.5", "119.29.29.29"]).compactMap { ip in
+                                IPv4CIDR(cidrString: ip)?.neIPv4Route
                             }
                             v4.excludedRoutes = directDNSExclusions + endpointExclusions
                             v6Includes = v6BypassIncludes
@@ -129,7 +130,7 @@ enum TunnelNetworkSettings {
                 }
                 if !appliedKernelBypass {
                     // Full-capture FakeIP mode (for finalAction == .proxy/.reject or strict Kill Switch).
-                    if preferences.doNotSetDNS {
+                    if effectiveDoNotSetDNS {
                         v4.includedRoutes = [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"),
                                              NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")]
                         v6Includes = [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1),
@@ -147,7 +148,7 @@ enum TunnelNetworkSettings {
                     v4.excludedRoutes = exclusions
                 }
             } else if index.finalAction == .direct {
-                guard !index.hasProtectedDomainRules, !preferences.doNotSetDNS || !systemDNS.isEmpty else {
+                guard !index.hasProtectedDomainRules, !effectiveDoNotSetDNS || !systemDNS.isEmpty else {
                     throw WARPError.message("直连兜底无法安全表达域名保护规则或未知系统 DNS。")
                 }
                 var routes = Set(dnsV4)
@@ -157,7 +158,7 @@ enum TunnelNetworkSettings {
                 v6Includes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map { NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128) }
                 guard routes.count + v6Includes.count <= routeBudget else { throw WARPError.message("受保护路由超过系统预算，已拒绝应用。") }
                 v4.includedRoutes = routes.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
-            } else if index.finalAction == .proxy, !preferences.doNotSetDNS || !systemDNS.isEmpty {
+            } else if index.finalAction == .proxy, !effectiveDoNotSetDNS || !systemDNS.isEmpty {
                 // Static CN aggregates + stable learned domestic /32s bypass the tunnel at kernel
                 // level. The full rule index remains in the data plane.
                 // Budget: 7 LAN + 100 CN aggregates + <=235 dynamic + 2 DNS = <=344 <= 350.
@@ -194,7 +195,7 @@ enum TunnelNetworkSettings {
             v6.excludedRoutes = v6Excludes
             settings.ipv6Settings = v6
         }
-        if !preferences.doNotSetDNS {
+        if !effectiveDoNotSetDNS {
             settings.dnsSettings = makeDNSSettings(preferences: preferences, policy: policy, fallbackServers: dnsServers)
         }
         return settings

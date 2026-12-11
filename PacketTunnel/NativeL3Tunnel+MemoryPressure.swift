@@ -12,8 +12,8 @@ extension NativeL3Tunnel {
     func startMemoryPressureMonitorLocked() {
         stopMemoryPressureMonitorLocked()
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
-        source.setEventHandler { [weak self] in
-            guard let self, self.running else { return }
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source, self.running else { return }
             let event = source.data
             let isCritical = event.contains(.critical)
             self.handleMemoryPressureLocked(isCritical: isCritical)

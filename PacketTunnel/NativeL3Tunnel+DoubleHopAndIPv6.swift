@@ -51,6 +51,9 @@ extension NativeL3Tunnel {
                         } else if session.pendingToTunnel.startIndex >= 4096 {
                             session.pendingToTunnel = Data(session.pendingToTunnel)
                         }
+                    } else if sent < 0 {
+                        teardownPersistentDoTSessionLocked(fallbackPending: true)
+                        return
                     }
                 }
                 let n = l4Scratch.withUnsafeMutableBufferPointer { buf in
@@ -136,7 +139,9 @@ extension NativeL3Tunnel {
                 guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 return dsvpn_l4_ingest_packet(stack, base, buf.count)
             }
-            if rc != 0 {
+            if rc == -2 {
+                pumpDirectTCPStackLocked()
+            } else if rc != 0 {
                 closeDirectTCPFlowLocked(flowID: existingID, abort: true)
             }
             return

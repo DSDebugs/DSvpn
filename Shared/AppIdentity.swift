@@ -1,10 +1,11 @@
 import Foundation
+import os
 
 /// Centralized application identifiers with automatic runtime discovery from signed P12 profiles.
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.0.60"
+    static let fallbackVersion = "3.0.62"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
@@ -55,8 +56,22 @@ enum AppIdentity {
         return "\(effectiveBundleID).PacketTunnel"
     }
 
-    /// Resolves and caches the active App Group deterministically, prioritizing the bundle-matched group.
-    static let effectiveAppGroup: String = {
+    private static let adoptedAppGroupLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    /// Adopts the host app's verified App Group inside PacketTunnel to eliminate p12 re-signing split-brain.
+    static func adoptProviderAppGroup(_ candidate: String?) {
+        guard let candidate, !candidate.isEmpty,
+              FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil else { return }
+        adoptedAppGroupLock.withLock { $0 = candidate }
+    }
+
+    static var effectiveAppGroup: String {
+        if let adopted = adoptedAppGroupLock.withLock({ $0 }) { return adopted }
+        return defaultEffectiveAppGroup
+    }
+
+    /// Resolves and caches the default App Group deterministically, prioritizing the bundle-matched group.
+    private static let defaultEffectiveAppGroup: String = {
         let fm = FileManager.default
         let derived = "group.\(effectiveBundleID)"
         if fm.containerURL(forSecurityApplicationGroupIdentifier: derived) != nil {
