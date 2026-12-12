@@ -1282,7 +1282,7 @@ async fn run_engine_loop(
                                     push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("send: {e}"));
                                     if is_interface_send_error(e) {
                                         udp_send_err_streak = udp_send_err_streak.saturating_add(1);
-                                        if udp_send_err_streak >= 5 && last_auto_rebind.elapsed() >= Duration::from_secs(3) {
+                                        if udp_send_err_streak >= 2 && last_auto_rebind.elapsed() >= Duration::from_secs(2) {
                                             trigger_auto_rebind = true;
                                         }
                                     }
@@ -1334,7 +1334,7 @@ async fn run_engine_loop(
                                     push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("send: {e}"));
                                     if is_interface_send_error(e) {
                                         udp_send_err_streak = udp_send_err_streak.saturating_add(1);
-                                        if udp_send_err_streak >= 5 && last_auto_rebind.elapsed() >= Duration::from_secs(3) {
+                                        if udp_send_err_streak >= 2 && last_auto_rebind.elapsed() >= Duration::from_secs(2) {
                                             trigger_auto_rebind = true;
                                         }
                                     }
