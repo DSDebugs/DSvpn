@@ -1,0 +1,131 @@
+import SwiftUI
+import UIKit
+import XCTest
+@testable import DSVPN
+
+@MainActor
+final class UIWorkflowSmokeTests: XCTestCase {
+    private func hostLayoutSmoke<V: View>(_ view: V, size: CGSize = CGSize(width: 390, height: 844)) {
+        let controller = UIHostingController(rootView: view)
+        controller.view.frame = CGRect(origin: .zero, size: size)
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        XCTAssertEqual(controller.view.bounds.size, size)
+    }
+
+    func testHomeBentoUISmokeAndControlStateTransitions() {
+        let model = VPNModel()
+        let originalProtocol = model.settings.protocolPreference
+        let originalRouting = model.settings.routing.mode
+        let originalAutoFailover = model.settings.autoFailover
+        defer {
+            model.settings.protocolPreference = originalProtocol
+            model.settings.routing.mode = originalRouting
+            model.settings.autoFailover = originalAutoFailover
+        }
+
+        hostLayoutSmoke(ContentView(model: model))
+
+        model.settings.protocolPreference = .auto
+        XCTAssertNil(model.settings.protocolPreference.concreteProtocol)
+        model.settings.protocolPreference = .awg
+        XCTAssertEqual(model.settings.protocolPreference.concreteProtocol, .awg)
+        model.settings.protocolPreference = .wg
+        XCTAssertEqual(model.settings.protocolPreference.concreteProtocol, .wg)
+
+        model.settings.routing.mode = .split
+        XCTAssertEqual(model.settings.routing.mode, .split)
+        model.settings.routing.mode = .global
+        XCTAssertEqual(model.settings.routing.mode, .global)
+
+        model.settings.autoFailover = false
+        XCTAssertFalse(model.settings.autoFailover)
+        model.settings.autoFailover = true
+        XCTAssertTrue(model.settings.autoFailover)
+
+        hostLayoutSmoke(ContentView(model: model))
+    }
+
+    func testSplitRulesViewOrderingAndToggleSmoke() {
+        let model = VPNModel()
+        let originalConfig = model.splitRuleConfig
+        defer { model.splitRuleConfig = originalConfig }
+
+        if model.splitRuleConfig.subscriptions.count < 2 {
+            let first = RuleSubscription.defaultGeoIPCN()
+            let second = RuleSubscription(
+                id: RuleSubscription.presetAppleID,
+                name: "Apple 服务直连",
+                url: "https://example.com/apple.list",
+                action: .direct,
+                enabled: true,
+                updateInterval: .days3,
+                customIntervalHours: 72,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 12,
+                lastError: nil,
+                includeApplePushDirect: true
+            )
+            model.splitRuleConfig = SplitRuleConfig(
+                subscriptions: [first, second],
+                finalAction: .proxy
+            )
+        }
+
+        hostLayoutSmoke(NavigationStack { SplitRulesView(model: model) })
+
+        let firstID = model.splitRuleConfig.subscriptions[0].id
+        let secondID = model.splitRuleConfig.subscriptions[1].id
+        let initialFirstEnabled = model.splitRuleConfig.subscriptions[0].enabled
+
+        model.toggleSplitRule(id: firstID, enabled: !initialFirstEnabled)
+        XCTAssertEqual(model.splitRuleConfig.subscriptions.first(where: { $0.id == firstID })?.enabled, !initialFirstEnabled)
+
+        model.toggleSplitRule(id: firstID, enabled: initialFirstEnabled)
+        XCTAssertEqual(model.splitRuleConfig.subscriptions.first(where: { $0.id == firstID })?.enabled, initialFirstEnabled)
+
+        model.moveSplitRule(id: firstID, offset: 1)
+        XCTAssertEqual(model.splitRuleConfig.subscriptions[0].id, secondID)
+        XCTAssertEqual(model.splitRuleConfig.subscriptions[1].id, firstID)
+
+        model.moveSplitRule(id: firstID, offset: -1)
+        XCTAssertEqual(model.splitRuleConfig.subscriptions[0].id, firstID)
+        XCTAssertEqual(model.splitRuleConfig.subscriptions[1].id, secondID)
+
+        hostLayoutSmoke(NavigationStack { SplitRulesView(model: model) })
+    }
+
+    func testSettingsViewAndDiagnosticsReportSmoke() async throws {
+        let model = VPNModel()
+        hostLayoutSmoke(NavigationStack { SettingsView(model: model) })
+
+        let report = await model.makeDiagnosticsReport()
+        XCTAssertFalse(report.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertTrue(report.contains("App:"))
+        XCTAssertTrue(report.contains("Core:"))
+        XCTAssertTrue(report.contains("Split routing:"))
+
+        let payload: [String: Any] = [
+            "token": "secret-token-value",
+            "privateKey": "base64-private-key",
+            "password": "user-pass",
+            "publicKey": "safe-public-key",
+            "nested": [
+                "jwt": "eyJhbGciOiJIUzI1NiJ9",
+                "endpoint": "162.159.192.1:2408"
+            ]
+        ]
+        let rawData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let redacted = VPNModel.redactSensitiveJSON(rawData)
+
+        XCTAssertFalse(redacted.contains("secret-token-value"))
+        XCTAssertFalse(redacted.contains("base64-private-key"))
+        XCTAssertFalse(redacted.contains("user-pass"))
+        XCTAssertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
+        XCTAssertTrue(redacted.contains("safe-public-key"))
+        XCTAssertTrue(redacted.contains("162.159.192.1:2408"))
+        XCTAssertTrue(redacted.contains("<redacted>"))
+    }
+}
