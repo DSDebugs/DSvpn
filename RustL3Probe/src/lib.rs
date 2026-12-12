@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use daachorse::DoubleArrayAhoCorasick;
+use ip_network::{IpNetwork, Ipv4Network};
 use ip_network_table::IpNetworkTable;
 use std::net::Ipv4Addr;
 
@@ -20,14 +21,16 @@ pub extern "C" fn dsvpn_probe_ping() -> i32 {
             return -2;
         };
         let mut table: IpNetworkTable<u8> = IpNetworkTable::new();
-        let _ = table.insert(ip_network_table::IpNetwork::V4(
-            ip_network_table::Ipv4Network::new(Ipv4Addr::new(223, 5, 5, 0), 24)
-                .unwrap_or_else(|_| unreachable!()),
-        ), 1);
+        let Ok(v4_net) = Ipv4Network::new(Ipv4Addr::new(223, 5, 5, 0), 24) else {
+            return -3;
+        };
+        let _ = table.insert(IpNetwork::V4(v4_net), 1);
 
-        let _stack = netstack_lwip::NetStack::new();
+        let Ok((_stack, _tcp_listener, _udp_socket)) = lwip::NetStack::new() else {
+            return -4;
+        };
         let count = ac.find_iter("api.apple.com").count();
-        if count > 0 { 0 } else { -3 }
+        if count > 0 { 0 } else { -5 }
     })
 }
 

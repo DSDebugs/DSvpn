@@ -25,7 +25,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Run host cargo test & inspect netstack-lwip crate internals
+      - name: Run host cargo test & generate Cargo.lock
         id: host_probe
         continue-on-error: true
         shell: bash
@@ -60,7 +60,7 @@ jobs:
           cargo build --manifest-path RustL3Probe/Cargo.toml --release --target aarch64-apple-ios-sim 2>&1 | tee build/probe-logs/ios-sim.log || RC=1
           exit $RC
 
-      - name: Collect probe summary & netstack-lwip source metadata
+      - name: Collect probe summary & meow-lwip source metadata
         if: always()
         shell: bash
         run: |
@@ -78,22 +78,22 @@ jobs:
             ls -lh RustL3Probe/target/aarch64-apple-ios/release/libdsvpn_probe.a 2>/dev/null || echo "device .a missing"
             ls -lh RustL3Probe/target/aarch64-apple-ios-sim/release/libdsvpn_probe.a 2>/dev/null || echo "sim .a missing"
             echo ""
-            echo "=== NETSTACK-LWIP CRATE FILES ==="
-            LWIP_DIR="$(find "$HOME/.cargo/registry/src" -maxdepth 3 -type d -name 'netstack-lwip-*' | head -n1 || true)"
+            echo "=== MEOW-LWIP CRATE FILES ==="
+            LWIP_DIR="$(find "$HOME/.cargo/registry/src" -maxdepth 3 -type d \( -name 'meow-lwip-*' -o -name 'lwip-*' \) | head -n1 || true)"
             if [ -n "$LWIP_DIR" ]; then
               echo "Path: $LWIP_DIR"
               find "$LWIP_DIR" -maxdepth 4 -type f | sort
               echo ""
-              echo "=== netstack-lwip build.rs ==="
+              echo "=== meow-lwip build.rs ==="
               cat "$LWIP_DIR/build.rs" 2>/dev/null || true
               echo ""
-              echo "=== netstack-lwip src/lib.rs (first 160 lines) ==="
+              echo "=== meow-lwip src/lib.rs (first 160 lines) ==="
               head -n 160 "$LWIP_DIR/src/lib.rs" 2>/dev/null || true
               echo ""
               echo "=== lwipopts.h ==="
               find "$LWIP_DIR" -name 'lwipopts.h' -exec head -n 120 {} + 2>/dev/null || true
             else
-              echo "netstack-lwip not found in cargo registry"
+              echo "meow-lwip not found in cargo registry"
             fi
           } > build/probe-report/probe-summary.txt
 
@@ -104,3 +104,9 @@ jobs:
           name: v4-rust-probe-report
           path: build/probe-report
           retention-days: 14
+
+      - name: Fail job if any probe step failed
+        if: steps.host_probe.outcome != 'success' || steps.ios_probe.outcome != 'success'
+        run: |
+          echo "Probe failed: host_probe=${{ steps.host_probe.outcome }}, ios_probe=${{ steps.ios_probe.outcome }}"
+          exit 1
