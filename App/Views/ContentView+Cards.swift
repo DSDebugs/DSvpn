@@ -384,8 +384,6 @@ extension ContentView {
         let enabled = model.settings.trafficStatsEnabled
         let total = model.todayTrafficBytes
         let downloadRatio: Double = total > 0 ? Double(model.todayRxBytes) / Double(total) : 0.5
-        let txPct = total > 0 ? Int((Double(model.todayTxBytes) / Double(total) * 100).rounded()) : 0
-        let rxPct = total > 0 ? max(0, 100 - txPct) : 0
         let tileFill = isDark ? Color.white.opacity(0.06) : Color(red: 0.961, green: 0.969, blue: 0.984)
         let tileStroke = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.04)
         let dotColor: Color = !enabled ? Color(.tertiaryLabel) : (model.connected ? DSTheme.emerald : DSTheme.sapphire)
@@ -423,7 +421,7 @@ extension ContentView {
                 )
 
                 if enabled {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
                         HStack(spacing: 2) {
                             Text("↑")
                                 .foregroundStyle(DSTheme.emerald)
@@ -431,20 +429,7 @@ extension ContentView {
                                 .foregroundStyle(DSTheme.emerald)
                                 .contentTransition(.numericText())
                         }
-                        Spacer(minLength: 2)
-                        if total > 0 {
-                            Text(t("占比 \(txPct)% / \(rxPct)%"))
-                                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        } else {
-                            Text(t("暂无流量"))
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Color(.tertiaryLabel))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 2)
+                        Spacer(minLength: 6)
                         HStack(spacing: 2) {
                             Text("↓")
                                 .foregroundStyle(DSTheme.sapphire)
@@ -463,7 +448,7 @@ extension ContentView {
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .background(
@@ -781,9 +766,9 @@ struct HeroLatencyTelemetryTile: View {
                     )
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .padding(.vertical, 10)
-            .frame(minWidth: 128, maxWidth: 148, maxHeight: .infinity, alignment: .leading)
+            .frame(minWidth: 118, maxWidth: 136, maxHeight: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(tileFill)

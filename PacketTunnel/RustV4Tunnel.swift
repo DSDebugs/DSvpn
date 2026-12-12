@@ -237,6 +237,7 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     struct EngineErrorStats: Equatable {
         let wgHandshakeFailures: UInt64
+        let wgDecryptErrors: UInt64
         let udpIOErrors: UInt64
         let dnsDirectFallbacks: UInt64
         let dnsDirectTimeouts: UInt64
@@ -251,6 +252,7 @@ final class RustV4Tunnel: @unchecked Sendable {
 
         static let zero = EngineErrorStats(
             wgHandshakeFailures: 0,
+            wgDecryptErrors: 0,
             udpIOErrors: 0,
             dnsDirectFallbacks: 0,
             dnsDirectTimeouts: 0,
@@ -265,7 +267,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         )
 
         var anomalyCountersEqualKey: [UInt64] {
-            [wgHandshakeFailures, udpIOErrors, dnsDirectFallbacks, dnsDirectTimeouts,
+            [wgHandshakeFailures, wgDecryptErrors, udpIOErrors, dnsDirectFallbacks, dnsDirectTimeouts,
              dnsProxyTimeouts, tcpPoolDrops, udpNatDrops, socks5Errors]
         }
 
@@ -275,13 +277,14 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
 
         var totalAnomalies: UInt64 {
-            wgHandshakeFailures + udpIOErrors + dnsDirectFallbacks + dnsDirectTimeouts
+            wgHandshakeFailures + wgDecryptErrors + udpIOErrors + dnsDirectFallbacks + dnsDirectTimeouts
                 + dnsProxyTimeouts + tcpPoolDrops + udpNatDrops + socks5Errors
         }
 
         var summaryString: String {
             var parts: [String] = []
-            if wgHandshakeFailures > 0 { parts.append("wg_err=\(wgHandshakeFailures)") }
+            if wgHandshakeFailures > 0 { parts.append("wg_encap_err=\(wgHandshakeFailures)") }
+            if wgDecryptErrors > 0 { parts.append("wg_decap_err=\(wgDecryptErrors)") }
             if udpIOErrors > 0 { parts.append("udp_err=\(udpIOErrors)") }
             if dnsDirectFallbacks > 0 { parts.append("dns_fb=\(dnsDirectFallbacks)") }
             if dnsDirectTimeouts > 0 { parts.append("dns_direct_to=\(dnsDirectTimeouts)") }
@@ -305,6 +308,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             : st.uptime_ms
         return EngineErrorStats(
             wgHandshakeFailures: st.wg_handshake_failures,
+            wgDecryptErrors: st.wg_decrypt_errors,
             udpIOErrors: st.udp_io_errors,
             dnsDirectFallbacks: st.dns_direct_fallbacks,
             dnsDirectTimeouts: st.dns_direct_timeouts,

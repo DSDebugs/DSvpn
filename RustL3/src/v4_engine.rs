@@ -63,6 +63,7 @@ pub struct DSVPNV4Stats {
     pub dns_direct_queries: u64,
     pub dns_proxy_queries: u64,
     pub uptime_ms: u64,
+    pub wg_decrypt_errors: u64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -118,6 +119,7 @@ struct AtomicStats {
     socks5_errors: AtomicU64,
     dns_direct_queries: AtomicU64,
     dns_proxy_queries: AtomicU64,
+    wg_decrypt_errors: AtomicU64,
 }
 
 impl AtomicStats {
@@ -142,6 +144,7 @@ impl AtomicStats {
             socks5_errors: AtomicU64::new(0),
             dns_direct_queries: AtomicU64::new(0),
             dns_proxy_queries: AtomicU64::new(0),
+            wg_decrypt_errors: AtomicU64::new(0),
         }
     }
 }
@@ -1005,29 +1008,55 @@ async fn run_engine_loop(
                                         let dns_cache_c = Arc::clone(&direct_dns_cache);
                                         let cur_if = if_index;
                                         tokio::task::spawn_local(async move {
-                                            let mut rbuf = [0u8; 1500];
-                                            let mut resolved_len: usize = 0;
-                                            if let Ok(sock) = connect_direct_udp(SocketAddr::from((upstream, 53)), cur_if).await {
-                                                if sock.send(&query_owned).await.is_ok() {
-                                                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(450), sock.recv(&mut rbuf)).await {
-                                                        resolved_len = n;
+                                            let mut rbuf1 = [0u8; 1500];
+                                            let mut rbuf2 = [0u8; 1500];
+                                            let mut resolved_buf: Option<Vec<u8>> = None;
+                                            let sock1 = match connect_direct_udp(SocketAddr::from((upstream, 53)), cur_if).await {
+                                                Ok(s) if s.send(&query_owned).await.is_ok() => Some(s),
+                                                _ => None,
+                                            };
+                                            if let Some(ref s1) = sock1 {
+                                                if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(250), s1.recv(&mut rbuf1)).await {
+                                                    if n > 0 {
+                                                        resolved_buf = Some(rbuf1[..n].to_vec());
                                                     }
                                                 }
                                             }
-                                            if resolved_len == 0 && secondary != upstream {
+                                            if resolved_buf.is_none() && secondary != upstream {
                                                 stats_c.dns_direct_fallbacks.fetch_add(1, Ordering::Relaxed);
-                                                if let Ok(sock2) = connect_direct_udp(SocketAddr::from((secondary, 53)), cur_if).await {
-                                                    if sock2.send(&query_owned).await.is_ok() {
-                                                        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(1500), sock2.recv(&mut rbuf)).await {
-                                                            resolved_len = n;
+                                                let sock2 = match connect_direct_udp(SocketAddr::from((secondary, 53)), cur_if).await {
+                                                    Ok(s) if s.send(&query_owned).await.is_ok() => Some(s),
+                                                    _ => None,
+                                                };
+                                                let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                                                    tokio::select! {
+                                                        n = async {
+                                                            match sock1.as_ref() {
+                                                                Some(s) => match s.recv(&mut rbuf1).await {
+                                                                    Ok(n) if n > 0 => n,
+                                                                    _ => std::future::pending::<usize>().await,
+                                                                },
+                                                                None => std::future::pending::<usize>().await,
+                                                            }
+                                                        } => {
+                                                            resolved_buf = Some(rbuf1[..n].to_vec());
+                                                        }
+                                                        n = async {
+                                                            match sock2.as_ref() {
+                                                                Some(s) => match s.recv(&mut rbuf2).await {
+                                                                    Ok(n) if n > 0 => n,
+                                                                    _ => std::future::pending::<usize>().await,
+                                                                },
+                                                                None => std::future::pending::<usize>().await,
+                                                            }
+                                                        } => {
+                                                            resolved_buf = Some(rbuf2[..n].to_vec());
                                                         }
                                                     }
-                                                }
+                                                }).await;
                                             }
-                                            if resolved_len == 0 {
-                                                stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
-                                            } else {
-                                                let resp_slice = &rbuf[..resolved_len];
+                                            if let Some(resp_vec) = resolved_buf {
+                                                let resp_slice = resp_vec.as_slice();
                                                 let addrs = extract_a_records(resp_slice);
                                                 if !addrs.is_empty() {
                                                     if let Ok(mut g) = direct_ips_c.lock() {
@@ -1046,6 +1075,8 @@ async fn run_engine_loop(
                                                 }
                                                 let reply = wrap_ipv4_udp(dst_ip, src_ip, dst_port, src_port, resp_slice);
                                                 tx_dns.send_to_tun(&reply);
+                                            } else {
+                                                stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
                                             }
                                         });
                                         continue;
@@ -1281,7 +1312,7 @@ async fn run_engine_loop(
                                         res = t.decapsulate(None, &[], &mut wg_dec_buf);
                                     }
                                     TunnResult::Err(_) => {
-                                        stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                        stats.wg_decrypt_errors.fetch_add(1, Ordering::Relaxed);
                                         break;
                                     }
                                     _ => break,
@@ -1576,6 +1607,7 @@ pub unsafe extern "C" fn dsvpn_v4_get_stats(
         dns_direct_queries: eng.stats.dns_direct_queries.load(Ordering::Relaxed),
         dns_proxy_queries: eng.stats.dns_proxy_queries.load(Ordering::Relaxed),
         uptime_ms: eng.start_instant.elapsed().as_millis() as u64,
+        wg_decrypt_errors: eng.stats.wg_decrypt_errors.load(Ordering::Relaxed),
     };
 }
 

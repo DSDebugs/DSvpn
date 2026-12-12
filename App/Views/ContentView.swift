@@ -81,7 +81,7 @@ struct ContentView: View {
             .allowsHitTesting(false)
 
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
                     // Card 1: Unified Bento Hero Core Card (Power Ring + Exit Info + Progress + 3-Col Telemetry)
                     heroCoreCard
 
@@ -458,8 +458,8 @@ struct ContentView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .background(cardSurface(cornerRadius: 24))
     }
 

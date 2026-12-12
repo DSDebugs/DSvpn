@@ -122,6 +122,7 @@ typedef struct {
     uint64_t dns_direct_queries;
     uint64_t dns_proxy_queries;
     uint64_t uptime_ms;
+    uint64_t wg_decrypt_errors;
 } DSVPNV4Stats;
 
 DSVPNV4Engine * _Nullable dsvpn_v4_start(
