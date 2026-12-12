@@ -457,17 +457,19 @@ impl<'a> AnyTlsStreamHandle<'a> {
             }
         };
 
-        tokio::pin!(uplink);
-        tokio::pin!(downlink);
-        let can_recycle = tokio::select! {
-            down_res = &mut downlink => {
-                down_res?
-            }
-            up_res = &mut uplink => {
-                up_res?;
-                match tokio::time::timeout(Duration::from_secs(15), &mut downlink).await {
-                    Ok(down_res) => down_res?,
-                    Err(_) => false,
+        let can_recycle = {
+            tokio::pin!(uplink);
+            tokio::pin!(downlink);
+            tokio::select! {
+                down_res = &mut downlink => {
+                    down_res?
+                }
+                up_res = &mut uplink => {
+                    up_res?;
+                    match tokio::time::timeout(Duration::from_secs(15), &mut downlink).await {
+                        Ok(down_res) => down_res?,
+                        Err(_) => false,
+                    }
                 }
             }
         };

@@ -119,6 +119,153 @@ struct AnyTLSNode: Codable, Equatable, Identifiable, Sendable {
         return nil
     }
 
+
+    // MARK: - 分组与中文命名转换（依据 GLaDOS 节点命名规则）
+
+    static let pendingGroupID = "pending"
+
+    static func regionGroupID(for code: String) -> String {
+        "region:\(code.uppercased() == "GB" ? "UK" : code.uppercased())"
+    }
+
+    static func regionDisplayName(for code: String) -> String {
+        switch code.uppercased() {
+        case "US": return "美国"
+        case "JP": return "日本"
+        case "SG": return "新加坡"
+        case "TW": return "中国台湾"
+        case "HK": return "中国香港"
+        case "KR": return "韩国"
+        case "UK", "GB": return "英国"
+        case "DE": return "德国"
+        case "FR": return "法国"
+        case "CA": return "加拿大"
+        case "AU": return "澳大利亚"
+        case "NL": return "荷兰"
+        default: return code.uppercased()
+        }
+    }
+
+    static func regionSortOrder(for code: String) -> Int {
+        switch code.uppercased() {
+        case "US": return 10
+        case "JP": return 20
+        case "SG": return 30
+        case "TW": return 40
+        case "HK": return 50
+        case "KR": return 60
+        case "UK", "GB": return 70
+        case "DE": return 80
+        case "FR": return 90
+        case "CA": return 100
+        case "AU": return 110
+        case "NL": return 120
+        default: return 200
+        }
+    }
+
+    static func flagEmoji(for code: String?) -> String {
+        switch code?.uppercased() {
+        case "US": return "🇺🇸"
+        case "JP": return "🇯🇵"
+        case "SG": return "🇸🇬"
+        case "TW": return "🇹🇼"
+        case "HK": return "🇭🇰"
+        case "KR": return "🇰🇷"
+        case "UK", "GB": return "🇬🇧"
+        case "DE": return "🇩🇪"
+        case "FR": return "🇫🇷"
+        case "CA": return "🇨🇦"
+        case "AU": return "🇦🇺"
+        case "NL": return "🇳🇱"
+        default: return "🌐"
+        }
+    }
+
+    var effectiveRegionCode: String? {
+        regionCode ?? Self.inferRegionCode(from: tag)
+    }
+
+    var defaultGroupID: String {
+        if let code = effectiveRegionCode {
+            return Self.regionGroupID(for: code)
+        }
+        return Self.pendingGroupID
+    }
+
+    var hasAnyTLSTag: Bool {
+        let tokens = tag.uppercased().split { !$0.isLetter && !$0.isNumber }
+        return tokens.contains("TLS") || tokens.contains("ANYTLS")
+    }
+
+    var isDownloadNode: Bool {
+        tag.lowercased().contains("download")
+    }
+
+    var isBalancerNode: Bool {
+        tag.lowercased().contains("balancer")
+    }
+
+    /// 按 GLaDOS 节点命名规则转换为中文名称（保留序号与区分标识）
+    var localizedDisplayName: String {
+        let raw = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return raw }
+
+        let parts = raw.split(separator: "-").map { String($0) }
+        guard !parts.isEmpty else { return raw }
+
+        var regionPrefix: String?
+        var bodyParts: [String] = []
+
+        for (idx, part) in parts.enumerated() {
+            let upper = part.uppercased()
+            if idx == 0, let inferred = Self.inferRegionCode(from: upper), upper.count <= 3 {
+                regionPrefix = Self.regionDisplayName(for: inferred)
+                continue
+            }
+            if upper == "TLS" || upper == "ANYTLS" || upper == "X5" || upper == "X2" {
+                continue
+            }
+            switch upper {
+            case "EXPRESS":
+                bodyParts.append("高速专线")
+            case "BALANCER":
+                bodyParts.append(regionPrefix != nil ? "区域均衡" : "流媒体均衡")
+            case "FIXED":
+                bodyParts.append("固定IP")
+            case "DOWNLOAD":
+                bodyParts.append("下载专线")
+            case "FAST":
+                bodyParts.append("极速")
+            default:
+                bodyParts.append(part)
+            }
+        }
+
+        let body: String
+        if bodyParts.isEmpty {
+            body = regionPrefix != nil ? "标准线路" : raw
+        } else {
+            // 将相邻纯文本与编号自然拼接，例如 ["高速专线", "2"] -> "高速专线 2"，["极速", "B2", "1"] -> "极速-B2-1"
+            var combined = ""
+            for (i, token) in bodyParts.enumerated() {
+                if i == 0 {
+                    combined = token
+                } else if token.allSatisfy(\.isNumber) && bodyParts[i - 1].contains(where: { $0 >= "\u{4e00}" && $0 <= "\u{9fff}" }) {
+                    combined += " " + token
+                } else {
+                    combined += "-" + token
+                }
+            }
+            body = combined
+        }
+
+        if let regionPrefix {
+            return "\(regionPrefix) · \(body)"
+        }
+        return body
+    }
+
     func redactedForDisk() -> AnyTLSNode {
         var copy = self
         copy.password = ""
@@ -205,4 +352,34 @@ struct RustOutboundSlotConfig: Codable, Equatable, Sendable {
         case idleTimeoutSecs = "idle_timeout_secs"
         case minIdleSession = "min_idle_session"
     }
+}
+
+struct AnyTLSNodeGroup: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    var name: String
+    var isSystem: Bool
+    var regionCode: String?
+    var sortOrder: Int
+
+    var flagEmoji: String {
+        if id == AnyTLSNode.pendingGroupID {
+            return "📁"
+        }
+        return AnyTLSNode.flagEmoji(for: regionCode)
+    }
+
+    static var pendingGroup: AnyTLSNodeGroup {
+        AnyTLSNodeGroup(
+            id: AnyTLSNode.pendingGroupID,
+            name: "待定分组",
+            isSystem: true,
+            regionCode: nil,
+            sortOrder: 9000
+        )
+    }
+}
+
+enum AnyTLSSelectionMode: Codable, Equatable, Sendable {
+    case groupAutoFastest(groupID: String)
+    case pinnedNode(nodeID: String)
 }

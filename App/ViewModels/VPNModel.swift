@@ -71,9 +71,19 @@ final class VPNModel {
     var switchingTargetID: String?
     var nodeSwitchError: String?
     var nodeRefreshNotice: String?
+    struct GLaDOSGroupSection: Identifiable, Equatable {
+        let group: AnyTLSNodeGroup
+        let nodes: [AnyTLSNode]
+        var id: String { group.id }
+    }
+
     var gladosSubscriptions: [GLaDOSSubscriptionBundle] = []
     var gladosManualNodes: [AnyTLSNode] = []
     var gladosSlotAssignments: [UInt8: String] = [:]
+    var gladosGroups: [GLaDOSGroupSection] = []
+    var gladosSelectionMode: AnyTLSSelectionMode?
+    var gladosLatenciesMs: [String: Int] = [:]
+    var gladosMeasuring = false
     var gladosImporting = false
     var gladosError: String?
     @ObservationIgnored lazy var gladosStore: GLaDOSSubscriptionStore = GLaDOSSubscriptionStore()

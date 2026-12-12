@@ -7,6 +7,43 @@ struct GLaDOSStoreSnapshot: Codable, Equatable, Sendable {
     /// Maps OutboundPool slot (`1...4`) to `AnyTLSNode.id`. Slot 0 is always the Primary tunnel.
     var slotAssignments: [UInt8: String]
     var activeSubscriptionID: String?
+    var customGroups: [AnyTLSNodeGroup] = []
+    var nodeGroupOverrides: [String: String] = [:]
+    var selectionMode: AnyTLSSelectionMode?
+
+    enum CodingKeys: String, CodingKey {
+        case subscriptions, manualNodes, slotAssignments, activeSubscriptionID
+        case customGroups, nodeGroupOverrides, selectionMode
+    }
+
+    init(
+        subscriptions: [GLaDOSSubscriptionBundle],
+        manualNodes: [AnyTLSNode],
+        slotAssignments: [UInt8: String],
+        activeSubscriptionID: String?,
+        customGroups: [AnyTLSNodeGroup] = [],
+        nodeGroupOverrides: [String: String] = [:],
+        selectionMode: AnyTLSSelectionMode? = nil
+    ) {
+        self.subscriptions = subscriptions
+        self.manualNodes = manualNodes
+        self.slotAssignments = slotAssignments
+        self.activeSubscriptionID = activeSubscriptionID
+        self.customGroups = customGroups
+        self.nodeGroupOverrides = nodeGroupOverrides
+        self.selectionMode = selectionMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subscriptions = try c.decodeIfPresent([GLaDOSSubscriptionBundle].self, forKey: .subscriptions) ?? []
+        manualNodes = try c.decodeIfPresent([AnyTLSNode].self, forKey: .manualNodes) ?? []
+        slotAssignments = try c.decodeIfPresent([UInt8: String].self, forKey: .slotAssignments) ?? [:]
+        activeSubscriptionID = try c.decodeIfPresent(String.self, forKey: .activeSubscriptionID)
+        customGroups = try c.decodeIfPresent([AnyTLSNodeGroup].self, forKey: .customGroups) ?? []
+        nodeGroupOverrides = try c.decodeIfPresent([String: String].self, forKey: .nodeGroupOverrides) ?? [:]
+        selectionMode = try c.decodeIfPresent(AnyTLSSelectionMode.self, forKey: .selectionMode)
+    }
 }
 
 private struct GLaDOSSecretPayload: Codable, Sendable {
@@ -269,10 +306,134 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         home.appendingPathComponent(Self.filename)
     }
 
+    @discardableResult
+    func createCustomGroup(name: String) throws -> AnyTLSNodeGroup {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "GLaDOSSubscriptionStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "分组名称不能为空。"])
+        }
+        return try lock.withLock { state in
+            var nextState = state
+            let group = AnyTLSNodeGroup(
+                id: "custom:\(UUID().uuidString)",
+                name: trimmed,
+                isSystem: false,
+                regionCode: nil,
+                sortOrder: 500 + nextState.customGroups.count
+            )
+            nextState.customGroups.append(group)
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+            return group
+        }
+    }
+
+    func renameCustomGroup(id: String, name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try lock.withLock { state in
+            var nextState = state
+            guard let idx = nextState.customGroups.firstIndex(where: { $0.id == id }) else { return }
+            nextState.customGroups[idx].name = trimmed
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+        }
+    }
+
+    func deleteCustomGroup(id: String) throws {
+        try lock.withLock { state in
+            var nextState = state
+            nextState.customGroups.removeAll { $0.id == id }
+            nextState.nodeGroupOverrides = nextState.nodeGroupOverrides.filter { $0.value != id }
+            if case .groupAutoFastest(let gid) = nextState.selectionMode, gid == id {
+                nextState.selectionMode = nil
+            }
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+        }
+    }
+
+    func moveNode(id: String, toGroupID groupID: String?) throws {
+        try lock.withLock { state in
+            var nextState = state
+            if let groupID {
+                nextState.nodeGroupOverrides[id] = groupID
+            } else {
+                nextState.nodeGroupOverrides.removeValue(forKey: id)
+            }
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+        }
+    }
+
+    func setSelectionMode(_ mode: AnyTLSSelectionMode?) throws {
+        try lock.withLock { state in
+            var nextState = state
+            nextState.selectionMode = mode
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+        }
+    }
+
+    func resolvedGroups() -> [(group: AnyTLSNodeGroup, nodes: [AnyTLSNode])] {
+        lock.withLock { state in
+            let nodes = state.subscriptions.flatMap(\.nodes) + state.manualNodes
+            let customByID = Dictionary(uniqueKeysWithValues: state.customGroups.map { ($0.id, $0) })
+
+            var buckets: [String: [AnyTLSNode]] = [:]
+            var systemGroups: [String: AnyTLSNodeGroup] = [:]
+
+            for node in nodes {
+                let overrideID = state.nodeGroupOverrides[node.id]
+                let targetGroupID: String
+                if let overrideID, (overrideID == AnyTLSNode.pendingGroupID || overrideID.hasPrefix("region:") || customByID[overrideID] != nil) {
+                    targetGroupID = overrideID
+                } else {
+                    targetGroupID = node.defaultGroupID
+                }
+
+                if targetGroupID.hasPrefix("region:") {
+                    let code = String(targetGroupID.dropFirst("region:".count))
+                    if systemGroups[targetGroupID] == nil {
+                        systemGroups[targetGroupID] = AnyTLSNodeGroup(
+                            id: targetGroupID,
+                            name: "\(AnyTLSNode.regionDisplayName(for: code))节点",
+                            isSystem: true,
+                            regionCode: code,
+                            sortOrder: AnyTLSNode.regionSortOrder(for: code)
+                        )
+                    }
+                } else if targetGroupID == AnyTLSNode.pendingGroupID {
+                    systemGroups[targetGroupID] = AnyTLSNodeGroup.pendingGroup
+                }
+
+                buckets[targetGroupID, default: []].append(node)
+            }
+
+            var orderedGroups: [AnyTLSNodeGroup] = []
+            orderedGroups.append(contentsOf: systemGroups.values.filter { $0.id != AnyTLSNode.pendingGroupID }.sorted {
+                if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+                return $0.name < $1.name
+            })
+            orderedGroups.append(contentsOf: state.customGroups.sorted { $0.sortOrder < $1.sortOrder })
+            if systemGroups[AnyTLSNode.pendingGroupID] != nil || !(buckets[AnyTLSNode.pendingGroupID] ?? []).isEmpty {
+                orderedGroups.append(AnyTLSNodeGroup.pendingGroup)
+            }
+
+            return orderedGroups.map { grp in
+                (group: grp, nodes: buckets[grp.id] ?? [])
+            }
+        }
+    }
+
     private func pruneDanglingSlotsLocked(_ state: inout GLaDOSStoreSnapshot) {
         let validIDs = Set(state.subscriptions.flatMap(\.nodes).map(\.id) + state.manualNodes.map(\.id))
         state.slotAssignments = state.slotAssignments.filter { slot, nodeID in
             (1...4).contains(slot) && validIDs.contains(nodeID)
+        }
+        state.nodeGroupOverrides = state.nodeGroupOverrides.filter { validIDs.contains($0.key) }
+        if case .pinnedNode(let nid) = state.selectionMode, !validIDs.contains(nid) {
+            state.selectionMode = nil
         }
     }
 

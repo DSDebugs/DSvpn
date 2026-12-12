@@ -72,9 +72,15 @@ extension ContentView {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(DSTheme.sapphire)
                     } else if isGLaDOS {
-                        Text("AnyTLS")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(DSTheme.emerald)
+                        if case .groupAutoFastest = model.gladosSelectionMode {
+                            Text("分组自动最快")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DSTheme.sapphire)
+                        } else {
+                            Text("AnyTLS")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(DSTheme.emerald)
+                        }
                     }
                 }
 
@@ -95,7 +101,7 @@ extension ContentView {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             if isGLaDOS {
-                                Text(gladosNode?.tag ?? t("暂未选择 GLaDOS 节点"))
+                                Text(gladosNode?.localizedDisplayName ?? t("暂未选择 AnyTLS 节点"))
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)

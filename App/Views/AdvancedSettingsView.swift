@@ -91,6 +91,63 @@ struct AdvancedSettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("nodeAccountRow")
+
+                        SettingsHairlineDivider()
+
+                        NavigationLink {
+                            GLaDOSSubscriptionsView(model: model)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "externaldrive.connected.to.line.below.fill", tint: .purple)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("AnyTLS 节点")
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Text(model.gladosSummaryLabel)
+                                        .font(.caption)
+                                        .foregroundStyle(Color(.secondaryLabel))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                chevronIcon
+                            }
+                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("gladosSubscriptionsRow")
+                    }
+
+                    // Section 1.5: 路由与分流
+                    SettingsBentoSection(title: t("路由与分流")) {
+                        NavigationLink {
+                            SplitRulesView(model: model)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "map.fill", tint: .red)
+                                Text(t("分流规则"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Spacer(minLength: 8)
+                                Text(
+                                    model.settings.routing.mode == .global
+                                        ? t("全局模式 · 规则暂停")
+                                        : (model.splitRuleConfig.finalAction == .direct
+                                            ? "\(model.splitRuleConfig.enabledGroupCount) \(t("组")) · \(t("国内直连"))"
+                                            : "\(model.splitRuleConfig.enabledGroupCount) \(t("组")) · \(t(LocalizedText(model.splitRuleConfig.finalAction.label)))")
+                                )
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                                chevronIcon
+                            }
+                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("splitRulesRow")
                     }
 
                     // Section 2: 网络设置

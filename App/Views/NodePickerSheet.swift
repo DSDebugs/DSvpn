@@ -6,6 +6,7 @@ struct NodePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var copiedIP = false
+    @State private var expandedGLaDOSGroups: Set<String> = []
 
     private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -138,11 +139,25 @@ struct NodePickerSheet: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if model.settings.protocolPreference == .glados {
-                        NavigationLink {
-                            GLaDOSSubscriptionsView(model: model)
-                        } label: {
-                            Image(systemName: "plus.circle")
-                                .font(.body)
+                        HStack(spacing: 14) {
+                            Button {
+                                Task { await model.measureGLaDOSNodes() }
+                            } label: {
+                                if model.gladosMeasuring {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label(t("测速"), systemImage: "speedometer")
+                                        .font(.subheadline)
+                                }
+                            }
+                            .disabled(model.allGLaDOSNodes.isEmpty || model.gladosMeasuring)
+
+                            NavigationLink {
+                                GLaDOSSubscriptionsView(model: model)
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.body)
+                            }
                         }
                     } else {
                     Button {
@@ -450,11 +465,11 @@ struct NodePickerSheet: View {
     private var gladosNodeSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(t("AnyTLS 节点"))
+                Text(t("AnyTLS 节点分组"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(model.allGLaDOSNodes.count) \(t("条"))")
+                Text("\(model.gladosGroups.count) 组 · \(model.allGLaDOSNodes.count) 条")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -491,50 +506,178 @@ struct NodePickerSheet: View {
                 )
             } else {
                 VStack(spacing: 10) {
-                    ForEach(model.allGLaDOSNodes) { node in
-                        let isSelected = model.activeGLaDOSNode?.id == node.id
-                        Button {
-                            model.selectGLaDOSNode(node)
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundStyle(isSelected ? DSTheme.emerald : .secondary)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(node.tag)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(verbatim: "\(node.server):\(node.port)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                if node.trafficMultiplier > 1.0 {
-                                    Text("\(Int(node.trafficMultiplier))x")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.orange)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(Capsule().fill(Color.orange.opacity(0.15)))
-                                }
-                            }
-                            .padding(14)
-                            .background(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(Color(.secondarySystemGroupedBackground))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                            .strokeBorder(isSelected ? DSTheme.emerald.opacity(0.45) : Color.clear, lineWidth: 1)
-                                    )
-                            )
-                        }
-                        .buttonStyle(.plain)
+                    ForEach(model.gladosGroups) { section in
+                        gladosGroupPickerCard(section)
                     }
                 }
             }
         }
+        .onAppear {
+            model.reloadGLaDOSState()
+            if expandedGLaDOSGroups.isEmpty {
+                if case .pinnedNode(let nid) = model.gladosSelectionMode,
+                   let match = model.gladosGroups.first(where: { $0.nodes.contains(where: { $0.id == nid }) }) {
+                    expandedGLaDOSGroups.insert(match.id)
+                } else if let pending = model.gladosGroups.first(where: { $0.group.id == AnyTLSNode.pendingGroupID }) {
+                    expandedGLaDOSGroups.insert(pending.id)
+                }
+            }
+            if model.gladosLatenciesMs.isEmpty && !model.gladosMeasuring {
+                Task { await model.measureGLaDOSNodes() }
+            }
+        }
+    }
+
+    private func gladosGroupPickerCard(_ section: VPNModel.GLaDOSGroupSection) -> some View {
+        let group = section.group
+        let isExpanded = expandedGLaDOSGroups.contains(group.id)
+        let isGroupAutoSelected: Bool = {
+            if case .groupAutoFastest(let gid) = model.gladosSelectionMode {
+                return gid == group.id
+            }
+            return false
+        }()
+        let pinnedNode: AnyTLSNode? = {
+            if case .pinnedNode(let nid) = model.gladosSelectionMode {
+                return section.nodes.first(where: { $0.id == nid })
+            }
+            return nil
+        }()
+        let fastest = model.fastestNode(inGroupID: group.id)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button {
+                    model.selectGLaDOSGroupAutoFastest(group.id)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isGroupAutoSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isGroupAutoSelected ? DSTheme.sapphire : .secondary)
+
+                        Text(group.flagEmoji)
+                            .font(.title3)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(group.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(section.nodes.count) 条")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let pinned = pinnedNode {
+                                Text("已指定：\(pinned.localizedDisplayName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(DSTheme.emerald)
+                                    .lineLimit(1)
+                            } else if let best = fastest {
+                                Text(isGroupAutoSelected ? "自动最快：\(best.node.localizedDisplayName)" : "最快：\(best.node.localizedDisplayName)")
+                                    .font(.caption2)
+                                    .foregroundStyle(isGroupAutoSelected ? DSTheme.sapphire : .secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        if let ms = fastest?.latencyMs {
+                            let color = DSTheme.latencyColor(ms)
+                            Text("最快 \(ms) ms")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(color)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(color.opacity(isDark ? 0.20 : 0.12)))
+                        } else if model.gladosMeasuring {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        if isExpanded {
+                            expandedGLaDOSGroups.remove(group.id)
+                        } else {
+                            expandedGLaDOSGroups.insert(group.id)
+                        }
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(14)
+
+            if isExpanded {
+                ForEach(section.nodes) { node in
+                    Divider().padding(.leading, 14)
+                    let isSelected = pinnedNode?.id == node.id
+                    let ms = model.gladosLatenciesMs[node.id]
+                    Button {
+                        model.selectGLaDOSNode(node)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.body)
+                                .foregroundStyle(isSelected ? DSTheme.emerald : .secondary)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(node.localizedDisplayName)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if node.trafficMultiplier > 1.0 {
+                                        Text("\(Int(node.trafficMultiplier))×")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                    }
+                                    if node.isFixedIP {
+                                        Text("固定IP")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(DSTheme.emerald)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(DSTheme.emerald.opacity(0.15)))
+                                    }
+                                }
+                                Text(node.tag)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            if let ms {
+                                let label = ms < 0 ? "超时" : "\(ms) ms"
+                                Text(label)
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(DSTheme.latencyColor(ms))
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .background(cardSurface(highlighted: isGroupAutoSelected || pinnedNode != nil))
     }
 }

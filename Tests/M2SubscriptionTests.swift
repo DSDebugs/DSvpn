@@ -284,4 +284,44 @@ final class M2SubscriptionTests: XCTestCase {
         try store.deleteSecret(account: "glados.subscriptions.secrets.v1")
         XCTAssertNil(try store.readSecret(account: "glados.subscriptions.secrets.v1"))
     }
+
+    func testAnyTLSNodeChineseDisplayNameAndPreGrouping() throws {
+        let us = AnyTLSNode(tag: "US-Balancer", server: "us.example.com", port: 443, password: "pw")
+        XCTAssertEqual(us.defaultGroupID, "region:US")
+        XCTAssertEqual(us.localizedDisplayName, "美国 · 区域均衡")
+
+        let jp = AnyTLSNode(tag: "JP-Express-X5-2", server: "jp.example.com", port: 443, password: "pw")
+        XCTAssertEqual(jp.defaultGroupID, "region:JP")
+        XCTAssertEqual(jp.localizedDisplayName, "日本 · 高速专线 2")
+        XCTAssertEqual(jp.trafficMultiplier, 5.0)
+
+        let fast = AnyTLSNode(tag: "Fast-B2-1", server: "fast.example.com", port: 443, password: "pw")
+        XCTAssertEqual(fast.defaultGroupID, AnyTLSNode.pendingGroupID)
+        XCTAssertEqual(fast.localizedDisplayName, "极速-B2-1")
+    }
+
+    func testCustomGroupMoveNodeAndDualSelectionModePersistence() throws {
+        let store = GLaDOSSubscriptionStore(home: tempDir, secretStore: InMemorySecretStore())
+        let raw = """
+        anytls://pw1@us.example.com:443#US-Balancer
+        anytls://pw2@fast.example.com:443#Fast-B2-1
+        """
+        try store.importContent(raw, name: "GLaDOS")
+
+        let initialGroups = store.resolvedGroups()
+        XCTAssertEqual(initialGroups.map(\.group.id), ["region:US", AnyTLSNode.pendingGroupID])
+
+        let custom = try store.createCustomGroup(name: "流媒体专用")
+        let fastNode = try XCTUnwrap(store.allNodes().first(where: { $0.tag == "Fast-B2-1" }))
+        try store.moveNode(id: fastNode.id, toGroupID: custom.id)
+        try store.setSelectionMode(.groupAutoFastest(groupID: custom.id))
+
+        let reloaded = GLaDOSSubscriptionStore(home: tempDir, secretStore: InMemorySecretStore())
+        let reloadedGroups = reloaded.resolvedGroups()
+        XCTAssertEqual(reloadedGroups.first(where: { $0.group.id == custom.id })?.nodes.map(\.tag), ["Fast-B2-1"])
+        XCTAssertEqual(reloaded.snapshot.selectionMode, .groupAutoFastest(groupID: custom.id))
+
+        try reloaded.setSelectionMode(.pinnedNode(nodeID: fastNode.id))
+        XCTAssertEqual(reloaded.snapshot.selectionMode, .pinnedNode(nodeID: fastNode.id))
+    }
 }

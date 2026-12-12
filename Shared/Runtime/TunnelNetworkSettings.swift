@@ -79,8 +79,8 @@ enum TunnelNetworkSettings {
         return try buildNativeL3Plan(
             tunnelRemoteAddress: endpoint.transportEndpoint.host,
             localIPv4: account.ipv4,
-            localIPv6: localIPv6,
-            endpointHosts: endpointHosts,
+            localIPv6: account.ipv6,
+            endpointHosts: ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host },
             mtu: mtu,
             preferences: preferences,
             policy: policy,
@@ -402,7 +402,7 @@ enum TunnelNetworkSettings {
         let v6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::1"], networkPrefixLengths: [126])
         v4.includedRoutes = preferences.doNotSetDNS ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")] : [.default()]
         v6.includedRoutes = preferences.doNotSetDNS ? [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1), NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)] : [.default()]
-        let hosts = endpointHosts + (preferences.doNotSetDNS ? systemDNS : [])
+        let hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host } + (preferences.doNotSetDNS ? systemDNS : [])
         var seen = Set<String>()
         let unique = hosts.filter { seen.insert($0).inserted }
         v4.excludedRoutes = unique.filter { IPAddressFamily.ipv4.contains($0) }.map { NEIPv4Route(destinationAddress: $0, subnetMask: "255.255.255.255") }

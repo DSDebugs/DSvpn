@@ -101,7 +101,7 @@ struct KeychainSecretStore: SecretStoring {
         if let fb = fallbackEnvelope {
             return fb.payload
         }
-        if let status = kcFatalStatus {
+        if let status = kcFatalStatus, fallbackDirectory == nil {
             throw SecretStoreError.keychainStatus(status)
         }
         return nil
@@ -252,14 +252,18 @@ struct KeychainSecretStore: SecretStoring {
 
     private func ensureFallbackDirectory() throws -> URL? {
         guard let dir = fallbackDirectory else { return nil }
-        try FileManager.default.createDirectory(
-            at: dir,
-            withIntermediateDirectories: true,
-            attributes: [
-                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
-                .posixPermissions: 0o700,
-            ]
-        )
+        do {
+            try FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [
+                    .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                    .posixPermissions: 0o700,
+                ]
+            )
+        } catch {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir
     }
 
@@ -287,7 +291,11 @@ struct KeychainSecretStore: SecretStoring {
             return
         }
         try CrossProcessFileLock.withRMWLock(at: lurl) {
-            try encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            do {
+                try encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch {
+                try encoded.write(to: url, options: .atomic)
+            }
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }

@@ -91,36 +91,6 @@ struct SettingsView: View {
                         hairlineDivider
 
                         NavigationLink {
-                            SplitRulesView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "map.fill", tint: .red)
-                                Text(t("分流规则"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(
-                                    model.settings.routing.mode == .global
-                                        ? t("全局模式 · 规则暂停")
-                                        : (model.splitRuleConfig.finalAction == .direct
-                                            ? "\(model.splitRuleConfig.enabledGroupCount) \(t("组")) · \(t("国内直连"))"
-                                            : "\(model.splitRuleConfig.enabledGroupCount) \(t("组")) · \(t(LocalizedText(model.splitRuleConfig.finalAction.label)))")
-                                )
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("splitRulesRow")
-
-                        hairlineDivider
-
-                        NavigationLink {
                             AdvancedSettingsView(model: model)
                         } label: {
                             HStack(spacing: 12) {
@@ -129,7 +99,7 @@ struct SettingsView: View {
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(Color(.label))
                                 Spacer(minLength: 10)
-                                Text(t("账号、网络与重连"))
+                                Text(t("账号、分流、AnyTLS 与网络"))
                                     .font(.subheadline)
                                     .foregroundStyle(Color(.secondaryLabel))
                                     .lineLimit(1)
@@ -141,30 +111,6 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("advancedSettingsButton")
-
-                        hairlineDivider
-
-                        NavigationLink {
-                            GLaDOSSubscriptionsView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "externaldrive.connected.to.line.below.fill", tint: .purple)
-                                Text("AnyTLS 节点")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(model.allGLaDOSNodes.isEmpty ? "未导入" : "\(model.allGLaDOSNodes.count) 节点 · \(model.pinnedOutboundSlotCount)/4 槽位")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("gladosSubscriptionsRow")
 
                     }
 
