@@ -147,7 +147,7 @@ extension VPNModel {
             if current >= lastTrafficMilestoneBytes + stepBytes {
                 lastTrafficMilestoneBytes = (current / stepBytes) * stepBytes
                 let mb = Double(current) / (1024.0 * 1024.0)
-                let body = String(format: "今日累计流量已达 %.0f MB · 主线路 %@", mb, selected.endpoint)
+                let body = String(format: "今日累计流量已达 %.0f MB · 主线路 %@", mb, selected.address)
                 _ = await notificationService.postStatusReport(
                     title: "DSVPN 流量播报",
                     body: body,

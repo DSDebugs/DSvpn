@@ -9,8 +9,9 @@ struct NotificationSettingsView: View {
         Binding(
             get: { model.settings.notificationSettings },
             set: { newVal in
-                model.settings.notificationSettings = newVal
-                model.scheduleSettingsSave()
+                var updated = model.settings
+                updated.notificationSettings = newVal
+                try? model.applySettings(updated)
             }
         )
     }
@@ -25,8 +26,9 @@ struct NotificationSettingsView: View {
                         Toggle(isOn: Binding(
                             get: { model.settings.notificationSettings.isEnabled },
                             set: { enabled in
-                                model.settings.notificationSettings.isEnabled = enabled
-                                model.scheduleSettingsSave()
+                                var updated = model.settings
+                                updated.notificationSettings.isEnabled = enabled
+                                try? model.applySettings(updated)
                                 if enabled {
                                     requestingPermission = true
                                     Task {
