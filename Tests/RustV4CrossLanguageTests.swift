@@ -147,10 +147,11 @@ final class RustV4CrossLanguageTests: XCTestCase {
         dsvpn_v4_get_stats(engine, &stats)
         XCTAssertGreaterThanOrEqual(stats.packets_from_system, 1)
 
-        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        let cap = 16 * 1024
+        var buf = [UInt8](repeating: 0, count: cap)
         let copied = buf.withUnsafeMutableBytes { raw -> Int in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return dsvpn_v4_copy_routing_logs(engine, ptr, buf.count)
+            return dsvpn_v4_copy_routing_logs(engine, ptr, cap)
         }
         let logText = String(bytes: buf.prefix(copied), encoding: .utf8) ?? ""
         XCTAssertTrue(logText.contains("tracker.ads.example"), "Expected routing log to contain tracker.ads.example, got: \(logText)")
