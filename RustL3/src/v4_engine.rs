@@ -157,9 +157,9 @@ pub fn build_outbound_pool(cfg: &V4EngineConfig) -> OutboundPool {
                 },
                 insecure: slot_cfg.insecure,
                 udp: slot_cfg.udp,
-                idle_session_check_interval_secs: slot_cfg.idle_check_secs.max(1),
-                idle_session_timeout_secs: slot_cfg.idle_timeout_secs.max(1),
-                min_idle_session: slot_cfg.min_idle_session,
+                idle_session_check_interval_secs: slot_cfg.idle_check_secs.clamp(1, u16::MAX as u64) as u16,
+                idle_session_timeout_secs: slot_cfg.idle_timeout_secs.clamp(1, u16::MAX as u64) as u16,
+                min_idle_session: slot_cfg.min_idle_session.min(u16::MAX as u32) as u16,
             };
             let _ = pool.set_slot(
                 slot_cfg.slot,
