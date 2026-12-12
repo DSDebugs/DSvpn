@@ -380,42 +380,105 @@ extension ContentView {
 
     // MARK: - Telemetry Cell & Bottom 2-Column Cards
 
-    var todayUpDownTelemetryCell: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 3) {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(DSTheme.emerald)
-                Text(t("上传 / 下载"))
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            if model.settings.trafficStatsEnabled {
-                HStack(spacing: 6) {
-                    HStack(spacing: 2) {
-                        Text("↑")
-                            .foregroundStyle(DSTheme.emerald)
-                        Text(VPNModel.formatCompactTraffic(model.todayTxBytes))
-                            .foregroundStyle(.primary)
-                    }
-                    HStack(spacing: 2) {
-                        Text("↓")
-                            .foregroundStyle(DSTheme.sapphire)
-                        Text(VPNModel.formatCompactTraffic(model.todayRxBytes))
-                            .foregroundStyle(.primary)
+    var heroTrafficTelemetryTile: some View {
+        let enabled = model.settings.trafficStatsEnabled
+        let total = model.todayTrafficBytes
+        let downloadRatio: Double = total > 0 ? Double(model.todayRxBytes) / Double(total) : 0.5
+        let txPct = total > 0 ? Int((Double(model.todayTxBytes) / Double(total) * 100).rounded()) : 0
+        let rxPct = total > 0 ? max(0, 100 - txPct) : 0
+        let tileFill = isDark ? Color.white.opacity(0.06) : Color(red: 0.961, green: 0.969, blue: 0.984)
+        let tileStroke = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.04)
+        let dotColor: Color = !enabled ? Color(.tertiaryLabel) : (model.connected ? DSTheme.emerald : DSTheme.sapphire)
+
+        return NavigationLink {
+            TrafficStatsView(model: model)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 5) {
+                    HeroTrafficLiveDot(color: dotColor, pulsing: model.connected && enabled)
+                    Text(t("今日流量"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 3) {
+                        Text(enabled ? VPNModel.formatTraffic(total) : "--")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(enabled ? .primary : Color(.secondaryLabel))
+                            .contentTransition(.numericText())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(Color(.tertiaryLabel))
                     }
                 }
-                .font(.footnote.weight(.semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            } else {
-                Text("--")
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(Color(.secondaryLabel))
+
+                TrafficRatioBar(
+                    downloadRatio: downloadRatio,
+                    hasData: enabled && total > 0,
+                    height: 5,
+                    isDark: isDark,
+                    uploadFirst: true
+                )
+
+                if enabled {
+                    HStack(spacing: 4) {
+                        HStack(spacing: 2) {
+                            Text("↑")
+                                .foregroundStyle(DSTheme.emerald)
+                            Text(VPNModel.formatCompactTraffic(model.todayTxBytes))
+                                .foregroundStyle(DSTheme.emerald)
+                                .contentTransition(.numericText())
+                        }
+                        Spacer(minLength: 2)
+                        if total > 0 {
+                            Text(t("占比 \(txPct)% / \(rxPct)%"))
+                                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(Color(.secondaryLabel))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                        } else {
+                            Text(t("暂无流量"))
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(Color(.tertiaryLabel))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 2)
+                        HStack(spacing: 2) {
+                            Text("↓")
+                                .foregroundStyle(DSTheme.sapphire)
+                            Text(VPNModel.formatCompactTraffic(model.todayRxBytes))
+                                .foregroundStyle(DSTheme.sapphire)
+                                .contentTransition(.numericText())
+                        }
+                    }
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                } else {
+                    Text(t("已暂停统计 · 点击前往开启"))
+                        .font(.caption2)
+                        .foregroundStyle(Color(.tertiaryLabel))
+                        .lineLimit(1)
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(tileFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(tileStroke, lineWidth: 0.6)
+                    )
+            )
         }
-        .frame(maxWidth: .infinity)
+        .buttonStyle(HeroTelemetryPressStyle())
+        .simultaneousGesture(TapGesture().onEnded {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        })
     }
 
     var trafficStatsBentoCard: some View {
@@ -592,6 +655,234 @@ extension ContentView {
         case .auto: return t("双协议择优")
         case .awg: return t("抗干扰混淆")
         case .wg: return t("标准轻量")
+        }
+    }
+}
+
+
+private struct HeroTelemetryPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+    }
+}
+
+private struct HeroTrafficLiveDot: View {
+    let color: Color
+    let pulsing: Bool
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if pulsing {
+                Circle()
+                    .fill(color.opacity(0.35))
+                    .frame(width: 10, height: 10)
+                    .scaleEffect(pulse ? 1.35 : 0.75)
+                    .opacity(pulse ? 0.0 : 0.75)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 6, height: 6)
+        }
+        .frame(width: 10, height: 10)
+        .onAppear {
+            guard pulsing else { return }
+            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: false)) {
+                pulse = true
+            }
+        }
+        .onChange(of: pulsing) { _, active in
+            pulse = false
+            if active {
+                withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: false)) {
+                    pulse = true
+                }
+            }
+        }
+    }
+}
+
+struct HeroLatencyTelemetryTile: View {
+    @Bindable var model: VPNModel
+    let displayLatency: Int?
+    let isDark: Bool
+    let t: (LocalizedText) -> String
+
+    @State private var isProbing = false
+
+    var body: some View {
+        let validLatency = displayLatency.flatMap { $0 > 0 ? $0 : nil }
+        let activeProbing = isProbing || model.scanning
+        let tint = validLatency.map { DSTheme.latencyColor($0) } ?? Color(.secondaryLabel)
+        let qualityText = activeProbing ? t("测速中") : t(DSTheme.latencyQualityLabel(validLatency))
+        let pillTint = activeProbing ? DSTheme.sapphire : tint
+        let tileFill = isDark ? Color.white.opacity(0.06) : Color(red: 0.961, green: 0.969, blue: 0.984)
+        let tileStroke = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.04)
+
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if model.connected {
+                guard !isProbing else { return }
+                isProbing = true
+                Task { @MainActor in
+                    defer { isProbing = false }
+                    if let trace = try? await model.verifyCurrentTunnel(minimumTimeout: 5, allowFallback: true) {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.8)) {
+                            model.connectionLatency = trace.milliseconds
+                            if let loc = trace.location {
+                                model.connectionLocation = loc
+                            }
+                        }
+                    }
+                }
+            } else if model.canOptimize && !model.scanning {
+                model.refreshFromHomeCard()
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(pillTint)
+                    Text(t(model.connected ? "延迟" : "最优延迟"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Text(qualityText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(pillTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(pillTint.opacity(isDark ? 0.20 : 0.12))
+                        )
+                        .lineLimit(1)
+                }
+
+                HStack(alignment: .center, spacing: 6) {
+                    Text(validLatency.map { "\($0) ms" } ?? "--")
+                        .font(.headline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(validLatency != nil ? tint : Color(.secondaryLabel))
+                        .contentTransition(.numericText())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+
+                    Spacer(minLength: 2)
+
+                    MiniLatencyGaugeView(
+                        latencyMS: validLatency,
+                        isProbing: activeProbing,
+                        tint: tint,
+                        isDark: isDark
+                    )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(minWidth: 128, maxWidth: 148, maxHeight: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(tileFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(tileStroke, lineWidth: 0.6)
+                    )
+            )
+        }
+        .buttonStyle(HeroTelemetryPressStyle())
+        .accessibilityIdentifier("connectionLatency")
+    }
+}
+
+private struct MiniLatencyGaugeView: View {
+    let latencyMS: Int?
+    let isProbing: Bool
+    let tint: Color
+    let isDark: Bool
+
+    @State private var sweepAngle: Double = 0
+
+    private var fillFraction: CGFloat {
+        guard let ms = latencyMS, ms > 0 else { return 0 }
+        if ms < 120 {
+            let norm = max(0, min(1, Double(120 - ms) / 100.0))
+            return CGFloat(0.78 + norm * 0.17)
+        } else if ms < 250 {
+            let norm = max(0, min(1, Double(250 - ms) / 130.0))
+            return CGFloat(0.50 + norm * 0.25)
+        } else {
+            let norm = max(0, min(1, Double(600 - min(ms, 600)) / 350.0))
+            return CGFloat(0.18 + norm * 0.26)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            // 270-degree open-bottom track
+            Circle()
+                .trim(from: 0, to: 0.75)
+                .stroke(
+                    isDark ? Color.white.opacity(0.12) : Color(.systemGray4).opacity(0.55),
+                    style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
+                )
+                .rotationEffect(.degrees(135))
+
+            // Subtle tick dots along the 270-degree arc
+            ForEach(0..<5, id: \.self) { idx in
+                Circle()
+                    .fill(isDark ? Color.white.opacity(0.22) : Color(.systemGray3).opacity(0.7))
+                    .frame(width: 2, height: 2)
+                    .offset(x: 12.5)
+                    .rotationEffect(.degrees(135.0 + Double(idx) * 67.5))
+            }
+
+            if isProbing {
+                Circle()
+                    .trim(from: 0, to: 0.28)
+                    .stroke(
+                        AngularGradient(
+                            colors: [DSTheme.sapphire.opacity(0.1), DSTheme.cyan, DSTheme.sapphire],
+                            center: .center
+                        ),
+                        style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(sweepAngle))
+            } else if fillFraction > 0 {
+                Circle()
+                    .trim(from: 0, to: 0.75 * fillFraction)
+                    .stroke(tint, style: StrokeStyle(lineWidth: 4.0, lineCap: .round))
+                    .rotationEffect(.degrees(135))
+                    .shadow(color: tint.opacity(0.32), radius: 2.5, x: 0, y: 0)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.78), value: fillFraction)
+            }
+
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(isProbing ? DSTheme.sapphire : (latencyMS != nil ? tint : Color(.tertiaryLabel)))
+                .scaleEffect(isProbing ? 1.1 : 1.0)
+                .animation(isProbing ? .easeInOut(duration: 0.6).repeatForever(autoreverses: true) : .default, value: isProbing)
+        }
+        .frame(width: 34, height: 34)
+        .onAppear {
+            if isProbing { startSweep() }
+        }
+        .onChange(of: isProbing) { _, active in
+            if active {
+                startSweep()
+            } else {
+                sweepAngle = 0
+            }
+        }
+    }
+
+    private func startSweep() {
+        sweepAngle = 0
+        withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+            sweepAngle = 360
         }
     }
 }

@@ -78,6 +78,14 @@ final class RustV4CrossLanguageTests: XCTestCase {
         var stats = DSVPNV4Stats()
         dsvpn_v4_get_stats(nil, &stats)
         XCTAssertEqual(stats.packets_from_system, 0)
+        XCTAssertEqual(stats.wg_handshake_failures, 0)
+        XCTAssertEqual(stats.udp_io_errors, 0)
+        XCTAssertEqual(stats.dns_direct_fallbacks, 0)
+        XCTAssertEqual(stats.dns_direct_timeouts, 0)
+        XCTAssertEqual(stats.dns_proxy_timeouts, 0)
+        XCTAssertEqual(stats.tcp_pool_drops, 0)
+        XCTAssertEqual(stats.udp_nat_drops, 0)
+        XCTAssertEqual(stats.socks5_errors, 0)
     }
 
     func testSwiftCompiledSplitRuleIndexLoadsInRustV4Engine() throws {

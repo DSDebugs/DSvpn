@@ -21,9 +21,19 @@ use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
 const MAX_ROUTING_LOGS: usize = 256;
-const MAX_DIRECT_TCP_CONNS: usize = 256;
-const MAX_UDP_NAT_SESSIONS: usize = 512;
+const MAX_DIRECT_TCP_CONNS: usize = 1024;
+const MAX_UDP_NAT_SESSIONS: usize = 1024;
 const MAX_DNAT_ENTRIES: usize = 4096;
+const MAX_DIRECT_DNS_CACHE: usize = 2048;
+const MAX_PENDING_FAKE_PER_IP: usize = 16;
+const MAX_PENDING_FAKE_TOTAL: usize = 1024;
+
+struct PendingProxyDns {
+    fake_ip: Ipv4Addr,
+    dns_payload: Vec<u8>,
+    sent_at: Instant,
+    retries: u8,
+}
 const INGEST_CHANNEL_CAP: usize = 512;
 const INTERNAL_DNS_SPORT_BASE: u16 = 61000;
 
@@ -42,6 +52,14 @@ pub struct DSVPNV4Stats {
     pub last_rx_uptime_ms: u64,
     pub routing_log_version: u64,
     pub direct_route_version: u64,
+    pub wg_handshake_failures: u64,
+    pub udp_io_errors: u64,
+    pub dns_direct_fallbacks: u64,
+    pub dns_direct_timeouts: u64,
+    pub dns_proxy_timeouts: u64,
+    pub tcp_pool_drops: u64,
+    pub udp_nat_drops: u64,
+    pub socks5_errors: u64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -87,6 +105,14 @@ struct AtomicStats {
     last_rx_uptime_ms: AtomicU64,
     routing_log_version: AtomicU64,
     direct_route_version: AtomicU64,
+    wg_handshake_failures: AtomicU64,
+    udp_io_errors: AtomicU64,
+    dns_direct_fallbacks: AtomicU64,
+    dns_direct_timeouts: AtomicU64,
+    dns_proxy_timeouts: AtomicU64,
+    tcp_pool_drops: AtomicU64,
+    udp_nat_drops: AtomicU64,
+    socks5_errors: AtomicU64,
 }
 
 impl AtomicStats {
@@ -101,6 +127,14 @@ impl AtomicStats {
             last_rx_uptime_ms: AtomicU64::new(0),
             routing_log_version: AtomicU64::new(0),
             direct_route_version: AtomicU64::new(0),
+            wg_handshake_failures: AtomicU64::new(0),
+            udp_io_errors: AtomicU64::new(0),
+            dns_direct_fallbacks: AtomicU64::new(0),
+            dns_direct_timeouts: AtomicU64::new(0),
+            dns_proxy_timeouts: AtomicU64::new(0),
+            tcp_pool_drops: AtomicU64::new(0),
+            udp_nat_drops: AtomicU64::new(0),
+            socks5_errors: AtomicU64::new(0),
         }
     }
 }
@@ -624,8 +658,10 @@ async fn run_engine_loop(
     let mut dnat_port_v4: HashMap<(u32, u16, u16), Ipv4Addr> = HashMap::with_capacity(512);
     let mut dnat_order: VecDeque<u32> = VecDeque::with_capacity(256);
     let mut fake_to_real_v4: HashMap<u32, Ipv4Addr> = HashMap::with_capacity(256);
-    let mut pending_proxy_dns: HashMap<u16, Ipv4Addr> = HashMap::with_capacity(64);
+    let mut pending_proxy_dns: HashMap<u16, PendingProxyDns> = HashMap::with_capacity(64);
     let mut pending_fake_pkts: HashMap<u32, VecDeque<Vec<u8>>> = HashMap::with_capacity(64);
+    let direct_dns_cache: Arc<Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>> =
+        Arc::new(Mutex::new(HashMap::with_capacity(256)));
     let mut pending_fake_pkt_total: usize = 0;
     let mut next_dns_sport: u16 = 0;
 
@@ -687,9 +723,11 @@ async fn run_engine_loop(
         let fake_domain_map = Arc::clone(&fake_domain_shared);
         let socks5_cfg_ref = Arc::clone(&socks5_shared);
         let socks5_flows_ref = Arc::clone(&socks5_flow_set);
+        let tcp_stats = Arc::clone(&stats);
         tokio::task::spawn_local(async move {
             while let Some((mut client_stream, local_addr, remote_addr)) = listener.next().await {
                 if conns_counter.load(Ordering::Relaxed) >= MAX_DIRECT_TCP_CONNS as u64 {
+                    tcp_stats.tcp_pool_drops.fetch_add(1, Ordering::Relaxed);
                     drop(client_stream);
                     continue;
                 }
@@ -722,6 +760,8 @@ async fn run_engine_loop(
                 }
                 let cur_if = if_idx_tcp.load(Ordering::Relaxed) as u32;
                 let counter = Arc::clone(&conns_counter);
+                let conn_stats = Arc::clone(&tcp_stats);
+                let is_s5 = socks5_opt.is_some();
                 counter.fetch_add(1, Ordering::Relaxed);
                 tokio::task::spawn_local(async move {
                     let conn_res = if let Some(proxy_cfg) = socks5_opt {
@@ -734,8 +774,14 @@ async fn run_engine_loop(
                     } else {
                         connect_direct_tcp(target, cur_if).await
                     };
-                    if let Ok(mut server_stream) = conn_res {
-                        let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream).await;
+                    match conn_res {
+                        Ok(mut server_stream) => {
+                            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream).await;
+                        }
+                        Err(_) if is_s5 => {
+                            conn_stats.socks5_errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {}
                     }
                     counter.fetch_sub(1, Ordering::Relaxed);
                 });
@@ -748,6 +794,7 @@ async fn run_engine_loop(
     let mut wg_dec_buf = vec![0u8; 4096];
     let mut wg_enc_buf = vec![0u8; 4096];
     let mut wg_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut dns_retry_tick = tokio::time::interval(Duration::from_millis(600));
     let mut nat_gc_tick = tokio::time::interval(Duration::from_secs(15));
 
     while alive.load(Ordering::Relaxed) {
@@ -775,6 +822,9 @@ async fn run_engine_loop(
                             g.clear();
                         }
                         if let Ok(mut g) = socks5_flow_set.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = direct_dns_cache.lock() {
                             g.clear();
                         }
                     }
@@ -880,11 +930,21 @@ async fn run_engine_loop(
                                                 }
                                                 dg.insert(u32::from(fip), q.qname.clone());
                                             }
-                                            if !fake_to_real_v4.contains_key(&u32::from(fip)) {
+                                            if !fake_to_real_v4.contains_key(&u32::from(fip))
+                                                && !pending_proxy_dns.values().any(|p| p.fake_ip == fip)
+                                            {
                                                 // Pre-resolve real IP over WARP 1.1.1.1:53 in background
                                                 let sport = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % 1000);
                                                 next_dns_sport = next_dns_sport.wrapping_add(1);
-                                                pending_proxy_dns.insert(sport, fip);
+                                                pending_proxy_dns.insert(
+                                                    sport,
+                                                    PendingProxyDns {
+                                                        fake_ip: fip,
+                                                        dns_payload: dns_payload.to_vec(),
+                                                        sent_at: Instant::now(),
+                                                        retries: 0,
+                                                    },
+                                                );
                                                 let qpkt = wrap_ipv4_udp(warp_local_v4, Ipv4Addr::new(1, 1, 1, 1), sport, 53, dns_payload);
                                                 if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
                                                     if let TunnResult::WriteToNetwork(enc) = t.encapsulate(&qpkt, &mut wg_enc_buf) {
@@ -905,35 +965,77 @@ async fn run_engine_loop(
                                         continue;
                                     }
                                     RuleAction::Direct => {
+                                        let cache_key = (q.qname.clone(), q.qtype);
+                                        if let Ok(dc) = direct_dns_cache.lock() {
+                                            if let Some((cached, ts)) = dc.get(&cache_key) {
+                                                if ts.elapsed() < Duration::from_secs(60) && cached.len() >= 2 && dns_payload.len() >= 2 {
+                                                    let mut resp = cached.clone();
+                                                    resp[0] = dns_payload[0];
+                                                    resp[1] = dns_payload[1];
+                                                    let reply = wrap_ipv4_udp(dst_ip, src_ip, dst_port, src_port, &resp);
+                                                    tx.send_to_tun(&reply);
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         let upstream = cfg
                                             .direct_dns_servers
                                             .first()
                                             .and_then(|s| s.parse::<Ipv4Addr>().ok())
                                             .unwrap_or(Ipv4Addr::new(223, 5, 5, 5));
+                                        let secondary = cfg
+                                            .direct_dns_servers
+                                            .get(1)
+                                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                                            .unwrap_or(Ipv4Addr::new(119, 29, 29, 29));
                                         let query_owned = dns_payload.to_vec();
                                         let tx_dns = Arc::clone(&tx);
                                         let direct_ips_c = Arc::clone(&direct_ips);
                                         let stats_c = Arc::clone(&stats);
+                                        let dns_cache_c = Arc::clone(&direct_dns_cache);
                                         let cur_if = if_index;
                                         tokio::task::spawn_local(async move {
+                                            let mut rbuf = [0u8; 1500];
+                                            let mut resolved_len: usize = 0;
                                             if let Ok(sock) = connect_direct_udp(SocketAddr::from((upstream, 53)), cur_if).await {
                                                 if sock.send(&query_owned).await.is_ok() {
-                                                    let mut rbuf = [0u8; 1500];
-                                                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut rbuf)).await {
-                                                        let addrs = extract_a_records(&rbuf[..n]);
-                                                        if !addrs.is_empty() {
-                                                            if let Ok(mut g) = direct_ips_c.lock() {
-                                                                for a in addrs {
-                                                                    if g.insert(u32::from(a)) {
-                                                                        stats_c.direct_route_version.fetch_add(1, Ordering::Relaxed);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        let reply = wrap_ipv4_udp(dst_ip, src_ip, dst_port, src_port, &rbuf[..n]);
-                                                        tx_dns.send_to_tun(&reply);
+                                                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(450), sock.recv(&mut rbuf)).await {
+                                                        resolved_len = n;
                                                     }
                                                 }
+                                            }
+                                            if resolved_len == 0 && secondary != upstream {
+                                                stats_c.dns_direct_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                                if let Ok(sock2) = connect_direct_udp(SocketAddr::from((secondary, 53)), cur_if).await {
+                                                    if sock2.send(&query_owned).await.is_ok() {
+                                                        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(1500), sock2.recv(&mut rbuf)).await {
+                                                            resolved_len = n;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if resolved_len == 0 {
+                                                stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                                let resp_slice = &rbuf[..resolved_len];
+                                                let addrs = extract_a_records(resp_slice);
+                                                if !addrs.is_empty() {
+                                                    if let Ok(mut g) = direct_ips_c.lock() {
+                                                        for a in addrs {
+                                                            if g.insert(u32::from(a)) {
+                                                                stats_c.direct_route_version.fetch_add(1, Ordering::Relaxed);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if let Ok(mut dc) = dns_cache_c.lock() {
+                                                    if dc.len() >= MAX_DIRECT_DNS_CACHE {
+                                                        dc.clear();
+                                                    }
+                                                    dc.insert(cache_key, (resp_slice.to_vec(), Instant::now()));
+                                                }
+                                                let reply = wrap_ipv4_udp(dst_ip, src_ip, dst_port, src_port, resp_slice);
+                                                tx_dns.send_to_tun(&reply);
                                             }
                                         });
                                         continue;
@@ -1014,6 +1116,8 @@ async fn run_engine_loop(
                                     }
                                 });
                             }
+                        } else {
+                            stats.udp_nat_drops.fetch_add(1, Ordering::Relaxed);
                         }
                         continue;
                     }
@@ -1030,32 +1134,54 @@ async fn run_engine_loop(
                             }
                             rewrite_ipv4_addr(&mut pkt, None, Some(real_ip));
                         } else {
-                            if pending_fake_pkt_total < 256 {
+                            if pending_fake_pkt_total < MAX_PENDING_FAKE_TOTAL {
                                 let q = pending_fake_pkts.entry(fkey).or_insert_with(VecDeque::new);
-                                if q.len() < 4 {
+                                if q.len() < MAX_PENDING_FAKE_PER_IP {
                                     q.push_back(pkt);
                                     pending_fake_pkt_total += 1;
+                                } else {
+                                    stats.udp_nat_drops.fetch_add(1, Ordering::Relaxed);
                                 }
+                            } else {
+                                stats.udp_nat_drops.fetch_add(1, Ordering::Relaxed);
                             }
                             continue;
                         }
                     }
 
                     if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
-                        if let TunnResult::WriteToNetwork(enc) = t.encapsulate(&pkt, &mut wg_enc_buf) {
-                            stamp_reserved(enc, cfg.reserved);
-                            let _ = sock.send(enc).await;
-                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                            stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
+                        match t.encapsulate(&pkt, &mut wg_enc_buf) {
+                            TunnResult::WriteToNetwork(enc) => {
+                                stamp_reserved(enc, cfg.reserved);
+                                if sock.send(enc).await.is_err() {
+                                    stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
+                                }
+                            }
+                            TunnResult::Err(_) => {
+                                stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
                         }
                     }
                 } else if ver == 6 && pkt.len() >= 40 {
                     if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
-                        if let TunnResult::WriteToNetwork(enc) = t.encapsulate(&pkt, &mut wg_enc_buf) {
-                            stamp_reserved(enc, cfg.reserved);
-                            let _ = sock.send(enc).await;
-                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                            stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
+                        match t.encapsulate(&pkt, &mut wg_enc_buf) {
+                            TunnResult::WriteToNetwork(enc) => {
+                                stamp_reserved(enc, cfg.reserved);
+                                if sock.send(enc).await.is_err() {
+                                    stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
+                                }
+                            }
+                            TunnResult::Err(_) => {
+                                stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1092,7 +1218,8 @@ async fn run_engine_loop(
                                                 let sport = u16::from_be_bytes([plain[ihl], plain[ihl + 1]]);
                                                 let dport = u16::from_be_bytes([plain[ihl + 2], plain[ihl + 3]]);
                                                 if sport == 53 && dport >= INTERNAL_DNS_SPORT_BASE {
-                                                    if let Some(fip) = pending_proxy_dns.remove(&dport) {
+                                                    if let Some(pending_entry) = pending_proxy_dns.remove(&dport) {
+                                                        let fip = pending_entry.fake_ip;
                                                         let addrs = extract_a_records(&plain[ihl + 8..]);
                                                         if let Some(&real_ip) = addrs.first() {
                                                             let fkey = u32::from(fip);
@@ -1143,21 +1270,78 @@ async fn run_engine_loop(
                                         tx.send_to_tun(plain);
                                         res = t.decapsulate(None, &[], &mut wg_dec_buf);
                                     }
+                                    TunnResult::Err(_) => {
+                                        stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                        break;
+                                    }
                                     _ => break,
                                 }
                             }
                         }
                     }
+                } else if recv_res.is_err() {
+                    stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
 
             _ = wg_tick.tick() => {
                 if !is_sleeping {
                     if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
-                        if let TunnResult::WriteToNetwork(enc) = t.update_timers(&mut wg_enc_buf) {
-                            stamp_reserved(enc, cfg.reserved);
-                            let _ = sock.send(enc).await;
-                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                        match t.update_timers(&mut wg_enc_buf) {
+                            TunnResult::WriteToNetwork(enc) => {
+                                stamp_reserved(enc, cfg.reserved);
+                                if sock.send(enc).await.is_err() {
+                                    stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            TunnResult::Err(_) => {
+                                stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            _ = dns_retry_tick.tick() => {
+                if !is_sleeping && !pending_proxy_dns.is_empty() {
+                    let now = Instant::now();
+                    let mut to_retry: Vec<u16> = Vec::new();
+                    let mut to_prune: Vec<u16> = Vec::new();
+                    for (&sport, entry) in pending_proxy_dns.iter() {
+                        let age = now.duration_since(entry.sent_at);
+                        if entry.retries < 2 && age >= Duration::from_millis(600) {
+                            to_retry.push(sport);
+                        } else if entry.retries >= 2 && age >= Duration::from_secs(4) {
+                            to_prune.push(sport);
+                        }
+                    }
+                    for sport in to_retry {
+                        if let Some(entry) = pending_proxy_dns.get_mut(&sport) {
+                            entry.retries += 1;
+                            entry.sent_at = now;
+                            let dns_srv = if entry.retries == 1 {
+                                Ipv4Addr::new(1, 0, 0, 1)
+                            } else {
+                                Ipv4Addr::new(1, 1, 1, 1)
+                            };
+                            let qpkt = wrap_ipv4_udp(warp_local_v4, dns_srv, sport, 53, &entry.dns_payload);
+                            if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
+                                if let TunnResult::WriteToNetwork(enc) = t.encapsulate(&qpkt, &mut wg_enc_buf) {
+                                    stamp_reserved(enc, cfg.reserved);
+                                    let _ = sock.send(enc).await;
+                                }
+                            }
+                        }
+                    }
+                    for sport in to_prune {
+                        if let Some(entry) = pending_proxy_dns.remove(&sport) {
+                            stats.dns_proxy_timeouts.fetch_add(1, Ordering::Relaxed);
+                            if let Some(q) = pending_fake_pkts.remove(&u32::from(entry.fake_ip)) {
+                                pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(q.len());
+                            }
                         }
                     }
                 }
@@ -1370,6 +1554,14 @@ pub unsafe extern "C" fn dsvpn_v4_get_stats(
         last_rx_uptime_ms: eng.stats.last_rx_uptime_ms.load(Ordering::Relaxed),
         routing_log_version: eng.stats.routing_log_version.load(Ordering::Relaxed),
         direct_route_version: eng.stats.direct_route_version.load(Ordering::Relaxed),
+        wg_handshake_failures: eng.stats.wg_handshake_failures.load(Ordering::Relaxed),
+        udp_io_errors: eng.stats.udp_io_errors.load(Ordering::Relaxed),
+        dns_direct_fallbacks: eng.stats.dns_direct_fallbacks.load(Ordering::Relaxed),
+        dns_direct_timeouts: eng.stats.dns_direct_timeouts.load(Ordering::Relaxed),
+        dns_proxy_timeouts: eng.stats.dns_proxy_timeouts.load(Ordering::Relaxed),
+        tcp_pool_drops: eng.stats.tcp_pool_drops.load(Ordering::Relaxed),
+        udp_nat_drops: eng.stats.udp_nat_drops.load(Ordering::Relaxed),
+        socks5_errors: eng.stats.socks5_errors.load(Ordering::Relaxed),
     };
 }
 

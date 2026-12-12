@@ -235,6 +235,65 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
     }
 
+    struct EngineErrorStats: Equatable {
+        let wgHandshakeFailures: UInt64
+        let udpIOErrors: UInt64
+        let dnsDirectFallbacks: UInt64
+        let dnsDirectTimeouts: UInt64
+        let dnsProxyTimeouts: UInt64
+        let tcpPoolDrops: UInt64
+        let udpNatDrops: UInt64
+        let socks5Errors: UInt64
+
+        static let zero = EngineErrorStats(
+            wgHandshakeFailures: 0,
+            udpIOErrors: 0,
+            dnsDirectFallbacks: 0,
+            dnsDirectTimeouts: 0,
+            dnsProxyTimeouts: 0,
+            tcpPoolDrops: 0,
+            udpNatDrops: 0,
+            socks5Errors: 0
+        )
+
+        var totalAnomalies: UInt64 {
+            wgHandshakeFailures + udpIOErrors + dnsDirectFallbacks + dnsDirectTimeouts
+                + dnsProxyTimeouts + tcpPoolDrops + udpNatDrops + socks5Errors
+        }
+
+        var summaryString: String {
+            var parts: [String] = []
+            if wgHandshakeFailures > 0 { parts.append("wg_err=\(wgHandshakeFailures)") }
+            if udpIOErrors > 0 { parts.append("udp_err=\(udpIOErrors)") }
+            if dnsDirectFallbacks > 0 { parts.append("dns_fb=\(dnsDirectFallbacks)") }
+            if dnsDirectTimeouts > 0 { parts.append("dns_direct_to=\(dnsDirectTimeouts)") }
+            if dnsProxyTimeouts > 0 { parts.append("dns_proxy_to=\(dnsProxyTimeouts)") }
+            if tcpPoolDrops > 0 { parts.append("tcp_drop=\(tcpPoolDrops)") }
+            if udpNatDrops > 0 { parts.append("udp_drop=\(udpNatDrops)") }
+            if socks5Errors > 0 { parts.append("socks5_err=\(socks5Errors)") }
+            return parts.isEmpty ? "none" : parts.joined(separator: " ")
+        }
+    }
+
+    func errorStats() -> EngineErrorStats {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return .zero }
+        var st = DSVPNV4Stats()
+        dsvpn_v4_get_stats(eng, &st)
+        return EngineErrorStats(
+            wgHandshakeFailures: st.wg_handshake_failures,
+            udpIOErrors: st.udp_io_errors,
+            dnsDirectFallbacks: st.dns_direct_fallbacks,
+            dnsDirectTimeouts: st.dns_direct_timeouts,
+            dnsProxyTimeouts: st.dns_proxy_timeouts,
+            tcpPoolDrops: st.tcp_pool_drops,
+            udpNatDrops: st.udp_nat_drops,
+            socks5Errors: st.socks5_errors
+        )
+    }
+
     func snapshot() -> TrafficSnapshot {
         lock.lock()
         let eng = engine

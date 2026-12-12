@@ -38,6 +38,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var watchdogStallSinceUptime: TimeInterval?
     private var watchdogLastFailoverUptime: TimeInterval = 0
     private var watchdogFailedEndpoints: [String: TimeInterval] = [:]
+    private var lastReportedErrorStats = RustV4Tunnel.EngineErrorStats.zero
+    private var lastHealthAnomalyLogUptime: TimeInterval = 0
+    private var lastHealthSnapshotSaveUptime: TimeInterval = 0
+    private var lastRSSAlertUptime: TimeInterval = 0
     private static let watchdogFailedTTL: TimeInterval = 600
     private var lastFlushedLogVersion: UInt64 = 0
     private var lastLogFlushUptime: TimeInterval = 0
@@ -85,7 +89,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     AppIdentity.adoptProviderAppGroup(earlyConfig["appGroup"] as? String)
                 }
                 hasCancelledTunnel = false
-                Diagnostics.rotatePreservingTail("tunnel", maxLines: 40)
+                Diagnostics.rotatePreservingTail("tunnel", maxLines: 200)
                 guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
                       let endpoint = WARPEndpoint.fromProviderConfiguration(config),
                       let family = IPAddressFamily(rawValue: config["family"] as? String ?? "ipv4") else {
@@ -450,6 +454,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // 4. In-extension blackhole watchdog (TX rising + 0 RX for >= 8s -> auto-failover without main app)
         let health = nativeL3.healthSnapshot()
         checkBlackholeWatchdog(health: health)
+        recordPeriodicHealthIfNeeded(nativeL3: nativeL3)
 
         // 5. Adaptive timer scaling: 2s when active or UI viewer open, 15s when idle in background
         let desiredInterval = (health.isRecentlyActive || logViewerActive || statsViewerActive) ? 2_000 : 15_000
@@ -491,6 +496,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 if fatal { self.cancelTunnelOnce(error) }
             }
             TunnelSwitchCommandStore.shared.writeReply(reply)
+        }
+    }
+
+    private func recordPeriodicHealthIfNeeded(nativeL3: RustV4Tunnel) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let errStats = nativeL3.errorStats()
+        let rssMB = Self.processMemoryFootprint() / 1_048_576
+        if errStats != lastReportedErrorStats && (now - lastHealthAnomalyLogUptime) >= 30.0 {
+            lastReportedErrorStats = errStats
+            lastHealthAnomalyLogUptime = now
+            Diagnostics.record("engine anomaly \(errStats.summaryString) rss=\(rssMB)MiB", process: "tunnel")
+        }
+        if rssMB >= 35 && (now - lastRSSAlertUptime) >= 60.0 {
+            lastRSSAlertUptime = now
+            Diagnostics.record("tunnel memory high rss=\(rssMB)MiB", process: "tunnel")
+        }
+        if (now - lastHealthSnapshotSaveUptime) >= 60.0 {
+            lastHealthSnapshotSaveUptime = now
+            let snap = nativeL3.snapshot()
+            let ep = runtimeState?.endpoint.id ?? "-"
+            Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB errors=\(errStats.summaryString)")
         }
     }
 
@@ -719,6 +745,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastSameTypePathReconnectUptime = 0
         watchdogStallSinceUptime = nil
         watchdogFailedEndpoints.removeAll(keepingCapacity: false)
+        lastReportedErrorStats = .zero
+        lastHealthAnomalyLogUptime = 0
+        lastHealthSnapshotSaveUptime = 0
+        lastRSSAlertUptime = 0
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
         maintenanceTimer?.cancel()
@@ -730,7 +760,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if let snap = nativeL3?.snapshot() {
             let rssMB = Self.processMemoryFootprint() / 1_048_576
-            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB", process: "tunnel")
+            let errSummary = nativeL3?.errorStats().summaryString ?? "none"
+            let ep = runtimeState?.endpoint.id ?? "-"
+            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB errors=\(errSummary)", process: "tunnel")
+            Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB errors=\(errSummary)")
         }
         nativeL3?.stop()
         nativeL3 = nil
@@ -817,6 +850,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "packetsFromSystem": s?.packetsFromSystem ?? 0,
                 "packetsToSystem": s?.packetsToSystem ?? 0,
                 "memoryBytes": Self.processMemoryFootprint(),
+                "engineErrors": nativeL3?.errorStats().summaryString ?? "none",
                 "logs": Diagnostics.read("tunnel")
             ]
             if let runtimeState, let data = try? JSONEncoder().encode(runtimeState), let object = try? JSONSerialization.jsonObject(with: data) {

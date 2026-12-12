@@ -472,6 +472,23 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         )
     }
 
+    static func defaultAppleDirect() -> RuleSubscription {
+        RuleSubscription(
+            id: presetAppleID,
+            name: "Apple 直连",
+            url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt",
+            action: .direct,
+            enabled: true,
+            updateInterval: .days3,
+            customIntervalHours: 72,
+            isBuiltIn: false,
+            lastUpdatedAt: nil,
+            ipCount: 0,
+            domainCount: 0,
+            lastError: nil
+        )
+    }
+
     static func defaultPresets() -> [RuleSubscription] {
         [
             RuleSubscription(
@@ -502,6 +519,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
                 domainCount: 0,
                 lastError: nil
             ),
+            defaultAppleDirect(),
             RuleSubscription(
                 id: presetOverseasProxyID,
                 name: "海外代理",
@@ -545,7 +563,7 @@ struct ParsedRuleSet: Codable, Sendable {
 }
 
 struct SplitRuleConfig: Codable, Equatable, Sendable {
-    static let currentPresetSeedVersion = 7
+    static let currentPresetSeedVersion = 9
 
     var subscriptions: [RuleSubscription]
     var finalAction: RuleAction
@@ -907,6 +925,36 @@ final class SplitRuleStore: @unchecked Sendable {
                 if let first = config.subscriptions.first, first.id == RuleSubscription.logCustomGroupID {
                     let moved = config.subscriptions.removeFirst()
                     config.subscriptions.append(moved)
+                }
+            }
+            if previousSeedVersion < 8 {
+                // v4.0.11: restore Apple 直连 above 海外代理 so Apple CDN/App Store/time/push domains
+                // stay direct instead of hitting +.apple.com in Loyalsoldier proxy.txt.
+                let applePreset = RuleSubscription.defaultAppleDirect()
+                let alreadyHasApple = config.subscriptions.contains {
+                    $0.id == RuleSubscription.presetAppleID ||
+                    $0.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == applePreset.url.lowercased()
+                }
+                if !alreadyHasApple {
+                    if let overseasIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetOverseasProxyID }) {
+                        config.subscriptions.insert(applePreset, at: overseasIdx)
+                    } else if let customIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) {
+                        config.subscriptions.insert(applePreset, at: customIdx)
+                    } else {
+                        config.subscriptions.append(applePreset)
+                    }
+                }
+            }
+            if previousSeedVersion < 9 {
+                // v4.0.12: place logCustomGroupID right after AdBlock (above AI / Apple / Overseas Proxy)
+                // so user overrides added from SplitRuleLogView take precedence over built-in subscriptions.
+                if let customIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) {
+                    let moved = config.subscriptions.remove(at: customIdx)
+                    if let adIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetAdBlockID }) {
+                        config.subscriptions.insert(moved, at: adIdx + 1)
+                    } else {
+                        config.subscriptions.insert(moved, at: 0)
+                    }
                 }
             }
             config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion

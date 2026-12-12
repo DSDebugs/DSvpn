@@ -5,7 +5,7 @@ enum Diagnostics {
     private static let ioQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).diagnostics.io", qos: .utility)
     private static let logger = Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "WARP")
     private static let dateFormatter = ISO8601DateFormatter()
-    private static let maxBytes: UInt64 = 32_000
+    private static let maxBytes: UInt64 = 128 * 1024
 
     private static func tryWithFileLock<T>(root: URL, process: String, _ body: () -> T) -> T? {
         CrossProcessFileLock.tryWithLock(at: root.appendingPathComponent(".\(process).log.lock"), body)
@@ -33,6 +33,9 @@ enum Diagnostics {
                     try? fm.removeItem(at: root.appendingPathComponent("\(process).log.1"))
                 }
             }
+            _ = tryWithFileLock(root: root, process: "snapshot") {
+                try? fm.removeItem(at: root.appendingPathComponent("last-tunnel-snapshot.txt"))
+            }
         }
     }
 
@@ -54,7 +57,7 @@ enum Diagnostics {
         }
     }
 
-    static func rotatePreservingTail(_ process: String, maxLines: Int = 40) {
+    static func rotatePreservingTail(_ process: String, maxLines: Int = 200) {
         ioQueue.sync {
             guard let root = try? WARPConfiguration.container() else { return }
             _ = tryWithFileLock(root: root, process: process) {
@@ -68,10 +71,36 @@ enum Diagnostics {
                     return
                 }
                 let tail = lines.suffix(maxLines).joined(separator: "\n")
-                let header = "--- previous tunnel tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n--- new tunnel session ---\n"
+                let ts = dateFormatter.string(from: Date())
+                let header = "\(ts) --- previous \(process) tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n\(ts) --- new \(process) session ---\n"
                 if let data = header.data(using: .utf8) {
                     try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
+            }
+        }
+    }
+
+    static func saveLastTunnelSnapshot(_ text: String) {
+        ioQueue.async {
+            guard let root = try? WARPConfiguration.container() else { return }
+            _ = tryWithFileLock(root: root, process: "snapshot") {
+                let url = root.appendingPathComponent("last-tunnel-snapshot.txt")
+                let payload = "\(dateFormatter.string(from: Date())) \(text)"
+                if let data = payload.data(using: .utf8) {
+                    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
+            }
+        }
+    }
+
+    static func loadLastTunnelSnapshot() -> String? {
+        ioQueue.sync {
+            guard let root = try? WARPConfiguration.container() else { return nil }
+            return tryWithFileLock(root: root, process: "snapshot") {
+                let url = root.appendingPathComponent("last-tunnel-snapshot.txt")
+                let text = try? String(contentsOf: url, encoding: .utf8)
+                let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (trimmed?.isEmpty == false) ? trimmed : nil
             }
         }
     }

@@ -105,6 +105,9 @@ extension VPNModel {
         let effectiveSettings = effectiveSettings
         let cacheValidationSettings = cacheValidationSettings
         let (kind, family, cache, scanning) = (selected.kind, addressFamily, cache, scanning)
+        let splitConfig = splitRuleConfig
+        let splitRev = publishedSplitRevision ?? "-"
+        let routingMode = effectiveSettings.routing.mode.rawValue
         let (accounts, caches, checkpoints) = (accounts, caches, checkpoints)
         #if DEBUG
         let settings = settings
@@ -160,6 +163,17 @@ extension VPNModel {
                     text += "Checkpoint: " + String(decoding: data, as: UTF8.self) + "\n"
                 }
             }
+            let subSummary = splitConfig.subscriptions.filter(\.enabled).map { sub in
+                let err = sub.lastError.map { " [err=\($0)]" } ?? ""
+                return "\(sub.name)(\(sub.action.rawValue):\(sub.totalRuleCount))\(err)"
+            }.joined(separator: ", ")
+            text += "Split routing: mode=\(routingMode) final=\(splitConfig.finalAction.rawValue) rev=\(splitRev.prefix(12))\n"
+            if !subSummary.isEmpty {
+                text += "Split rules: \(subSummary)\n"
+            }
+            if let lastSnap = Diagnostics.loadLastTunnelSnapshot() {
+                text += "Last tunnel snapshot: \(lastSnap)\n"
+            }
             let logs = Diagnostics.readMerged(Diagnostics.defaultProcesses)
             return (text, logs)
         }
@@ -176,7 +190,7 @@ extension VPNModel {
         if connected, let session = manager?.connection as? NETunnelProviderSession {
             let reply = try? await ProviderMessageClient.send(Data("status".utf8), timeout: 5) { try session.sendProviderMessage($0, responseHandler: $1) }
             if let reply, let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] {
-                text += "Provider MTU: \(object["mtu"] ?? "") · DNS issued: \(object["dnsIssued"] ?? "")\n端点：\(object["endpoint"] ?? "")\n上行包：\(object["packetsFromSystem"] ?? 0) · 下行包：\(object["packetsToSystem"] ?? 0)\n内存：\((object["memoryBytes"] as? Int64 ?? 0) / 1024 / 1024) MB\n"
+                text += "Provider MTU: \(object["mtu"] ?? "") · DNS issued: \(object["dnsIssued"] ?? "")\n端点：\(object["endpoint"] ?? "")\n上行包：\(object["packetsFromSystem"] ?? 0) · 下行包：\(object["packetsToSystem"] ?? 0)\n内存：\((object["memoryBytes"] as? Int64 ?? 0) / 1024 / 1024) MB\n引擎异常：\(object["engineErrors"] ?? "none")\n"
                 if let routeMode = object["routeMode"] as? String {
                     let inc = object["includedRoutes"] as? Int ?? 0
                     let exc = object["excludedRoutes"] as? Int ?? 0

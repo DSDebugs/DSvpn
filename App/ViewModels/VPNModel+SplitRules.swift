@@ -129,6 +129,7 @@ extension VPNModel {
                 sub.lastUpdatedAt = Date()
                 sub.lastError = nil
             } catch {
+                Diagnostics.record("split rule fetch failed name=\(sub.name) err=\(error.localizedDescription)", process: "app")
                 return error.localizedDescription
             }
         }
@@ -162,6 +163,7 @@ extension VPNModel {
                 succeeded += 1
             } catch {
                 updated.lastError = error.localizedDescription
+                Diagnostics.record("split rule sync failed name=\(sub.name) err=\(error.localizedDescription)", process: "app")
                 failed += 1
             }
             upsertSplitSubscription(updated)
@@ -239,8 +241,12 @@ extension VPNModel {
                 isCustom: true,
                 customEntries: [newEntry]
             )
-            // Place all custom rules at the bottom of the rule list (right above FINAL fallback).
-            splitRuleConfig.subscriptions.append(group)
+            // Place log custom rules right after AdBlock (above AI / Apple / Overseas Proxy) so user overrides work.
+            if let adIdx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetAdBlockID }) {
+                splitRuleConfig.subscriptions.insert(group, at: adIdx + 1)
+            } else {
+                splitRuleConfig.subscriptions.insert(group, at: 0)
+            }
         }
         if let issue = await persistAndApplySplitRules().value {
             return (false, issue)
@@ -262,9 +268,6 @@ extension VPNModel {
     func upsertSplitSubscription(_ sub: RuleSubscription) {
         if let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == sub.id }) {
             splitRuleConfig.subscriptions[idx] = sub
-        } else if !sub.isCustom, let firstCustomIdx = splitRuleConfig.subscriptions.firstIndex(where: \.isCustom) {
-            // Keep URL subscriptions above custom rules so custom rules stay at the bottom (above FINAL).
-            splitRuleConfig.subscriptions.insert(sub, at: firstCustomIdx)
         } else {
             splitRuleConfig.subscriptions.append(sub)
         }

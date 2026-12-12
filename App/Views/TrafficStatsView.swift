@@ -7,32 +7,52 @@ struct TrafficRatioBar: View {
     let hasData: Bool
     var height: CGFloat = 5
     var isDark: Bool = false
+    var uploadFirst: Bool = false
 
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
             let clamped = max(0, min(1, downloadRatio))
-            let gap: CGFloat = (hasData && clamped > 0.02 && clamped < 0.98) ? 2 : 0
+            let uploadRatio = 1.0 - clamped
+            let hasBoth = hasData && clamped > 0.001 && uploadRatio > 0.001
+            let gap: CGFloat = hasBoth ? 2 : 0
             let usable = max(0, width - gap)
-            let dlWidth = hasData ? max(clamped > 0 ? 4 : 0, usable * clamped) : 0
-            let ulWidth = hasData ? max(clamped < 1 ? 4 : 0, usable - dlWidth) : 0
+            let minSeg: CGFloat = uploadFirst ? 6 : 4
+            let ulWidthRaw = hasData ? (uploadRatio > 0.001 ? max(minSeg, usable * uploadRatio) : 0) : 0
+            let dlWidthRaw = hasData ? (clamped > 0.001 ? max(minSeg, usable * clamped) : 0) : 0
+            let ulWidth = uploadFirst ? min(usable, ulWidthRaw) : max(0, usable - min(usable, dlWidthRaw))
+            let dlWidth = uploadFirst ? max(0, usable - ulWidth) : min(usable, dlWidthRaw)
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(isDark ? Color.white.opacity(0.10) : Color(.systemGray5))
                 if hasData {
                     HStack(spacing: gap) {
-                        if dlWidth > 0 {
-                            Capsule()
-                                .fill(DSTheme.sapphire)
-                                .frame(width: min(width, dlWidth))
-                        }
-                        if ulWidth > 0 {
-                            Capsule()
-                                .fill(DSTheme.emerald)
-                                .frame(width: min(width, ulWidth))
+                        if uploadFirst {
+                            if ulWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.emerald)
+                                    .frame(width: min(width, ulWidth))
+                            }
+                            if dlWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.sapphire)
+                                    .frame(width: min(width, dlWidth))
+                            }
+                        } else {
+                            if dlWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.sapphire)
+                                    .frame(width: min(width, dlWidth))
+                            }
+                            if ulWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.emerald)
+                                    .frame(width: min(width, ulWidth))
+                            }
                         }
                     }
+                    .animation(.easeInOut(duration: 0.35), value: downloadRatio)
                 }
             }
         }

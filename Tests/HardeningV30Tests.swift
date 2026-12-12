@@ -112,12 +112,14 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(ids.contains(RuleSubscription.presetOverseasProxyID))
         XCTAssertTrue(ids.contains(RuleSubscription.presetTelegramCIDRID))
         XCTAssertTrue(ids.contains(RuleSubscription.presetAIRulesID))
+        XCTAssertTrue(ids.contains(RuleSubscription.presetAppleID))
         XCTAssertTrue(ids.contains(RuleSubscription.presetAdBlockID))
         XCTAssertFalse(ids.contains(RuleSubscription.presetCNDirectDomainID))
         XCTAssertFalse(ids.contains(RuleSubscription.builtInGeoIPCNID))
         let byID = Dictionary(uniqueKeysWithValues: cfg.subscriptions.map { ($0.id, $0.url) })
         XCTAssertEqual(byID[RuleSubscription.presetAdBlockID], "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml")
         XCTAssertEqual(byID[RuleSubscription.presetAIRulesID], "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt")
+        XCTAssertEqual(byID[RuleSubscription.presetAppleID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt")
         XCTAssertEqual(byID[RuleSubscription.presetOverseasProxyID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt")
         XCTAssertEqual(byID[RuleSubscription.presetTelegramCIDRID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt")
     }
@@ -517,8 +519,26 @@ final class HardeningV30Tests: XCTestCase {
         try store.saveConfigChecked(legacy)
         let migrated = store.loadConfig()
         XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
-        XCTAssertEqual(migrated.subscriptions.last?.id, RuleSubscription.logCustomGroupID)
         XCTAssertEqual(migrated.subscriptions.first?.id, RuleSubscription.presetAdBlockID)
+        XCTAssertEqual(migrated.subscriptions.dropFirst().first?.id, RuleSubscription.logCustomGroupID)
+    }
+
+    func testPresetSeedV8RestoresAppleDirectBeforeOverseasProxy() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-seed-v8-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var legacy = SplitRuleConfig.default()
+        legacy.presetSeedVersion = 7
+        legacy.subscriptions.removeAll { $0.id == RuleSubscription.presetAppleID }
+        let store = SplitRuleStore(home: tmp)
+        try store.saveConfigChecked(legacy)
+        let migrated = store.loadConfig()
+        XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
+        let appleIdx = try XCTUnwrap(migrated.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetAppleID }))
+        let overseasIdx = try XCTUnwrap(migrated.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetOverseasProxyID }))
+        XCTAssertLessThan(appleIdx, overseasIdx)
+        XCTAssertEqual(migrated.subscriptions[appleIdx].action, .direct)
+        XCTAssertEqual(migrated.subscriptions[appleIdx].url, "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt")
     }
 
     func testV3084MemoryBudgetsAndAsyncSwitchTransaction() throws {

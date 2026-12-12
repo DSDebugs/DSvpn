@@ -30,6 +30,14 @@ enum DSTheme {
         if ms < 250 { return .orange }
         return .red
     }
+
+    static func latencyQualityLabel(_ ms: Int?) -> LocalizedText {
+        guard let ms else { return "未测" }
+        if ms < 0 { return "超时" }
+        if ms < 120 { return "极佳" }
+        if ms < 250 { return "良好" }
+        return "较慢"
+    }
 }
 
 extension UserSettings.Theme {

@@ -111,6 +111,14 @@ typedef struct {
     uint64_t last_rx_uptime_ms;
     uint64_t routing_log_version;
     uint64_t direct_route_version;
+    uint64_t wg_handshake_failures;
+    uint64_t udp_io_errors;
+    uint64_t dns_direct_fallbacks;
+    uint64_t dns_direct_timeouts;
+    uint64_t dns_proxy_timeouts;
+    uint64_t tcp_pool_drops;
+    uint64_t udp_nat_drops;
+    uint64_t socks5_errors;
 } DSVPNV4Stats;
 
 DSVPNV4Engine * _Nullable dsvpn_v4_start(

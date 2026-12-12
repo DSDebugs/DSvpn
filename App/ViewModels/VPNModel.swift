@@ -276,7 +276,7 @@ final class VPNModel {
         }
         initialized = true
         if offlineSettingsRoot == nil {
-            Diagnostics.rotatePreservingTail("app", maxLines: 40)
+            Diagnostics.rotatePreservingTail("app", maxLines: 200)
             if foreground { networkAccessPrimer.start() }
         }
         do {

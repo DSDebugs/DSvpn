@@ -444,32 +444,15 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Divider()
-
-            // Lower 3-Column Live Telemetry Strip
-            HStack(spacing: 0) {
-                telemetryCell(
-                    icon: "bolt.fill",
-                    iconColor: displayLatency.map { $0 > 0 ? DSTheme.latencyColor($0) : .secondary } ?? .secondary,
-                    title: t(model.connected ? "延迟" : "最优延迟"),
-                    value: displayLatency.map { $0 > 0 ? "\($0) ms" : "--" } ?? "--",
-                    valueColor: displayLatency.map { $0 > 0 ? DSTheme.latencyColor($0) : Color(.secondaryLabel) } ?? Color(.secondaryLabel)
+            // Lower 2-Card Bento Telemetry Row (Latency + Today Traffic Breakdown)
+            HStack(alignment: .stretch, spacing: 10) {
+                HeroLatencyTelemetryTile(
+                    model: model,
+                    displayLatency: displayLatency,
+                    isDark: isDark,
+                    t: t
                 )
-                .accessibilityIdentifier("connectionLatency")
-
-                Divider().frame(height: 28)
-
-                telemetryCell(
-                    icon: "calendar.badge.clock",
-                    iconColor: DSTheme.sapphire,
-                    title: t("今日流量"),
-                    value: model.settings.trafficStatsEnabled ? VPNModel.formatTraffic(model.todayTrafficBytes) : "--",
-                    valueColor: model.settings.trafficStatsEnabled ? .primary : Color(.secondaryLabel)
-                )
-
-                Divider().frame(height: 28)
-
-                todayUpDownTelemetryCell
+                heroTrafficTelemetryTile
             }
         }
         .padding(.horizontal, 18)
@@ -486,23 +469,12 @@ struct ContentView: View {
         return t("点击连接")
     }
 
-    private func telemetryCell(icon: String, iconColor: Color, title: String, value: String, valueColor: Color) -> some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(iconColor)
-                Text(title)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-            Text(value)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(valueColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity)
+    private var heroTelemetryTileFill: Color {
+        isDark ? Color.white.opacity(0.06) : Color(red: 0.961, green: 0.969, blue: 0.984)
+    }
+
+    private var heroTelemetryTileStroke: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.04)
     }
 
     private var heroPrivacyControlBlock: some View {
