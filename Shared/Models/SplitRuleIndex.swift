@@ -4,9 +4,20 @@ import Foundation
 /// Subscription order is policy: an earlier suffix can beat a later exact match.
 struct SplitDomainGroup: Codable, Sendable {
     let action: RuleAction
+    var outboundSlot: UInt8 = 0
+    var fallbackPolicy: UInt8 = 0
     let exact: [String]
     let suffix: [String]
     let keyword: [String]
+
+    init(action: RuleAction, outboundSlot: UInt8 = 0, fallbackPolicy: UInt8 = 0, exact: [String], suffix: [String], keyword: [String]) {
+        self.action = action
+        self.outboundSlot = outboundSlot
+        self.fallbackPolicy = fallbackPolicy
+        self.exact = exact
+        self.suffix = suffix
+        self.keyword = keyword
+    }
 }
 
 /// One immutable file. Integers are little endian. Header = magic + raw SHA256(body).
@@ -14,16 +25,16 @@ struct SplitDomainGroup: Codable, Sendable {
 /// Each domain table has N+1 relative offsets followed by a contiguous UTF8 blob.
 /// Readers own the old mapping across atomic renames; never mutate published inodes.
 final class SplitRuleIndex: @unchecked Sendable {
-    static let filename = "policy-v1.idx"
+    static let filename = "policy-v2.idx"
     static let maxRules = 2_000_000
     static let maxGroups = 1024
     static let maxBytes = 64 * 1024 * 1024
     static let maxKeywords = 65_536
-    private static let magic = Data("DSVPNR01".utf8)
+    private static let magic = Data("DSVPNR02".utf8)
     private static let actions: [RuleAction] = [.direct, .proxy, .reject]
     private static func slot(_ a: RuleAction) -> Int { a == .direct ? 0 : a == .proxy ? 1 : 2 }
     private struct Table { let count: Int; let offsets: Int; let blob: Int }
-    private struct Group { let action: RuleAction; let tables: [Table] }
+    private struct Group { let action: RuleAction; let outboundSlot: UInt8; let fallbackPolicy: UInt8; let tables: [Table] }
     private let bytes: Data
     let revision: String
     let finalAction: RuleAction
@@ -94,7 +105,11 @@ final class SplitRuleIndex: @unchecked Sendable {
         let n = try u32(); guard n <= Self.maxGroups else { throw Failure.budget }
         var parsed: [Group] = []
         for _ in 0..<n {
-            let a = try action(); var tables: [Table] = []
+            let a = try action()
+            let outboundSlot = data[try take(1)]
+            guard outboundSlot < 5 else { throw Failure.invalid }
+            let fallbackPolicy = data[try take(1)]
+            var tables: [Table] = []
             for kind in 0..<3 {
                 let rows = try count(), offsets = try take((rows+1)*4)
                 if kind == 2 { keywords += rows; guard keywords <= Self.maxKeywords else { throw Failure.budget } }
@@ -107,7 +122,7 @@ final class SplitRuleIndex: @unchecked Sendable {
                 }
                 tables.append(Table(count: rows, offsets: offsets, blob: blob))
             }
-            parsed.append(Group(action: a, tables: tables))
+            parsed.append(Group(action: a, outboundSlot: outboundSlot, fallbackPolicy: fallbackPolicy, tables: tables))
         }
         guard p == data.count else { throw Failure.invalid }
         groups = parsed
@@ -131,7 +146,10 @@ final class SplitRuleIndex: @unchecked Sendable {
         guard groups.count <= maxGroups else { throw Failure.budget }; put(UInt32(groups.count))
         for g in groups {
             guard g.exact.count + g.suffix.count + g.keyword.count <= maxRules else { throw Failure.budget }
+            guard g.outboundSlot < 5 else { throw Failure.invalid }
             d.append(UInt8(slot(g.action)))
+            d.append(g.outboundSlot)
+            d.append(g.fallbackPolicy)
             for list in [g.exact, g.suffix, g.keyword] {
                 let sorted = list.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
                 try room(8 + sorted.count*4); put(UInt32(sorted.count)); put(0)
@@ -193,6 +211,27 @@ final class SplitRuleIndex: @unchecked Sendable {
             if s.elementsEqual(key) { return true }; if s.lexicographicallyPrecedes(key) { lo = m+1 } else { hi = m }
         }; return false
     }
+    func domainMatchDecision(_ host: String) -> (action: RuleAction, kind: String, outboundSlot: UInt8, fallbackPolicy: UInt8)? {
+        let key = Array(host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")).utf8)[...]
+        guard !key.isEmpty, key.count <= 253 else { return nil }
+        for g in groups {
+            if find(key, in: g.tables[0]) { return (g.action, "DOMAIN", g.outboundSlot, g.fallbackPolicy) }
+            if g.tables[1].count != 0 {
+                var suffix = key
+                while !suffix.isEmpty {
+                    if find(suffix, in: g.tables[1]) { return (g.action, "DOMAIN-SUFFIX", g.outboundSlot, g.fallbackPolicy) }
+                    guard let dot = suffix.firstIndex(of: 46) else { break }; suffix = suffix[(dot+1)...]
+                }
+            }
+            for i in 0..<g.tables[2].count {
+                let k = chars(g.tables[2], i)
+                if k.count <= key.count, key.indices.prefix(key.count-k.count+1).contains(where: { key[$0...].starts(with: k) }) {
+                    return (g.action, "DOMAIN-KEYWORD", g.outboundSlot, g.fallbackPolicy)
+                }
+            }
+        }
+        return nil
+    }
     func domainMatch(_ host: String) -> (action: RuleAction, kind: String)? {
         let key = Array(host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")).utf8)[...]
         guard !key.isEmpty, key.count <= 253 else { return nil }
@@ -215,7 +254,7 @@ final class SplitRuleIndex: @unchecked Sendable {
     func materialize() throws -> CompiledPacketFilter {
         let gs = groups.map { g -> SplitDomainGroup in
             func strings(_ i: Int) -> [String] { let t = g.tables[i]; return (0..<t.count).map { String(decoding: chars(t,$0),as: UTF8.self) } }
-            return SplitDomainGroup(action:g.action, exact:strings(0), suffix:strings(1), keyword:strings(2))
+            return SplitDomainGroup(action: g.action, outboundSlot: g.outboundSlot, fallbackPolicy: g.fallbackPolicy, exact: strings(0), suffix: strings(1), keyword: strings(2))
         }
         return try CompiledPacketFilter.make(finalAction: finalAction, ips: Self.actions.map { try cidrs(for:$0,limit:Int.max) }, groups: gs, names: names.map { $0.isEmpty ? nil : $0 }, revision: revision)
     }

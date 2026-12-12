@@ -6,9 +6,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr};
+use crate::outbound::{RuleFallbackPolicy, MAX_OUTBOUND_SLOTS};
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"DSVPNR01";
+const MAGIC: &[u8; 8] = b"DSVPNR02";
 const MAX_IDX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GROUPS: usize = 1024;
 
@@ -48,11 +49,21 @@ enum MatchKind {
     Keyword = 2,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RuleDecision {
+    pub action: RuleAction,
+    pub outbound_slot: u8,
+    pub fallback: RuleFallbackPolicy,
+    pub match_kind: &'static str,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct RuleTarget {
     group_idx: u16,
     kind: MatchKind,
     action: RuleAction,
+    outbound_slot: u8,
+    fallback: RuleFallbackPolicy,
 }
 
 pub struct RuleEngine {
@@ -163,6 +174,12 @@ impl RuleEngine {
 
         for g_idx in 0..group_count {
             let action = read_action(&mut p)?;
+            let slot_byte = data[take(&mut p, 1)?];
+            if (slot_byte as usize) >= MAX_OUTBOUND_SLOTS {
+                return Err("invalid outbound slot".to_string());
+            }
+            let fb_byte = data[take(&mut p, 1)?];
+            let fallback = RuleFallbackPolicy::from_u8(fb_byte);
             let kinds = [MatchKind::Exact, MatchKind::Suffix, MatchKind::Keyword];
             for kind in kinds {
                 let rows = read_u32(&mut p)? as usize;
@@ -196,6 +213,8 @@ impl RuleEngine {
                                 group_idx: g_idx as u16,
                                 kind,
                                 action,
+                                outbound_slot: slot_byte,
+                                fallback,
                             };
                             if let Some(list) = pat_map.get_mut(pat) {
                                 list.push(target);
@@ -260,12 +279,24 @@ impl RuleEngine {
     /// Evaluates a normalized (lowercase, no trailing dot) domain against all groups in O(domain_len).
     #[inline]
     pub fn match_domain(&self, domain: &str) -> (RuleAction, &'static str) {
+        let d = self.match_domain_decision(domain);
+        (d.action, d.match_kind)
+    }
+
+    #[inline]
+    pub fn match_domain_decision(&self, domain: &str) -> RuleDecision {
+        let default_decision = RuleDecision {
+            action: self.final_action,
+            outbound_slot: 0,
+            fallback: RuleFallbackPolicy::FallbackToPrimary,
+            match_kind: "final",
+        };
         let Some(ac) = &self.ac else {
-            return (self.final_action, "final");
+            return default_decision;
         };
         let norm = domain.trim_end_matches('.');
         if norm.is_empty() {
-            return (self.final_action, "final");
+            return default_decision;
         }
         // Stack buffer for lowercase normalization (avoid heap alloc for normal hostnames <= 255 bytes)
         let mut buf = [0u8; 256];
@@ -276,7 +307,7 @@ impl RuleEngine {
             // SAFETY: input was valid UTF-8 and only ASCII uppercase bytes were lowercased.
             unsafe { std::str::from_utf8_unchecked(&buf[..norm.len()]) }
         } else {
-            return (self.final_action, "final");
+            return default_decision;
         };
 
         let bytes = lower.as_bytes();
@@ -321,9 +352,14 @@ impl RuleEngine {
                     MatchKind::Suffix => "suffix",
                     MatchKind::Keyword => "keyword",
                 };
-                (t.action, kind_str)
+                RuleDecision {
+                    action: t.action,
+                    outbound_slot: t.outbound_slot,
+                    fallback: t.fallback,
+                    match_kind: kind_str,
+                }
             }
-            None => (self.final_action, "final"),
+            None => default_decision,
         }
     }
 }
@@ -335,7 +371,7 @@ mod tests {
     fn build_test_idx(
         final_action: RuleAction,
         direct_cidrs: &[(Ipv4Addr, u8)],
-        groups: &[(RuleAction, &[&str], &[&str], &[&str])],
+        groups: &[(RuleAction, u8, RuleFallbackPolicy, &[&str], &[&str], &[&str])],
     ) -> Vec<u8> {
         let mut body = Vec::new();
         body.push(final_action as u8);
@@ -355,8 +391,10 @@ mod tests {
             }
         }
         body.extend_from_slice(&(groups.len() as u32).to_le_bytes());
-        for &(action, exact, suffix, keyword) in groups {
+        for &(action, outbound_slot, fallback, exact, suffix, keyword) in groups {
             body.push(action as u8);
+            body.push(outbound_slot);
+            body.push(fallback as u8);
             for list in [exact, suffix, keyword] {
                 body.extend_from_slice(&(list.len() as u32).to_le_bytes());
                 let mut offsets = vec![0u32];
@@ -385,8 +423,9 @@ mod tests {
             RuleAction::Proxy,
             &[(Ipv4Addr::new(223, 5, 5, 0), 24)],
             &[
-                (RuleAction::Reject, &["ads.apple.com"], &["doubleclick.net"], &["track"]),
-                (RuleAction::Direct, &["api.apple.com"], &["apple.com", "cn"], &[]),
+                (RuleAction::Reject, 0, RuleFallbackPolicy::FallbackToPrimary, &["ads.apple.com"], &["doubleclick.net"], &["track"]),
+                (RuleAction::Direct, 0, RuleFallbackPolicy::FallbackToPrimary, &["api.apple.com"], &["apple.com", "cn"], &[]),
+                (RuleAction::Proxy, 2, RuleFallbackPolicy::StrictReject, &[], &["youtube.com"], &[]),
             ],
         );
         let engine = RuleEngine::from_bytes(&raw, true).expect("valid idx");
@@ -398,6 +437,10 @@ mod tests {
         assert_eq!(engine.match_domain("metrics-tracker.io").0, RuleAction::Reject);
         assert_eq!(engine.match_ip(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5))), RuleAction::Direct);
         assert_eq!(engine.match_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), RuleAction::Proxy);
+        let yt = engine.match_domain_decision("www.youtube.com");
+        assert_eq!(yt.action, RuleAction::Proxy);
+        assert_eq!(yt.outbound_slot, 2);
+        assert_eq!(yt.fallback, RuleFallbackPolicy::StrictReject);
     }
 
     #[test]
@@ -406,8 +449,8 @@ mod tests {
             RuleAction::Direct,
             &[],
             &[
-                (RuleAction::Proxy, &[], &["google.com"], &[]),
-                (RuleAction::Direct, &["google.com"], &[], &[]),
+                (RuleAction::Proxy, 1, RuleFallbackPolicy::FallbackToPrimary, &[], &["google.com"], &[]),
+                (RuleAction::Direct, 0, RuleFallbackPolicy::FallbackToPrimary, &["google.com"], &[], &[]),
             ],
         );
         let engine = RuleEngine::from_bytes(&raw, true).expect("valid idx");
