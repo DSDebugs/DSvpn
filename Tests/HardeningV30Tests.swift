@@ -367,7 +367,7 @@ final class HardeningV30Tests: XCTestCase {
     func testDomesticFamousDomainsFallbackDirectWithoutIPv6Leak() {
         let compiled = CompiledPacketFilter.make(finalAction: .direct, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "r1")
         let index = try! SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
-        let filter = L3PacketFilterRuntime(compiled: index, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
+        let filter = L3PacketFilterRuntime(index: index, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
 
         func makeIPv6DNSQuery(domain: String, qtype: UInt16) -> Data {
             var dns = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
@@ -406,7 +406,7 @@ final class HardeningV30Tests: XCTestCase {
         // Pure FINAL policy: .cn domains must NOT be hardcoded to direct when FINAL = .reject.
         let rejectCompiled = CompiledPacketFilter.make(finalAction: .reject, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "r2")
         let rejectIdx = try! SplitRuleIndex(data: SplitRuleIndex.encode(rejectCompiled))
-        let rejectFilter = L3PacketFilterRuntime(compiled: rejectIdx, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
+        let rejectFilter = L3PacketFilterRuntime(index: rejectIdx, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
         XCTAssertNil(rejectFilter.matchDomainForSNI("example.cn"))
         if case .localReply = rejectFilter.evaluateOutbound(makeIPv6DNSQuery(domain: "example.cn", qtype: 1)) {} else {
             XCTFail("Expected NXDOMAIN localReply for unmatched .cn when FINAL = .reject")
