@@ -503,7 +503,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let now = ProcessInfo.processInfo.systemUptime
         let errStats = nativeL3.errorStats()
         let rssMB = Self.processMemoryFootprint() / 1_048_576
-        if errStats != lastReportedErrorStats && (now - lastHealthAnomalyLogUptime) >= 30.0 {
+        if errStats.anomalyCountersEqualKey != lastReportedErrorStats.anomalyCountersEqualKey && (now - lastHealthAnomalyLogUptime) >= 30.0 {
             lastReportedErrorStats = errStats
             lastHealthAnomalyLogUptime = now
             Diagnostics.record("engine anomaly \(errStats.summaryString) rss=\(rssMB)MiB", process: "tunnel")
@@ -516,7 +516,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             lastHealthSnapshotSaveUptime = now
             let snap = nativeL3.snapshot()
             let ep = runtimeState?.endpoint.id ?? "-"
-            Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB errors=\(errStats.summaryString)")
+            Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB \(errStats.telemetryString) errors=\(errStats.summaryString)")
         }
     }
 
@@ -760,10 +760,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         if let snap = nativeL3?.snapshot() {
             let rssMB = Self.processMemoryFootprint() / 1_048_576
-            let errSummary = nativeL3?.errorStats().summaryString ?? "none"
+            let errStats = nativeL3?.errorStats() ?? .zero
             let ep = runtimeState?.endpoint.id ?? "-"
-            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB errors=\(errSummary)", process: "tunnel")
-            Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB errors=\(errSummary)")
+            Diagnostics.record("tunnel stats in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB \(errStats.telemetryString) errors=\(errStats.summaryString)", process: "tunnel")
+            Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB \(errStats.telemetryString) errors=\(errStats.summaryString)")
         }
         nativeL3?.stop()
         nativeL3 = nil
@@ -851,6 +851,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 "packetsToSystem": s?.packetsToSystem ?? 0,
                 "memoryBytes": Self.processMemoryFootprint(),
                 "engineErrors": nativeL3?.errorStats().summaryString ?? "none",
+                "engineTelemetry": nativeL3?.errorStats().telemetryString ?? "",
                 "logs": Diagnostics.read("tunnel")
             ]
             if let runtimeState, let data = try? JSONEncoder().encode(runtimeState), let object = try? JSONSerialization.jsonObject(with: data) {

@@ -96,12 +96,12 @@ enum Diagnostics {
     static func loadLastTunnelSnapshot() -> String? {
         ioQueue.sync {
             guard let root = try? WARPConfiguration.container() else { return nil }
-            return tryWithFileLock(root: root, process: "snapshot") {
+            let raw = tryWithFileLock(root: root, process: "snapshot") { () -> String in
                 let url = root.appendingPathComponent("last-tunnel-snapshot.txt")
-                let text = try? String(contentsOf: url, encoding: .utf8)
-                let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (trimmed?.isEmpty == false) ? trimmed : nil
+                return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
             }
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
         }
     }
 

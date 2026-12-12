@@ -60,6 +60,9 @@ pub struct DSVPNV4Stats {
     pub tcp_pool_drops: u64,
     pub udp_nat_drops: u64,
     pub socks5_errors: u64,
+    pub dns_direct_queries: u64,
+    pub dns_proxy_queries: u64,
+    pub uptime_ms: u64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -113,6 +116,8 @@ struct AtomicStats {
     tcp_pool_drops: AtomicU64,
     udp_nat_drops: AtomicU64,
     socks5_errors: AtomicU64,
+    dns_direct_queries: AtomicU64,
+    dns_proxy_queries: AtomicU64,
 }
 
 impl AtomicStats {
@@ -135,6 +140,8 @@ impl AtomicStats {
             tcp_pool_drops: AtomicU64::new(0),
             udp_nat_drops: AtomicU64::new(0),
             socks5_errors: AtomicU64::new(0),
+            dns_direct_queries: AtomicU64::new(0),
+            dns_proxy_queries: AtomicU64::new(0),
         }
     }
 }
@@ -162,6 +169,7 @@ pub struct DSVPNV4Engine {
     logs: Arc<Mutex<VecDeque<RoutingLogEntry>>>,
     direct_ips: Arc<Mutex<HashSet<u32>>>,
     alive: Arc<AtomicBool>,
+    start_instant: Instant,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -933,6 +941,7 @@ async fn run_engine_loop(
                                             if !fake_to_real_v4.contains_key(&u32::from(fip))
                                                 && !pending_proxy_dns.values().any(|p| p.fake_ip == fip)
                                             {
+                                                stats.dns_proxy_queries.fetch_add(1, Ordering::Relaxed);
                                                 // Pre-resolve real IP over WARP 1.1.1.1:53 in background
                                                 let sport = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % 1000);
                                                 next_dns_sport = next_dns_sport.wrapping_add(1);
@@ -965,6 +974,7 @@ async fn run_engine_loop(
                                         continue;
                                     }
                                     RuleAction::Direct => {
+                                        stats.dns_direct_queries.fetch_add(1, Ordering::Relaxed);
                                         let cache_key = (q.qname.clone(), q.qtype);
                                         if let Ok(dc) = direct_dns_cache.lock() {
                                             if let Some((cached, ts)) = dc.get(&cache_key) {
@@ -1425,6 +1435,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
         logs,
         direct_ips,
         alive,
+        start_instant: Instant::now(),
         join_handle: Some(join_handle),
     }))
 }
@@ -1562,6 +1573,9 @@ pub unsafe extern "C" fn dsvpn_v4_get_stats(
         tcp_pool_drops: eng.stats.tcp_pool_drops.load(Ordering::Relaxed),
         udp_nat_drops: eng.stats.udp_nat_drops.load(Ordering::Relaxed),
         socks5_errors: eng.stats.socks5_errors.load(Ordering::Relaxed),
+        dns_direct_queries: eng.stats.dns_direct_queries.load(Ordering::Relaxed),
+        dns_proxy_queries: eng.stats.dns_proxy_queries.load(Ordering::Relaxed),
+        uptime_ms: eng.start_instant.elapsed().as_millis() as u64,
     };
 }
 

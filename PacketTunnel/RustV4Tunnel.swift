@@ -244,6 +244,10 @@ final class RustV4Tunnel: @unchecked Sendable {
         let tcpPoolDrops: UInt64
         let udpNatDrops: UInt64
         let socks5Errors: UInt64
+        let dnsDirectQueries: UInt64
+        let dnsProxyQueries: UInt64
+        let uptimeMs: UInt64
+        let lastRxAgeMs: UInt64
 
         static let zero = EngineErrorStats(
             wgHandshakeFailures: 0,
@@ -253,8 +257,22 @@ final class RustV4Tunnel: @unchecked Sendable {
             dnsProxyTimeouts: 0,
             tcpPoolDrops: 0,
             udpNatDrops: 0,
-            socks5Errors: 0
+            socks5Errors: 0,
+            dnsDirectQueries: 0,
+            dnsProxyQueries: 0,
+            uptimeMs: 0,
+            lastRxAgeMs: 0
         )
+
+        var anomalyCountersEqualKey: [UInt64] {
+            [wgHandshakeFailures, udpIOErrors, dnsDirectFallbacks, dnsDirectTimeouts,
+             dnsProxyTimeouts, tcpPoolDrops, udpNatDrops, socks5Errors]
+        }
+
+        var telemetryString: String {
+            let upSec = uptimeMs / 1000
+            return "uptime=\(upSec)s lastRxAge=\(lastRxAgeMs)ms dnsDirect=\(dnsDirectQueries)(fb=\(dnsDirectFallbacks),to=\(dnsDirectTimeouts)) dnsProxy=\(dnsProxyQueries)(to=\(dnsProxyTimeouts))"
+        }
 
         var totalAnomalies: UInt64 {
             wgHandshakeFailures + udpIOErrors + dnsDirectFallbacks + dnsDirectTimeouts
@@ -282,6 +300,9 @@ final class RustV4Tunnel: @unchecked Sendable {
         guard let eng else { return .zero }
         var st = DSVPNV4Stats()
         dsvpn_v4_get_stats(eng, &st)
+        let rxAge = (st.rx_packets > 0 && st.uptime_ms >= st.last_rx_uptime_ms)
+            ? (st.uptime_ms - st.last_rx_uptime_ms)
+            : st.uptime_ms
         return EngineErrorStats(
             wgHandshakeFailures: st.wg_handshake_failures,
             udpIOErrors: st.udp_io_errors,
@@ -290,7 +311,11 @@ final class RustV4Tunnel: @unchecked Sendable {
             dnsProxyTimeouts: st.dns_proxy_timeouts,
             tcpPoolDrops: st.tcp_pool_drops,
             udpNatDrops: st.udp_nat_drops,
-            socks5Errors: st.socks5_errors
+            socks5Errors: st.socks5_errors,
+            dnsDirectQueries: st.dns_direct_queries,
+            dnsProxyQueries: st.dns_proxy_queries,
+            uptimeMs: st.uptime_ms,
+            lastRxAgeMs: rxAge
         )
     }
 

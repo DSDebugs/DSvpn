@@ -119,6 +119,9 @@ typedef struct {
     uint64_t tcp_pool_drops;
     uint64_t udp_nat_drops;
     uint64_t socks5_errors;
+    uint64_t dns_direct_queries;
+    uint64_t dns_proxy_queries;
+    uint64_t uptime_ms;
 } DSVPNV4Stats;
 
 DSVPNV4Engine * _Nullable dsvpn_v4_start(

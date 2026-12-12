@@ -66,7 +66,8 @@ extension VPNModel {
 
     var diagnosticsOverview: String {
         let acctMode = effectiveSettings.accountMode == .personal ? (personalAccount?.displaySummary ?? "personal-unbound") : "auto-free"
-        var text = "MTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS)\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: Rust-lwIP-V4 (BoringTun 0.6.0 + lwIP 0.3) · Probe: smoltcp 0.12.0\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
+        let cacheDesc = effectiveSettings.cacheNeverExpires ? "never" : "\(effectiveSettings.cacheDays)d"
+        var text = "App: v\(versionLabel) · iOS \(UIDevice.current.systemVersion) · Net: \(networkTypeLabel)\nMTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS) (\(effectiveSettings.selectedDNSID))\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue) · DNS leak: \(effectiveSettings.dnsLeakProtection)\nSettings: pref=\(effectiveSettings.protocolPreference.rawValue) autoSelect=\(automaticSelection) autoFailover=\(effectiveSettings.autoFailover) onDemand=\(effectiveSettings.onDemandEnabled) cache=\(cacheDesc)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: Rust-lwIP-V4 (BoringTun 0.6.0 + lwIP 0.3) · Probe: smoltcp 0.12.0\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
         if let connectionLocation { text += "Connection location: \(connectionLocation.country) \(connectionLocation.colo)\n" }
         return text
     }
@@ -171,6 +172,10 @@ extension VPNModel {
             if !subSummary.isEmpty {
                 text += "Split rules: \(subSummary)\n"
             }
+            let logSnap = SplitRuleLogStore.shared.loadSnapshot()
+            if logSnap.totalCount > 0 {
+                text += "Split hits: total=\(logSnap.totalCount) proxy=\(logSnap.proxyCount) direct=\(logSnap.directCount) reject=\(logSnap.rejectCount)\n"
+            }
             if let lastSnap = Diagnostics.loadLastTunnelSnapshot() {
                 text += "Last tunnel snapshot: \(lastSnap)\n"
             }
@@ -190,7 +195,7 @@ extension VPNModel {
         if connected, let session = manager?.connection as? NETunnelProviderSession {
             let reply = try? await ProviderMessageClient.send(Data("status".utf8), timeout: 5) { try session.sendProviderMessage($0, responseHandler: $1) }
             if let reply, let object = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] {
-                text += "Provider MTU: \(object["mtu"] ?? "") · DNS issued: \(object["dnsIssued"] ?? "")\n端点：\(object["endpoint"] ?? "")\n上行包：\(object["packetsFromSystem"] ?? 0) · 下行包：\(object["packetsToSystem"] ?? 0)\n内存：\((object["memoryBytes"] as? Int64 ?? 0) / 1024 / 1024) MB\n引擎异常：\(object["engineErrors"] ?? "none")\n"
+                text += "Provider MTU: \(object["mtu"] ?? "") · DNS issued: \(object["dnsIssued"] ?? "")\n端点：\(object["endpoint"] ?? "")\n上行包：\(object["packetsFromSystem"] ?? 0) · 下行包：\(object["packetsToSystem"] ?? 0)\n内存：\((object["memoryBytes"] as? Int64 ?? 0) / 1024 / 1024) MB\n引擎异常：\(object["engineErrors"] ?? "none")\n引擎遥测：\(object["engineTelemetry"] ?? "")\n"
                 if let routeMode = object["routeMode"] as? String {
                     let inc = object["includedRoutes"] as? Int ?? 0
                     let exc = object["excludedRoutes"] as? Int ?? 0
