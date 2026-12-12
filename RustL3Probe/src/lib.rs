@@ -17,7 +17,7 @@ pub extern "C" fn dsvpn_probe_ping() -> i32 {
 
     rt.block_on(async {
         let patterns = vec!["cn", "apple"];
-        let Ok(ac) = DoubleArrayAhoCorasick::new(patterns) else {
+        let Ok(ac) = DoubleArrayAhoCorasick::<u32>::new(patterns) else {
             return -2;
         };
         let mut table: IpNetworkTable<u8> = IpNetworkTable::new();
