@@ -579,7 +579,7 @@ final class HardeningV30Tests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let store = SplitRuleStore(root: dir)
+        let store = SplitRuleStore(home: dir)
         var appleWithoutPush = RuleSubscription.defaultAppleDirect()
         appleWithoutPush.includeApplePushDirect = false
         let cfgOff = SplitRuleConfig(subscriptions: [appleWithoutPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
@@ -590,6 +590,6 @@ final class HardeningV30Tests: XCTestCase {
         appleWithPush.includeApplePushDirect = true
         let cfgOn = SplitRuleConfig(subscriptions: [appleWithPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
         let compiledOn = try store.compileAndPublish(config: cfgOn)
-        XCTAssertTrue(compiledOn.effectiveDomainGroups.contains { $0.action == .direct && $0.suffix.contains("push.apple.com") })
+        XCTAssertTrue(compiledOn.effectiveDomainGroups.contains { group in group.action == RuleAction.direct && group.suffix.contains("push.apple.com") })
     }
 }
