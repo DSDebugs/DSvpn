@@ -129,8 +129,34 @@ extension VPNModel {
         }
     }
 
+    func recordAppFailedEndpoint(_ endpointID: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        appFailedEndpoints = appFailedEndpoints.filter { now - $0.value < WatchdogFailedEndpointTable.defaultTTL }
+        appFailedEndpoints[endpointID] = now
+    }
+
+    func clearAppFailedEndpoint(_ endpointID: String) {
+        appFailedEndpoints.removeValue(forKey: endpointID)
+    }
+
+    func collectFailedEndpointIDs(excluding targetID: String, extra: [String] = [],
+                                  now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [String] {
+        appFailedEndpoints = appFailedEndpoints.filter { now - $0.value < WatchdogFailedEndpointTable.defaultTTL }
+        var seen: Set<String> = [targetID]
+        var result: [String] = []
+        func appendIfNew(_ id: String) {
+            guard !id.isEmpty, seen.insert(id).inserted else { return }
+            result.append(id)
+        }
+        for id in extra { appendIfNew(id) }
+        for (id, _) in appFailedEndpoints { appendIfNew(id) }
+        for (id, measurement) in measurements where (measurement.latencyMS ?? 0) < 0 {
+            appendIfNew(id)
+        }
+        return Array(result.prefix(64))
+    }
+
     func hotSwitch(to endpoint: WARPEndpoint, automatic: Bool, measurementCache: NodeCache? = nil,
-        routing: TunnelSwitchRequest.RoutingUpdate? = nil) async throws -> ActiveTunnelState {
+        routing: TunnelSwitchRequest.RoutingUpdate? = nil, failedEndpointIDs: [String] = []) async throws -> ActiveTunnelState {
         var acquiredLock = false
         if hotSwitchInFlight {
             let waiterID = UUID()
@@ -171,8 +197,10 @@ extension VPNModel {
         try Task.checkCancellation()
         guard systemConnected, let session = manager?.connection as? NETunnelProviderSession,
               let current = runtimeState else { throw WARPError.message("当前隧道不支持热切换，请重新连接一次。") }
+        let syncedFailed = collectFailedEndpointIDs(excluding: endpoint.id, extra: failedEndpointIDs)
         let request = TunnelSwitchRequest(id: UUID(), sessionID: current.sessionID, expectedRevision: current.revision,
-            endpoint: endpoint, automatic: automatic, measurementCacheCreatedAt: measurementCache?.createdAt, routing: routing)
+            endpoint: endpoint, automatic: automatic, measurementCacheCreatedAt: measurementCache?.createdAt,
+            routing: routing, failedEndpointIDs: syncedFailed.isEmpty ? nil : syncedFailed)
         do {
             let payload = try JSONEncoder().encode(request)
             let reply: TunnelSwitchReply
@@ -297,6 +325,7 @@ extension VPNModel {
         defer { connectionProgress = nil }
         let maxAttempts = automatic ? (startingConnection ? 5 : 3) : 1
         let attempts = Array(candidates.prefix(maxAttempts))
+        var rejectedEndpointIDs: [String] = []
         for (index, endpoint) in attempts.enumerated() {
             try Task.checkCancellation()
             guard !stoppingConnection else { break }
@@ -312,7 +341,7 @@ extension VPNModel {
                     try await waitForTunnel()
                 } else if runtimeState?.endpoint != endpoint || runtimeState?.automatic != automatic {
                     do {
-                        acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic))
+                        acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic, failedEndpointIDs: rejectedEndpointIDs))
                     } catch {
                         guard startingConnection, automatic else { throw error }
                         await stopTunnelDisablingOnDemand()
@@ -322,11 +351,14 @@ extension VPNModel {
                     }
                 }
                 let trace = try await verifyCurrentTunnel(minimumTimeout: startingConnection ? 6 : 4, allowFallback: startingConnection)
+                clearAppFailedEndpoint(endpoint.id)
                 markConnected(trace)
                 syncConnectionLatency()
                 return
             } catch {
                 try Task.checkCancellation()
+                recordAppFailedEndpoint(endpoint.id)
+                rejectedEndpointIDs.append(endpoint.id)
                 Diagnostics.record("WARP rejected endpoint=\(endpoint.id): \(error.localizedDescription)", process: "app")
             }
         }
@@ -568,9 +600,14 @@ extension VPNModel {
             let config = NETunnelProviderProtocol()
             config.providerBundleIdentifier = WARPConfiguration.providerID
             config.serverAddress = endpoint.transportEndpoint.address
-            config.providerConfiguration = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
+            var providerConfig: [String: Any] = ["host": endpoint.host, "port": endpoint.port, "kind": endpoint.kind.rawValue,
                 "family": preferences.addressFamily.rawValue, "settings": encodedSettings, "endpoint": encodedEndpoint,
                 "sessionID": UUID().uuidString, "automatic": automatic, "appGroup": AppIdentity.effectiveAppGroup]
+            let initialFailed = collectFailedEndpointIDs(excluding: endpoint.id)
+            if !initialFailed.isEmpty {
+                providerConfig["failedEndpointIDs"] = initialFailed
+            }
+            config.providerConfiguration = providerConfig
             config.disconnectOnSleep = false
             let strictLockdown = preferences.privacyMode == .strict
                 && (preferences.routing.mode == .global || splitRuleConfig.finalAction != .direct)

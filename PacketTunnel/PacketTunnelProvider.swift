@@ -37,7 +37,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var watchdogTxAtStallStart: UInt64 = 0
     private var watchdogStallSinceUptime: TimeInterval?
     private var watchdogLastFailoverUptime: TimeInterval = 0
-    private var watchdogFailedEndpoints: [String: TimeInterval] = [:]
+    private var watchdogFailedEndpoints = WatchdogFailedEndpointTable(ttl: PacketTunnelProvider.watchdogFailedTTL)
     private var lastReportedErrorStats = RustV4Tunnel.EngineErrorStats.zero
     private var lastHealthAnomalyLogUptime: TimeInterval = 0
     private var lastHealthSnapshotSaveUptime: TimeInterval = 0
@@ -210,7 +210,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 watchdogLastRxPackets = 0
                 watchdogStallSinceUptime = nil
                 watchdogLastFailoverUptime = 0
-                watchdogFailedEndpoints.removeAll(keepingCapacity: true)
+                watchdogFailedEndpoints.reset()
+                if let initialFailed = config["failedEndpointIDs"] as? [String], !initialFailed.isEmpty {
+                    watchdogFailedEndpoints.markFailed(initialFailed, now: ProcessInfo.processInfo.systemUptime, excluding: endpoint.id)
+                }
                 let engine = RustV4Tunnel(provider: self)
                 engine.configureMTU(mtu)
                 engine.configurePrivacy(preferences: preferences)
@@ -566,18 +569,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         guard let cache = runningCache else { return }
         let currentID = current.endpoint.id
-        // Expire stale failed-endpoint entries after TTL so healthy nodes recover in 7x24 operation.
-        watchdogFailedEndpoints = watchdogFailedEndpoints.filter { now - $0.value < Self.watchdogFailedTTL }
-        watchdogFailedEndpoints[currentID] = now
-        var candidates = cache.results.map(\.endpoint).filter {
-            $0.id != currentID && $0.matches(preferences) && watchdogFailedEndpoints[$0.id] == nil
-        }
-        if candidates.isEmpty {
-            watchdogFailedEndpoints = [currentID: now]
-            candidates = cache.results.map(\.endpoint).filter { $0.id != currentID && $0.matches(preferences) }
-        }
-        // Prefer an endpoint on a different UDP port to bypass single-port QoS/UDP blackholing.
-        guard let nextEndpoint = candidates.first(where: { $0.port != current.endpoint.port }) ?? candidates.first else {
+        guard let nextEndpoint = watchdogFailedEndpoints.selectFailoverCandidate(
+            in: cache.results.map(\.endpoint),
+            current: current.endpoint,
+            preferences: preferences,
+            now: now
+        ) else {
             return
         }
         watchdogStallSinceUptime = nil
@@ -744,7 +741,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastObservedPath = nil
         lastSameTypePathReconnectUptime = 0
         watchdogStallSinceUptime = nil
-        watchdogFailedEndpoints.removeAll(keepingCapacity: false)
+        watchdogFailedEndpoints.reset()
         lastReportedErrorStats = .zero
         lastHealthAnomalyLogUptime = 0
         lastHealthSnapshotSaveUptime = 0
@@ -908,7 +905,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 case .success:
                     self.runningCache = cache
                     if request.routing != nil { self.lastCompiledModDate = indexStamp }
-                    Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=rust-v4", process: "tunnel")
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.watchdogFailedEndpoints.clear(target.id)
+                    let syncedFailed = request.failedEndpointIDs?.filter { $0 != target.id } ?? []
+                    if !syncedFailed.isEmpty {
+                        self.watchdogFailedEndpoints.markFailed(syncedFailed, now: now, excluding: target.id)
+                    }
+                    let failedSuffix = syncedFailed.isEmpty ? "" : " syncedFailed=\(syncedFailed.count)"
+                    Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=rust-v4\(failedSuffix)", process: "tunnel")
                     completion(.success(next))
                 case .failure(let error):
                     completion(.failure(error))

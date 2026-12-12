@@ -156,6 +156,7 @@ final class VPNModel {
     @ObservationIgnored var userInitiatedDisconnect = false
     @ObservationIgnored var hotSwitchInFlight = false
     @ObservationIgnored var hotSwitchWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
+    @ObservationIgnored var appFailedEndpoints: [String: TimeInterval] = [:]
     @ObservationIgnored var managersLoadTimedOut = false
     @ObservationIgnored var runningIncludeAllNetworks = false
     var isIncludeAllNetworksActive: Bool {

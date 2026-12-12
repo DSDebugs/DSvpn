@@ -178,4 +178,47 @@ final class TunnelSwitchTests: XCTestCase {
         do { _ = try await ProviderMessageClient.send(Data(), timeout: 0.01) { _, _ in }; XCTFail("Expected timeout") } catch {}
         do { _ = try await ProviderMessageClient.send(Data(), timeout: 0.01) { _, callback in callback(nil) }; XCTFail("Expected missing reply") } catch {}
     }
+    func testTunnelSwitchRequestPreservesFailedEndpointIDsAndBackwardCompatibility() throws {
+        let active = state()
+        let target = WARPEndpoint.fixtures[1]
+        let legacyJSON = try JSONEncoder().encode(
+            TunnelSwitchRequest(id: UUID(), sessionID: active.sessionID, expectedRevision: 0, endpoint: target, automatic: true)
+        )
+        let decodedLegacy = try JSONDecoder().decode(TunnelSwitchRequest.self, from: legacyJSON)
+        XCTAssertNil(decodedLegacy.failedEndpointIDs)
+
+        let failed = [WARPEndpoint.fixtures[0].id, "wg:8.35.211.99:4500"]
+        let withFailed = TunnelSwitchRequest(
+            id: UUID(), sessionID: active.sessionID, expectedRevision: 0,
+            endpoint: target, automatic: true, failedEndpointIDs: failed
+        )
+        let decodedWithFailed = try JSONDecoder().decode(TunnelSwitchRequest.self, from: try JSONEncoder().encode(withFailed))
+        XCTAssertEqual(decodedWithFailed.failedEndpointIDs, failed)
+    }
+
+    func testWatchdogFailedEndpointTableSyncsAppRejectionsExcludesTargetAndExpiresByTTL() {
+        var table = WatchdogFailedEndpointTable(ttl: 600)
+        let candidates = WARPEndpoint.fixtures(for: .wg).prefix(3).map { $0 }
+        XCTAssertEqual(candidates.count, 3)
+        let current = candidates[0]
+        let appRejected = candidates[1]
+        let healthy = candidates[2]
+
+        table.markFailed([appRejected.id, current.id], now: 100, excluding: current.id)
+        XCTAssertNil(table.entries[current.id])
+        XCTAssertNotNil(table.entries[appRejected.id])
+
+        // Failover from current must skip appRejected and pick healthy.
+        let picked = table.selectFailoverCandidate(in: candidates, current: current, preferences: settings, now: 120)
+        XCTAssertEqual(picked?.id, healthy.id)
+
+        // Switching back to a previously failed endpoint clears its entry.
+        table.clear(appRejected.id)
+        XCTAssertNil(table.entries[appRejected.id])
+
+        // Entries older than TTL expire automatically.
+        table.markFailed([appRejected.id], now: 100)
+        XCTAssertEqual(table.activeIDs(now: 699), [appRejected.id])
+        XCTAssertTrue(table.activeIDs(now: 700).isEmpty)
+    }
 }

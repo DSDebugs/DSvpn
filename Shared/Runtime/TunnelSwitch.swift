@@ -101,6 +101,7 @@ struct TunnelSwitchRequest: Codable, Sendable {
     let automatic: Bool
     var measurementCacheCreatedAt: Date? = nil
     var routing: RoutingUpdate? = nil
+    var failedEndpointIDs: [String]? = nil
 
     func usesMeasurementCache(_ cache: NodeCache, runningCache: NodeCache?, account: WARPAccount, current: ActiveTunnelState) -> Bool {
         // A live measurement may recheck expired nodes from the cache used by this tunnel.
@@ -332,5 +333,62 @@ struct TunnelSwitchTransaction {
                 }
             }
         }
+    }
+}
+
+/// Tracks endpoints that recently failed or blackholed so in-extension failover avoids them until TTL expiry.
+struct WatchdogFailedEndpointTable: Sendable {
+    static let defaultTTL: TimeInterval = 600
+    let ttl: TimeInterval
+    private(set) var entries: [String: TimeInterval] = [:]
+
+    init(ttl: TimeInterval = Self.defaultTTL) {
+        self.ttl = ttl
+    }
+
+    mutating func pruneExpired(now: TimeInterval) {
+        entries = entries.filter { now - $0.value < ttl }
+    }
+
+    mutating func markFailed(_ endpointIDs: [String], now: TimeInterval, excluding excludedID: String? = nil) {
+        pruneExpired(now: now)
+        for id in endpointIDs where !id.isEmpty && id != excludedID {
+            entries[id] = now
+        }
+    }
+
+    mutating func clear(_ endpointID: String) {
+        entries.removeValue(forKey: endpointID)
+    }
+
+    mutating func reset() {
+        entries.removeAll(keepingCapacity: false)
+    }
+
+    func activeIDs(now: TimeInterval, excluding excludedID: String? = nil) -> [String] {
+        entries.compactMap { id, ts in
+            guard now - ts < ttl, id != excludedID else { return nil }
+            return id
+        }
+    }
+
+    mutating func selectFailoverCandidate(
+        in endpoints: [WARPEndpoint],
+        current: WARPEndpoint,
+        preferences: UserSettings,
+        now: TimeInterval
+    ) -> WARPEndpoint? {
+        let currentID = current.id
+        pruneExpired(now: now)
+        entries[currentID] = now
+        var candidates = endpoints.filter {
+            $0.id != currentID && $0.matches(preferences) && entries[$0.id] == nil
+        }
+        if candidates.isEmpty {
+            entries = [currentID: now]
+            candidates = endpoints.filter { $0.id != currentID && $0.matches(preferences) }
+        }
+        // Prefer an endpoint on a different UDP port to bypass single-port QoS/UDP blackholing.
+        return candidates.first(where: { $0.port != current.port }) ?? candidates.first
     }
 }
