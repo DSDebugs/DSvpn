@@ -75,11 +75,27 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var lastRxPacketsObserved: UInt64 = 0
     private var lastRxActivityUptime: TimeInterval = 0
 
+    private let pathMonitor = NWPathMonitor()
+    private var cachedIfIndex: UInt32 = 0
+
     init(provider: NEPacketTunnelProvider) {
         self.provider = provider
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let iface = path.availableInterfaces.first(where: { $0.type == .wifi })
+                ?? path.availableInterfaces.first(where: { $0.type == .cellular })
+                ?? path.availableInterfaces.first(where: { $0.type == .wiredEthernet })
+                ?? path.availableInterfaces.first(where: { $0.type != .loopback })
+            let idx = UInt32(max(0, iface?.index ?? 0))
+            self.lock.lock()
+            self.cachedIfIndex = idx
+            self.lock.unlock()
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "com.DSVPN.RustV4Tunnel.pathMonitor", qos: .utility))
     }
 
     deinit {
+        pathMonitor.cancel()
         stop()
     }
 
@@ -369,10 +385,18 @@ final class RustV4Tunnel: @unchecked Sendable {
     }
 
     private func currentInterfaceIndex() -> UInt32 {
-        if let idx = provider?.defaultPath?.availableInterfaces.first?.index, idx > 0 {
-            return UInt32(idx)
+        lock.lock()
+        let cached = cachedIfIndex
+        lock.unlock()
+        if cached > 0 {
+            return cached
         }
-        return 0
+        let isCellular = provider?.defaultPath?.isExpensive ?? false
+        let primary = if_nametoindex(isCellular ? "pdp_ip0" : "en0")
+        if primary > 0 {
+            return primary
+        }
+        return if_nametoindex(isCellular ? "en0" : "pdp_ip0")
     }
 
     private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount) throws -> String {

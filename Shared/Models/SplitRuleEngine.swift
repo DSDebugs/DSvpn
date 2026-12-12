@@ -776,7 +776,7 @@ final class SplitRuleStore: @unchecked Sendable {
     static let shared = SplitRuleStore()
     private let home: URL?
     init(home: URL? = nil) { self.home = home }
-    private func indexURL() throws -> URL {
+    func indexURL() throws -> URL {
         try (home ?? WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)).appendingPathComponent(SplitRuleIndex.filename)
     }
     func loadIndex(verifyDigest: Bool = true) throws -> SplitRuleIndex { try SplitRuleIndex(url: indexURL(), verifyDigest: verifyDigest) }
