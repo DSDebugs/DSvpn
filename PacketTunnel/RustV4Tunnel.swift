@@ -76,7 +76,10 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var lastRxActivityUptime: TimeInterval = 0
 
     private let pathMonitor = NWPathMonitor()
-    private var cachedIfIndex: UInt32 = 0
+    private var cachedWifiIfIndex: UInt32 = 0
+    private var cachedCellularIfIndex: UInt32 = 0
+    private var cachedOtherIfIndex: UInt32 = 0
+    private var monitorActiveIfIndex: UInt32 = 0
     private let writeLock = NSLock()
     private let tunWriteQueue = DispatchQueue(label: "com.DSVPN.RustV4Tunnel.tunWrite", qos: .userInteractive)
     private var pendingWritePackets: [Data] = []
@@ -87,13 +90,25 @@ final class RustV4Tunnel: @unchecked Sendable {
         self.provider = provider
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            let iface = path.availableInterfaces.first(where: { $0.type == .wifi })
-                ?? path.availableInterfaces.first(where: { $0.type == .cellular })
-                ?? path.availableInterfaces.first(where: { $0.type == .wiredEthernet })
-                ?? path.availableInterfaces.first(where: { $0.type != .loopback })
-            let idx = UInt32(max(0, iface?.index ?? 0))
+            let wifiIdx = UInt32(max(0, path.availableInterfaces.first(where: { $0.type == .wifi })?.index ?? 0))
+            let cellIdx = UInt32(max(0, path.availableInterfaces.first(where: { $0.type == .cellular })?.index ?? 0))
+            let otherIdx = UInt32(max(0, (path.availableInterfaces.first(where: { $0.type == .wiredEthernet })
+                ?? path.availableInterfaces.first(where: { $0.type != .loopback }))?.index ?? 0))
+            let activeIdx: UInt32
+            if path.usesInterfaceType(.cellular), cellIdx > 0 {
+                activeIdx = cellIdx
+            } else if path.usesInterfaceType(.wifi), wifiIdx > 0 {
+                activeIdx = wifiIdx
+            } else if path.usesInterfaceType(.wiredEthernet), otherIdx > 0 {
+                activeIdx = otherIdx
+            } else {
+                activeIdx = wifiIdx > 0 ? wifiIdx : (cellIdx > 0 ? cellIdx : otherIdx)
+            }
             self.lock.lock()
-            self.cachedIfIndex = idx
+            self.cachedWifiIfIndex = wifiIdx
+            self.cachedCellularIfIndex = cellIdx
+            self.cachedOtherIfIndex = otherIdx
+            self.monitorActiveIfIndex = activeIdx
             self.lock.unlock()
         }
         pathMonitor.start(queue: DispatchQueue(label: "com.DSVPN.RustV4Tunnel.pathMonitor", qos: .utility))
@@ -199,12 +214,12 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
     }
 
-    func reconnectForWake(reason _: String) {
+    func reconnectForWake(reason _: String, isExpensive: Bool? = nil) {
         lock.lock()
         let eng = engine
         lock.unlock()
         guard let eng else { return }
-        _ = dsvpn_v4_reconnect_udp(eng, currentInterfaceIndex())
+        _ = dsvpn_v4_reconnect_udp(eng, currentInterfaceIndex(isExpensive: isExpensive))
     }
 
     func enterSleep() {
@@ -216,13 +231,13 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
     }
 
-    func exitSleepAndWake(reason: String) {
+    func exitSleepAndWake(reason: String, isExpensive: Bool? = nil) {
         lock.lock()
         let eng = engine
         lock.unlock()
         if let eng {
             dsvpn_v4_set_sleep(eng, 0)
-            _ = dsvpn_v4_reconnect_udp(eng, currentInterfaceIndex())
+            _ = dsvpn_v4_reconnect_udp(eng, currentInterfaceIndex(isExpensive: isExpensive))
         }
     }
 
@@ -533,19 +548,33 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
     }
 
-    private func currentInterfaceIndex() -> UInt32 {
+    private func currentInterfaceIndex(isExpensive: Bool? = nil) -> UInt32 {
         lock.lock()
-        let cached = cachedIfIndex
+        let wifiIdx = cachedWifiIfIndex
+        let cellIdx = cachedCellularIfIndex
+        let otherIdx = cachedOtherIfIndex
+        let activeIdx = monitorActiveIfIndex
         lock.unlock()
-        if cached > 0 {
-            return cached
+        let expensive = isExpensive ?? provider?.defaultPath?.isExpensive
+        if expensive == true {
+            if cellIdx > 0 { return cellIdx }
+            let pdp = if_nametoindex("pdp_ip0")
+            if pdp > 0 { return pdp }
+            if activeIdx > 0 && activeIdx != wifiIdx { return activeIdx }
+            return 0
         }
-        let isCellular = provider?.defaultPath?.isExpensive ?? false
-        let primary = if_nametoindex(isCellular ? "pdp_ip0" : "en0")
-        if primary > 0 {
-            return primary
+        if expensive == false {
+            if activeIdx > 0 && activeIdx != cellIdx { return activeIdx }
+            if wifiIdx > 0 { return wifiIdx }
+            if otherIdx > 0 { return otherIdx }
+            let en0 = if_nametoindex("en0")
+            if en0 > 0 { return en0 }
+            return 0
         }
-        return if_nametoindex(isCellular ? "en0" : "pdp_ip0")
+        if activeIdx > 0 { return activeIdx }
+        if wifiIdx > 0 { return wifiIdx }
+        if cellIdx > 0 { return cellIdx }
+        return otherIdx
     }
 
     private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount) throws -> String {

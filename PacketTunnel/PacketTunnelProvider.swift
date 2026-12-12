@@ -282,7 +282,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                         }
                                     }
                                 }
-                                self.nativeL3?.reconnectForWake(reason: reason)
+                                self.nativeL3?.reconnectForWake(reason: reason, isExpensive: curPath.isExpensive)
                             }
                             self.pathDebounceItem = work
                             self.queue.asyncAfter(deadline: .now() + .milliseconds(500), execute: work)
@@ -557,7 +557,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             // Manual node mode (or autoFailover disabled): rebuild UDP socket in place to escape NAT/carrier blackhole.
             watchdogStallSinceUptime = nil
             watchdogLastFailoverUptime = now
-            nativeL3?.reconnectForWake(reason: "manual-blackhole")
+            nativeL3?.reconnectForWake(reason: "manual-blackhole", isExpensive: defaultPath?.isExpensive)
             Diagnostics.record("in-extension manual blackhole UDP reconnect endpoint=\(current.endpoint.id)", process: "tunnel")
         }
     }
@@ -1076,7 +1076,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.async { [self] in
             isSleeping = false
             watchdogStallSinceUptime = nil
-            nativeL3?.exitSleepAndWake(reason: "wake")
+            nativeL3?.exitSleepAndWake(reason: "wake", isExpensive: defaultPath?.isExpensive)
             startTrafficFlushTimer()
             startMaintenanceTimer(intervalMs: 2_000)
         }
