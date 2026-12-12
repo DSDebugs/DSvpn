@@ -99,6 +99,52 @@ pub struct RoutingLogEntry {
     pub match_type: String,
 }
 
+const MAX_ERROR_LOG_ENTRIES: usize = 32;
+const ERROR_LOG_COOLDOWN_MS: u64 = 2_000;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ErrorLogEntry {
+    pub timestamp: f64,
+    pub category: String,
+    pub detail: String,
+}
+
+fn push_error_log(
+    logs: &Arc<Mutex<VecDeque<ErrorLogEntry>>>,
+    throttle: &Arc<Mutex<HashMap<String, u64>>>,
+    start: Instant,
+    category: &str,
+    detail: String,
+) {
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    if let Ok(mut map) = throttle.lock() {
+        if let Some(&last_ms) = map.get(category) {
+            if elapsed_ms.saturating_sub(last_ms) < ERROR_LOG_COOLDOWN_MS {
+                return;
+            }
+        }
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(category.to_string(), elapsed_ms);
+    }
+    let clean_detail: String = detail.chars().take(160).collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if let Ok(mut guard) = logs.lock() {
+        if guard.len() >= MAX_ERROR_LOG_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(ErrorLogEntry {
+            timestamp: ts,
+            category: category.to_string(),
+            detail: clean_detail,
+        });
+    }
+}
+
 struct AtomicStats {
     packets_from_system: AtomicU64,
     packets_to_system: AtomicU64,
@@ -170,6 +216,7 @@ pub struct DSVPNV4Engine {
     cmd_tx: mpsc::UnboundedSender<EngineCmd>,
     stats: Arc<AtomicStats>,
     logs: Arc<Mutex<VecDeque<RoutingLogEntry>>>,
+    error_logs: Arc<Mutex<VecDeque<ErrorLogEntry>>>,
     direct_ips: Arc<Mutex<HashSet<u32>>>,
     alive: Arc<AtomicBool>,
     start_instant: Instant,
@@ -645,10 +692,12 @@ async fn run_engine_loop(
     tx: Arc<TxSender>,
     stats: Arc<AtomicStats>,
     logs: Arc<Mutex<VecDeque<RoutingLogEntry>>>,
+    error_logs: Arc<Mutex<VecDeque<ErrorLogEntry>>>,
     direct_ips: Arc<Mutex<HashSet<u32>>>,
     alive: Arc<AtomicBool>,
 ) {
     let start_instant = Instant::now();
+    let error_throttle: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::with_capacity(16)));
     let if_idx_atomic = Arc::new(AtomicU64::new(cfg.if_index as u64));
     let mut if_index = cfg.if_index;
     let mut is_sleeping = false;
@@ -735,6 +784,8 @@ async fn run_engine_loop(
         let socks5_cfg_ref = Arc::clone(&socks5_shared);
         let socks5_flows_ref = Arc::clone(&socks5_flow_set);
         let tcp_stats = Arc::clone(&stats);
+        let tcp_err_logs = Arc::clone(&error_logs);
+        let tcp_err_throttle = Arc::clone(&error_throttle);
         tokio::task::spawn_local(async move {
             while let Some((mut client_stream, local_addr, remote_addr)) = listener.next().await {
                 if conns_counter.load(Ordering::Relaxed) >= MAX_DIRECT_TCP_CONNS as u64 {
@@ -772,6 +823,8 @@ async fn run_engine_loop(
                 let cur_if = if_idx_tcp.load(Ordering::Relaxed) as u32;
                 let counter = Arc::clone(&conns_counter);
                 let conn_stats = Arc::clone(&tcp_stats);
+                let conn_err_logs = Arc::clone(&tcp_err_logs);
+                let conn_err_throttle = Arc::clone(&tcp_err_throttle);
                 let is_s5 = socks5_opt.is_some();
                 counter.fetch_add(1, Ordering::Relaxed);
                 tokio::task::spawn_local(async move {
@@ -789,8 +842,9 @@ async fn run_engine_loop(
                         Ok(mut server_stream) => {
                             let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream).await;
                         }
-                        Err(_) if is_s5 => {
+                        Err(ref e) if is_s5 => {
                             conn_stats.socks5_errors.fetch_add(1, Ordering::Relaxed);
+                            push_error_log(&conn_err_logs, &conn_err_throttle, start_instant, "socks5", format!("{} -> {}", target, e));
                         }
                         Err(_) => {}
                     }
@@ -1005,6 +1059,8 @@ async fn run_engine_loop(
                                         let tx_dns = Arc::clone(&tx);
                                         let direct_ips_c = Arc::clone(&direct_ips);
                                         let stats_c = Arc::clone(&stats);
+                                        let err_logs_c = Arc::clone(&error_logs);
+                                        let err_throttle_c = Arc::clone(&error_throttle);
                                         let dns_cache_c = Arc::clone(&direct_dns_cache);
                                         let cur_if = if_index;
                                         tokio::task::spawn_local(async move {
@@ -1077,6 +1133,7 @@ async fn run_engine_loop(
                                                 tx_dns.send_to_tun(&reply);
                                             } else {
                                                 stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
+                                                push_error_log(&err_logs_c, &err_throttle_c, start_instant, "dns_direct", "direct dns timeout (primary+backup)".to_string());
                                             }
                                         });
                                         continue;
@@ -1194,15 +1251,17 @@ async fn run_engine_loop(
                         match t.encapsulate(&pkt, &mut wg_enc_buf) {
                             TunnResult::WriteToNetwork(enc) => {
                                 stamp_reserved(enc, cfg.reserved);
-                                if sock.send(enc).await.is_err() {
+                                if let Err(ref e) = sock.send(enc).await {
                                     stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                                    push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("send: {e}"));
                                 } else {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
                                 }
                             }
-                            TunnResult::Err(_) => {
+                            TunnResult::Err(ref e) => {
                                 stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                             }
                             _ => {}
                         }
@@ -1212,15 +1271,17 @@ async fn run_engine_loop(
                         match t.encapsulate(&pkt, &mut wg_enc_buf) {
                             TunnResult::WriteToNetwork(enc) => {
                                 stamp_reserved(enc, cfg.reserved);
-                                if sock.send(enc).await.is_err() {
+                                if let Err(ref e) = sock.send(enc).await {
                                     stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                                    push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("send: {e}"));
                                 } else {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                     stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
                                 }
                             }
-                            TunnResult::Err(_) => {
+                            TunnResult::Err(ref e) => {
                                 stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                             }
                             _ => {}
                         }
@@ -1311,8 +1372,9 @@ async fn run_engine_loop(
                                         tx.send_to_tun(plain);
                                         res = t.decapsulate(None, &[], &mut wg_dec_buf);
                                     }
-                                    TunnResult::Err(_) => {
+                                    TunnResult::Err(ref e) => {
                                         stats.wg_decrypt_errors.fetch_add(1, Ordering::Relaxed);
+                                        push_error_log(&error_logs, &error_throttle, start_instant, "wg_decap", format!("{e:?}"));
                                         break;
                                     }
                                     _ => break,
@@ -1320,8 +1382,9 @@ async fn run_engine_loop(
                             }
                         }
                     }
-                } else if recv_res.is_err() {
+                } else if let Err(ref e) = recv_res {
                     stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                    push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("recv: {e}"));
                 }
             }
 
@@ -1331,14 +1394,16 @@ async fn run_engine_loop(
                         match t.update_timers(&mut wg_enc_buf) {
                             TunnResult::WriteToNetwork(enc) => {
                                 stamp_reserved(enc, cfg.reserved);
-                                if sock.send(enc).await.is_err() {
+                                if let Err(ref e) = sock.send(enc).await {
                                     stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                                    push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("send: {e}"));
                                 } else {
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            TunnResult::Err(_) => {
+                            TunnResult::Err(ref e) => {
                                 stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                             }
                             _ => {}
                         }
@@ -1380,6 +1445,7 @@ async fn run_engine_loop(
                     for sport in to_prune {
                         if let Some(entry) = pending_proxy_dns.remove(&sport) {
                             stats.dns_proxy_timeouts.fetch_add(1, Ordering::Relaxed);
+                            push_error_log(&error_logs, &error_throttle, start_instant, "dns_proxy", "proxy dns query timeout".to_string());
                             if let Some(q) = pending_fake_pkts.remove(&u32::from(entry.fake_ip)) {
                                 pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(q.len());
                             }
@@ -1425,6 +1491,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<EngineCmd>();
     let stats = Arc::new(AtomicStats::new());
     let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ROUTING_LOGS)));
+    let error_logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ERROR_LOG_ENTRIES)));
     let direct_ips = Arc::new(Mutex::new(HashSet::with_capacity(128)));
     let alive = Arc::new(AtomicBool::new(true));
 
@@ -1436,6 +1503,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
 
     let stats_c = Arc::clone(&stats);
     let logs_c = Arc::clone(&logs);
+    let error_logs_c = Arc::clone(&error_logs);
     let direct_c = Arc::clone(&direct_ips);
     let alive_c = Arc::clone(&alive);
 
@@ -1449,7 +1517,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
             {
                 let local = LocalSet::new();
                 rt.block_on(local.run_until(run_engine_loop(
-                    cfg, ingest_rx, cmd_rx, tx_sender, stats_c, logs_c, direct_c, alive_c,
+                    cfg, ingest_rx, cmd_rx, tx_sender, stats_c, logs_c, error_logs_c, direct_c, alive_c,
                 )));
             }
         })
@@ -1464,6 +1532,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
         cmd_tx,
         stats,
         logs,
+        error_logs,
         direct_ips,
         alive,
         start_instant: Instant::now(),
@@ -1646,6 +1715,42 @@ pub unsafe extern "C" fn dsvpn_v4_clear_routing_logs(engine: *const DSVPNV4Engin
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dsvpn_v4_copy_error_logs(
+    engine: *const DSVPNV4Engine,
+    out_buf: *mut u8,
+    cap: usize,
+) -> usize {
+    if engine.is_null() || out_buf.is_null() || cap == 0 {
+        return 0;
+    }
+    let eng = &*engine;
+    let Ok(guard) = eng.error_logs.lock() else {
+        return 0;
+    };
+    if guard.is_empty() {
+        return 0;
+    }
+    let entries: Vec<&ErrorLogEntry> = guard.iter().collect();
+    let Ok(json) = serde_json::to_vec(&entries) else {
+        return 0;
+    };
+    let n = json.len().min(cap);
+    std::ptr::copy_nonoverlapping(json.as_ptr(), out_buf, n);
+    n
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_v4_clear_error_logs(engine: *const DSVPNV4Engine) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = &*engine;
+    if let Ok(mut guard) = eng.error_logs.lock() {
+        guard.clear();
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dsvpn_v4_copy_direct_ips(
     engine: *const DSVPNV4Engine,
     out_ips: *mut u32,
@@ -1763,5 +1868,19 @@ mod tests {
             assert!(res.is_ok());
             server.await.unwrap();
         });
+    }
+
+    #[test]
+    fn error_log_ring_buffer_caps_and_throttles() {
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ERROR_LOG_ENTRIES)));
+        let throttle = Arc::new(Mutex::new(HashMap::new()));
+        let start = Instant::now();
+        push_error_log(&logs, &throttle, start, "socks5", "1.2.3.4:443 -> refused".to_string());
+        push_error_log(&logs, &throttle, start, "socks5", "should be throttled".to_string());
+        push_error_log(&logs, &throttle, start, "wg_decap", "InvalidMac".to_string());
+        let guard = logs.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert_eq!(guard[0].category, "socks5");
+        assert_eq!(guard[1].category, "wg_decap");
     }
 }

@@ -427,6 +427,26 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
     }
 
+    struct EngineErrorLogEntry: Decodable, Sendable {
+        let timestamp: Double
+        let category: String
+        let detail: String
+    }
+
+    func drainErrorLogs() -> [EngineErrorLogEntry] {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return [] }
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        let n = buf.withUnsafeMutableBufferPointer { ptr in
+            dsvpn_v4_copy_error_logs(eng, ptr.baseAddress, ptr.count)
+        }
+        guard n > 0 else { return [] }
+        dsvpn_v4_clear_error_logs(eng)
+        return (try? JSONDecoder().decode([EngineErrorLogEntry].self, from: Data(buf.prefix(n)))) ?? []
+    }
+
     func directRouteVersion() -> UInt64 {
         lock.lock()
         let eng = engine

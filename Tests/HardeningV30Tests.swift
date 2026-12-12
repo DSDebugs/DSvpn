@@ -573,4 +573,23 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertEqual(RouteCaptureMode.kernelBypass(included: 1500, budget: 1500, truncatedReject: 14).summary, "kernel-bypass(included=1500/1500, truncatedReject=14)")
         XCTAssertEqual(RouteCaptureMode.fullCapture(reason: "proxy-cidr-overflow").summary, "full-capture(reason=proxy-cidr-overflow)")
     }
+
+    func testApplePresetOptionalPushDirectIncludesPushSubdomain() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-apple-push-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SplitRuleStore(root: dir)
+        var appleWithoutPush = RuleSubscription.defaultAppleDirect()
+        appleWithoutPush.includeApplePushDirect = false
+        let cfgOff = SplitRuleConfig(subscriptions: [appleWithoutPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
+        let compiledOff = try store.compileAndPublish(config: cfgOff)
+        XCTAssertFalse(compiledOff.effectiveDomainGroups.contains { $0.suffix.contains("push.apple.com") })
+
+        var appleWithPush = RuleSubscription.defaultAppleDirect()
+        appleWithPush.includeApplePushDirect = true
+        let cfgOn = SplitRuleConfig(subscriptions: [appleWithPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
+        let compiledOn = try store.compileAndPublish(config: cfgOn)
+        XCTAssertTrue(compiledOn.effectiveDomainGroups.contains { $0.action == .direct && $0.suffix.contains("push.apple.com") })
+    }
 }

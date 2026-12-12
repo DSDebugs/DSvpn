@@ -509,7 +509,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if errStats.anomalyCountersEqualKey != lastReportedErrorStats.anomalyCountersEqualKey && (now - lastHealthAnomalyLogUptime) >= 30.0 {
             lastReportedErrorStats = errStats
             lastHealthAnomalyLogUptime = now
-            Diagnostics.record("engine anomaly \(errStats.summaryString) rss=\(rssMB)MiB", process: "tunnel")
+            let details = nativeL3.drainErrorLogs().suffix(4).map { "[\($0.category): \($0.detail)]" }.joined(separator: " ")
+            let detailSuffix = details.isEmpty ? "" : " details=\(details)"
+            Diagnostics.record("engine anomaly \(errStats.summaryString) rss=\(rssMB)MiB\(detailSuffix)", process: "tunnel")
         }
         if rssMB >= 35 && (now - lastRSSAlertUptime) >= 60.0 {
             lastRSSAlertUptime = now

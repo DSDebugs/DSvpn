@@ -140,6 +140,8 @@ void dsvpn_v4_trim_memory(DSVPNV4Engine * _Nullable engine);
 void dsvpn_v4_get_stats(const DSVPNV4Engine * _Nullable engine, DSVPNV4Stats * _Nullable out);
 size_t dsvpn_v4_copy_routing_logs(const DSVPNV4Engine * _Nullable engine, uint8_t * _Nullable out_buf, size_t cap);
 void dsvpn_v4_clear_routing_logs(DSVPNV4Engine * _Nullable engine);
+size_t dsvpn_v4_copy_error_logs(const DSVPNV4Engine * _Nullable engine, uint8_t * _Nullable out_buf, size_t cap);
+void dsvpn_v4_clear_error_logs(DSVPNV4Engine * _Nullable engine);
 size_t dsvpn_v4_copy_direct_ips(const DSVPNV4Engine * _Nullable engine, uint32_t * _Nullable out_ips, size_t cap);
 void dsvpn_v4_free_cstr(char * _Nullable s);
 

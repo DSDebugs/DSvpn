@@ -477,6 +477,7 @@ private struct RuleSubscriptionEditorSheet: View {
     @State private var action: RuleAction
     @State private var updateInterval: RuleUpdateInterval
     @State private var customHoursText: String
+    @State private var includeApplePushDirect: Bool
     @State private var saving = false
     @State private var errorMessage: String?
 
@@ -490,6 +491,7 @@ private struct RuleSubscriptionEditorSheet: View {
         _action = State(initialValue: existing?.action ?? .reject)
         _updateInterval = State(initialValue: existing?.updateInterval ?? .daily)
         _customHoursText = State(initialValue: String(existing?.customIntervalHours ?? 24))
+        _includeApplePushDirect = State(initialValue: existing?.effectiveIncludeApplePushDirect ?? false)
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -578,6 +580,16 @@ private struct RuleSubscriptionEditorSheet: View {
                     Text(t("自动更新"))
                 } footer: {
                     Text(t("支持 12 小时 / 每天 / 每 3 天 / 每周 / 仅手动 / 自定义小时。"))
+                }
+
+                if existing?.id == RuleSubscription.presetAppleID {
+                    Section {
+                        Toggle(t("包含推送子域 (push.apple.com)"), isOn: $includeApplePushDirect)
+                    } header: {
+                        Text(t("Apple 推送补充"))
+                    } footer: {
+                        Text(t("社区 apple.txt 默认排除 push.apple.com 推送子域（走海外代理）。开启后将把 push.apple.com 一并纳入 Apple 直连。"))
+                    }
                 }
 
                 if let existing {
@@ -687,7 +699,8 @@ private struct RuleSubscriptionEditorSheet: View {
             lastUpdatedAt: existing?.lastUpdatedAt,
             ipCount: existing?.ipCount ?? 0,
             domainCount: existing?.domainCount ?? 0,
-            lastError: nil
+            lastError: nil,
+            includeApplePushDirect: existing?.id == RuleSubscription.presetAppleID ? includeApplePushDirect : existing?.includeApplePushDirect
         )
     }
 

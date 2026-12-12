@@ -338,6 +338,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
     var lastError: String?
     var isCustom: Bool
     var customEntries: [CustomSplitRuleEntry]
+    var includeApplePushDirect: Bool? = nil
 
     init(
         id: UUID,
@@ -353,7 +354,8 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         domainCount: Int,
         lastError: String?,
         isCustom: Bool = false,
-        customEntries: [CustomSplitRuleEntry] = []
+        customEntries: [CustomSplitRuleEntry] = [],
+        includeApplePushDirect: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -369,10 +371,11 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         self.lastError = lastError
         self.isCustom = isCustom
         self.customEntries = customEntries
+        self.includeApplePushDirect = includeApplePushDirect
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries
+        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries, includeApplePushDirect
     }
 
     init(from decoder: Decoder) throws {
@@ -391,7 +394,10 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         isCustom = try c.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
         customEntries = try c.decodeIfPresent([CustomSplitRuleEntry].self, forKey: .customEntries) ?? []
+        includeApplePushDirect = try c.decodeIfPresent(Bool.self, forKey: .includeApplePushDirect)
     }
+
+    var effectiveIncludeApplePushDirect: Bool { includeApplePushDirect ?? false }
 
     var totalRuleCount: Int { isCustom ? customEntries.count : (ipCount + domainCount) }
 
@@ -1097,8 +1103,16 @@ final class SplitRuleStore: @unchecked Sendable {
             intervals[slot].append(contentsOf: effective)
             claimed = IPv4CIDR.mergeIntervals(claimed + effective)
             if names[slot] == nil { names[slot] = sub.name }
-            if let p = parsed, p.domainCount > 0 {
-                groups.append(SplitDomainGroup(action: sub.action, exact: p.exactDomains, suffix: p.domainSuffixes, keyword: p.domainKeywords))
+            var suffixList = parsed?.domainSuffixes ?? []
+            if sub.id == RuleSubscription.presetAppleID && sub.effectiveIncludeApplePushDirect {
+                if !suffixList.contains("push.apple.com") {
+                    suffixList.append("push.apple.com")
+                }
+            }
+            let exactList = parsed?.exactDomains ?? []
+            let keywordList = parsed?.domainKeywords ?? []
+            if !exactList.isEmpty || !suffixList.isEmpty || !keywordList.isEmpty {
+                groups.append(SplitDomainGroup(action: sub.action, exact: exactList, suffix: suffixList, keyword: keywordList))
                 guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
             }
         }

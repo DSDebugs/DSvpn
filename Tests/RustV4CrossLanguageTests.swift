@@ -73,6 +73,12 @@ final class RustV4CrossLanguageTests: XCTestCase {
         dsvpn_v4_set_sleep(nil, 1)
         dsvpn_v4_trim_memory(nil)
         dsvpn_v4_clear_routing_logs(nil)
+        dsvpn_v4_clear_error_logs(nil)
+        var errBuf = [UInt8](repeating: 0, count: 64)
+        let errCopied = errBuf.withUnsafeMutableBufferPointer { ptr in
+            dsvpn_v4_copy_error_logs(nil, ptr.baseAddress, ptr.count)
+        }
+        XCTAssertEqual(errCopied, 0)
         XCTAssertEqual(dsvpn_v4_ingest_packet(nil, nil, 0), -1)
         XCTAssertEqual(dsvpn_v4_reload_rules(nil, nil, 0, 1), -1)
         var stats = DSVPNV4Stats()
