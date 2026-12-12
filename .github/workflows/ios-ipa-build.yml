@@ -26,7 +26,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             RustL3/target
-          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/src/*.rs') }}
+          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/Cargo.lock', 'RustL3/src/**/*.rs') }}
           restore-keys: |
             rust-l3-${{ runner.os }}-
 
@@ -144,6 +144,10 @@ jobs:
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           (cd build && zip -qry "$IPA_NAME" Payload)
+          if [ -f "RustL3/Cargo.lock" ]; then
+            cp -f "RustL3/Cargo.lock" build/Cargo.lock
+            ls -lh build/Cargo.lock
+          fi
           ls -lh "build/$IPA_NAME"
           echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
           echo "artifact_name=DSVPN-v${APP_VERSION}-b${APP_BUILD}-unsigned-ipa" >> "$GITHUB_OUTPUT"
@@ -158,7 +162,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package_ipa.outputs.artifact_name }}
-          path: build/${{ steps.package_ipa.outputs.ipa_name }}
+          path: |
+            build/${{ steps.package_ipa.outputs.ipa_name }}
+            build/Cargo.lock
           if-no-files-found: error
 
       - name: Collect Build Error Summary
