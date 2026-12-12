@@ -524,6 +524,7 @@ extension VPNModel {
     func connectAfterOptimizationIfReady() async {
         guard foreground, pendingAutoConnect == generation, !Task.isCancelled else { return }
         pendingAutoConnect = nil
+        guard cacheIsFresh, errorMessage == nil else { return }
         await connect()
     }
 
@@ -540,9 +541,14 @@ extension VPNModel {
             await task?.value
         }
         guard !preparingApp, !authorizingVPN, connectionTask == nil, !measuring, !switching, !disconnectingForOptimization, !active else { return }
+        errorMessage = nil
         guard cacheIsFresh, let cache else {
             startPreparation()
-            pendingAutoConnect = generation
+            if scanning {
+                pendingAutoConnect = generation
+            } else {
+                pendingAutoConnect = nil
+            }
             return
         }
         // Ensure the fast-first in-memory cache is persisted before the PacketTunnel extension reads it.

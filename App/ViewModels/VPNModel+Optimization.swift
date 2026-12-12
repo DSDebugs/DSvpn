@@ -368,10 +368,12 @@ extension VPNModel {
             } catch {
                 guard generation == ticket else { return }
                 if Task.isCancelled || error is CancellationError {
+                    pendingAutoConnect = nil
                     message = "已暂停，已完成的探测已保存；回来后会继续优选"
                     progress = progress.stopped(failed: false, detail: message)
                 }
                 else if error is EndpointProbe.BudgetReached {
+                    pendingAutoConnect = nil
                     message = "本轮优选时间已到，已保存进度，可继续优选。"
                     progress = progress.stopped(failed: false, detail: message)
                 } else if settings.protocolPreference == .auto, let fallback = nextAutoProtocol(after: kind) {
@@ -380,14 +382,22 @@ extension VPNModel {
                     var updated = settings
                     updated.tunnelProtocol = fallback
                     if (try? applySettings(updated)) != nil, generation != ticket { return }
+                    pendingAutoConnect = nil
                     fail(error)
-                } else { fail(error) }
+                } else {
+                    pendingAutoConnect = nil
+                    fail(error)
+                }
                 resumablePreparation = (try? pendingCheckpoint(kind: kind, settings: configuration)) != nil
             }
             guard generation == ticket else { return }
             scanning = false
             endBackgroundExecution()
-            await connectAfterOptimizationIfReady()
+            if errorMessage == nil && cacheIsFresh {
+                await connectAfterOptimizationIfReady()
+            } else {
+                pendingAutoConnect = nil
+            }
         }
     }
 
@@ -598,6 +608,7 @@ extension VPNModel {
 
             guard generation == ticket else { return }
             if cancelledOrBudget {
+                pendingAutoConnect = nil
                 resumablePreparation = protocolsToPrepare.contains {
                     (try? pendingCheckpoint(kind: $0, settings: configuration.forProtocol($0).connectionSettings)) != nil
                 }
@@ -610,7 +621,11 @@ extension VPNModel {
                 hasValidCache(for: $0, family: family, settings: configuration)
             }
             if validKinds.isEmpty {
-                fail(lastError ?? WARPError.message("AWG 与 WG 均未找到可用节点，请检查网络后重试。"))
+                pendingAutoConnect = nil
+                let fallbackMsg: LocalizedText = family == .ipv6
+                    ? "AWG 与 WG 在 IPv6 下均未找到可用节点，当前网络可能不支持 IPv6 或节点不可达，请切回 IPv4 或更换网络后重试。"
+                    : "AWG 与 WG 均未找到可用节点，请检查网络后重试。"
+                fail(family == .ipv6 ? WARPError.message(fallbackMsg) : (lastError ?? WARPError.message(fallbackMsg)))
                 resumablePreparation = protocolsToPrepare.contains {
                     (try? pendingCheckpoint(kind: $0, settings: configuration.forProtocol($0).connectionSettings)) != nil
                 }
@@ -645,7 +660,11 @@ extension VPNModel {
 
             scanning = false
             endBackgroundExecution()
-            await connectAfterOptimizationIfReady()
+            if errorMessage == nil && cacheIsFresh {
+                await connectAfterOptimizationIfReady()
+            } else {
+                pendingAutoConnect = nil
+            }
             if let secondary = deferredSecondaryProtocol,
                !connected,
                !busy,
