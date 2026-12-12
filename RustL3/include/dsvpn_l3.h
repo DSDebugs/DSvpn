@@ -135,6 +135,8 @@ int32_t dsvpn_v4_ingest_packet(DSVPNV4Engine * _Nullable engine, const uint8_t *
 int32_t dsvpn_v4_reload_rules(DSVPNV4Engine * _Nullable engine, const char * _Nullable idx_path, int32_t is_global, uint8_t final_action);
 int32_t dsvpn_v4_switch_endpoint(DSVPNV4Engine * _Nullable engine, const char * _Nonnull config_json);
 int32_t dsvpn_v4_reconnect_udp(DSVPNV4Engine * _Nullable engine, uint32_t if_index);
+void dsvpn_v4_invalidate_anytls(DSVPNV4Engine * _Nullable engine, int32_t is_eaddrnotavail);
+int32_t dsvpn_v4_resolve_slot(const DSVPNV4Engine * _Nullable engine, uint8_t requested_slot, uint8_t fallback_policy);
 void dsvpn_v4_set_sleep(DSVPNV4Engine * _Nullable engine, int32_t sleeping);
 void dsvpn_v4_trim_memory(DSVPNV4Engine * _Nullable engine);
 void dsvpn_v4_get_stats(const DSVPNV4Engine * _Nullable engine, DSVPNV4Stats * _Nullable out);

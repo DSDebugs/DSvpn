@@ -2,6 +2,8 @@ use crate::v4_dns::{
     build_a_response, build_aaaa_response, build_nodata, build_nxdomain, extract_a_records,
     parse_dns_question, FakeIpPool,
 };
+use crate::anytls::AnyTlsConfig;
+use crate::outbound::{OutboundPool, OutboundResolveError, OutboundSlot, RuleFallbackPolicy};
 use crate::v4_rules::{RuleAction, RuleEngine};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -89,6 +91,87 @@ pub struct V4EngineConfig {
     pub socks5_port: u16,
     pub socks5_user: Option<String>,
     pub socks5_pass: Option<String>,
+    #[serde(default)]
+    pub outbound_slots: Vec<V4OutboundSlotConfig>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_keepalive_secs() -> u64 {
+    30
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct V4OutboundSlotConfig {
+    pub slot: u8,
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    pub sni: String,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default = "default_true")]
+    pub udp: bool,
+    #[serde(default = "default_keepalive_secs")]
+    pub idle_check_secs: u64,
+    #[serde(default = "default_keepalive_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub min_idle_session: u32,
+}
+
+pub fn build_outbound_pool(cfg: &V4EngineConfig) -> OutboundPool {
+    let mut pool = OutboundPool::new();
+    let primary_label = if cfg.is_awg { "AWG" } else { "WG" }.to_string();
+    let _ = pool.set_slot(
+        0,
+        Some(OutboundSlot::warp(
+            "primary".to_string(),
+            primary_label,
+            cfg.is_awg,
+            format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port),
+            cfg.socks5_host.is_some(),
+        )),
+    );
+    for slot_cfg in &cfg.outbound_slots {
+        if !(1..=4).contains(&slot_cfg.slot) {
+            continue;
+        }
+        if slot_cfg.kind.eq_ignore_ascii_case("anytls") {
+            let anytls_cfg = AnyTlsConfig {
+                server: slot_cfg.server.clone(),
+                port: slot_cfg.port,
+                password: slot_cfg.password.clone(),
+                sni: slot_cfg.sni.clone(),
+                alpn: if slot_cfg.alpn.is_empty() {
+                    vec!["h2".to_string(), "http/1.1".to_string()]
+                } else {
+                    slot_cfg.alpn.clone()
+                },
+                insecure: slot_cfg.insecure,
+                udp: slot_cfg.udp,
+                idle_session_check_interval_secs: slot_cfg.idle_check_secs.max(1),
+                idle_session_timeout_secs: slot_cfg.idle_timeout_secs.max(1),
+                min_idle_session: slot_cfg.min_idle_session,
+            };
+            let _ = pool.set_slot(
+                slot_cfg.slot,
+                Some(OutboundSlot::anytls(
+                    slot_cfg.id.clone(),
+                    slot_cfg.label.clone(),
+                    anytls_cfg,
+                )),
+            );
+        }
+    }
+    pool
 }
 
 #[derive(Serialize, Clone)]
@@ -218,6 +301,7 @@ pub struct DSVPNV4Engine {
     logs: Arc<Mutex<VecDeque<RoutingLogEntry>>>,
     error_logs: Arc<Mutex<VecDeque<ErrorLogEntry>>>,
     direct_ips: Arc<Mutex<HashSet<u32>>>,
+    outbound_pool: Arc<Mutex<OutboundPool>>,
     alive: Arc<AtomicBool>,
     start_instant: Instant,
     join_handle: Option<std::thread::JoinHandle<()>>,
@@ -1582,6 +1666,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
     let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ROUTING_LOGS)));
     let error_logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ERROR_LOG_ENTRIES)));
     let direct_ips = Arc::new(Mutex::new(HashSet::with_capacity(128)));
+    let outbound_pool = Arc::new(Mutex::new(build_outbound_pool(&cfg)));
     let alive = Arc::new(AtomicBool::new(true));
 
     let tx_sender = Arc::new(TxSender {
@@ -1623,6 +1708,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
         logs,
         error_logs,
         direct_ips,
+        outbound_pool,
         alive,
         start_instant: Instant::now(),
         join_handle: Some(join_handle),
@@ -1713,8 +1799,46 @@ pub unsafe extern "C" fn dsvpn_v4_reconnect_udp(engine: *mut DSVPNV4Engine, if_i
         return -1;
     }
     let eng = &*engine;
+    if let Ok(pool) = eng.outbound_pool.lock() {
+        pool.invalidate_all_anytls(false);
+    }
     let _ = eng.cmd_tx.send(EngineCmd::ReconnectUdp { if_index });
     0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_v4_invalidate_anytls(
+    engine: *mut DSVPNV4Engine,
+    is_eaddrnotavail: i32,
+) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = &*engine;
+    if let Ok(pool) = eng.outbound_pool.lock() {
+        pool.invalidate_all_anytls(is_eaddrnotavail != 0);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dsvpn_v4_resolve_slot(
+    engine: *const DSVPNV4Engine,
+    requested_slot: u8,
+    fallback_policy: u8,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    let eng = &*engine;
+    let Ok(pool) = eng.outbound_pool.lock() else {
+        return -1;
+    };
+    let policy = RuleFallbackPolicy::from_u8(fallback_policy);
+    match pool.resolve_slot(requested_slot, policy) {
+        Ok(slot) => slot as i32,
+        Err(OutboundResolveError::NoPrimaryConfigured) => -1,
+        Err(OutboundResolveError::PinnedSlotUnavailable(_)) => -2,
+    }
 }
 
 #[no_mangle]
@@ -1971,6 +2095,61 @@ mod tests {
         assert_eq!(guard.len(), 2);
         assert_eq!(guard[0].category, "socks5");
         assert_eq!(guard[1].category, "wg_decap");
+    }
+
+    #[test]
+    fn outbound_pool_builds_from_v4_engine_config() {
+        let json = r#"{
+            "private_key_b64": "AAAA",
+            "peer_public_key_b64": "BBBB",
+            "reserved": [0, 0, 0],
+            "endpoint_host": "162.159.192.1",
+            "endpoint_port": 2408,
+            "is_awg": true,
+            "warp_ipv4": "172.16.0.2",
+            "warp_ipv6": null,
+            "mtu": 1280,
+            "is_global_mode": false,
+            "final_action": 1,
+            "use_ipv6_fakeip": false,
+            "block_external_dns": true,
+            "allowed_dns_ipv4s": ["1.1.1.1"],
+            "direct_dns_servers": ["223.5.5.5"],
+            "idx_path": null,
+            "if_index": 0,
+            "socks5_host": "127.0.0.1",
+            "socks5_port": 1080,
+            "socks5_user": null,
+            "socks5_pass": null,
+            "outbound_slots": [
+                {
+                    "slot": 1,
+                    "id": "jp-x5",
+                    "label": "JP-Express-X5-01",
+                    "kind": "anytls",
+                    "server": "jp.example.com",
+                    "port": 2577,
+                    "password": "pw",
+                    "sni": "152734.default.cloudflare.systems",
+                    "alpn": ["h2", "http/1.1"],
+                    "insecure": true,
+                    "udp": true,
+                    "idle_check_secs": 30,
+                    "idle_timeout_secs": 30,
+                    "min_idle_session": 0
+                }
+            ]
+        }"#;
+        let cfg: V4EngineConfig = serde_json::from_str(json).expect("parse cfg");
+        let pool = build_outbound_pool(&cfg);
+        assert!(pool.get(0).unwrap().allows_socks5_double_hop());
+        assert!(!pool.get(1).unwrap().allows_socks5_double_hop());
+        assert_eq!(pool.resolve_slot(1, RuleFallbackPolicy::StrictReject), Ok(1));
+        assert_eq!(
+            pool.resolve_slot(2, RuleFallbackPolicy::StrictReject),
+            Err(OutboundResolveError::PinnedSlotUnavailable(2))
+        );
+        assert_eq!(pool.resolve_slot(2, RuleFallbackPolicy::FallbackToPrimary), Ok(0));
     }
 
     #[test]

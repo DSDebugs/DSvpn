@@ -1,0 +1,303 @@
+import Foundation
+import os
+
+struct GLaDOSStoreSnapshot: Codable, Equatable, Sendable {
+    var subscriptions: [GLaDOSSubscriptionBundle]
+    var manualNodes: [AnyTLSNode]
+    /// Maps OutboundPool slot (`1...4`) to `AnyTLSNode.id`. Slot 0 is always the Primary tunnel.
+    var slotAssignments: [UInt8: String]
+    var activeSubscriptionID: String?
+}
+
+private struct GLaDOSSecretPayload: Codable, Sendable {
+    var subscriptionURLs: [String: String]
+    var nodePasswords: [String: String]
+}
+
+final class GLaDOSSubscriptionStore: @unchecked Sendable {
+    static let filename = "glados-subscriptions.json"
+    static let secretAccount = "glados.subscriptions.secrets.v1"
+
+    let home: URL
+    private let secretStore: SecretStoring
+    private let lock = OSAllocatedUnfairLock<GLaDOSStoreSnapshot>(
+        initialState: GLaDOSStoreSnapshot(
+            subscriptions: [],
+            manualNodes: [],
+            slotAssignments: [:],
+            activeSubscriptionID: nil
+        )
+    )
+    private var secretPayload = GLaDOSSecretPayload(subscriptionURLs: [:], nodePasswords: [:])
+
+    static func defaultHomeURL() -> URL {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppIdentity.effectiveAppGroup)
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+    }
+
+    init(
+        home: URL = GLaDOSSubscriptionStore.defaultHomeURL(),
+        secretStore: SecretStoring = KeychainSecretStore()
+    ) {
+        self.home = home
+        self.secretStore = secretStore
+        loadFromDisk()
+    }
+
+    var snapshot: GLaDOSStoreSnapshot {
+        lock.withLock { $0 }
+    }
+
+    func allNodes() -> [AnyTLSNode] {
+        lock.withLock { state in
+            let subNodes = state.subscriptions.flatMap(\.nodes)
+            return subNodes + state.manualNodes
+        }
+    }
+
+    func node(withID id: String) -> AnyTLSNode? {
+        allNodes().first { $0.id == id }
+    }
+
+    func node(forSlot slot: UInt8) -> AnyTLSNode? {
+        guard (1...4).contains(slot) else { return nil }
+        let nodeID = lock.withLock { $0.slotAssignments[slot] }
+        guard let nodeID else { return nil }
+        return node(withID: nodeID)
+    }
+
+    func subscriptionURL(for id: String) -> URL? {
+        lock.withLock { _ in
+            guard let raw = secretPayload.subscriptionURLs[id] else { return nil }
+            return URL(string: raw)
+        }
+    }
+
+    @discardableResult
+    func importContent(
+        _ content: String,
+        subscriptionID: String? = nil,
+        name: String? = nil,
+        subscriptionURL: URL? = nil,
+        formatHint: GLaDOSSubscriptionFormat? = nil,
+        userinfoHeader: String? = nil
+    ) throws -> GLaDOSSubscriptionBundle {
+        let targetID = subscriptionID ?? UUID().uuidString
+        let bundle = try GLaDOSSubscriptionParser.parse(
+            text: content,
+            subscriptionID: targetID,
+            subscriptionName: name,
+            formatHint: formatHint,
+            userinfoHeader: userinfoHeader
+        )
+
+        try lock.withLock { state in
+            if let idx = state.subscriptions.firstIndex(where: { $0.id == targetID }) {
+                state.subscriptions[idx] = bundle
+            } else {
+                state.subscriptions.append(bundle)
+            }
+            if state.activeSubscriptionID == nil {
+                state.activeSubscriptionID = bundle.id
+            }
+            if let urlStr = subscriptionURL?.absoluteString {
+                secretPayload.subscriptionURLs[bundle.id] = urlStr
+            }
+            for node in bundle.nodes where !node.password.isEmpty {
+                secretPayload.nodePasswords[node.id] = node.password
+            }
+            pruneDanglingSlotsLocked(&state)
+            try persistLocked(state)
+        }
+        return bundle
+    }
+
+    func fetchAndImport(
+        url: URL,
+        subscriptionID: String? = nil,
+        name: String? = nil,
+        session: URLSession = .shared
+    ) async throws -> GLaDOSSubscriptionBundle {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("clash.meta/1.18.0", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await session.data(for: req)
+        let http = response as? HTTPURLResponse
+        if let code = http?.statusCode, !(200...299).contains(code) {
+            throw NSError(
+                domain: "GLaDOSSubscriptionStore",
+                code: code,
+                userInfo: [NSLocalizedDescriptionKey: "订阅请求失败 (HTTP \(code))"]
+            )
+        }
+        let userinfo = http?.value(forHTTPHeaderField: "Subscription-Userinfo")
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
+            throw GLaDOSParserError.unrecognizedFormat
+        }
+        return try importContent(
+            text,
+            subscriptionID: subscriptionID,
+            name: name,
+            subscriptionURL: url,
+            userinfoHeader: userinfo
+        )
+    }
+
+    func addManualNode(_ node: AnyTLSNode) throws {
+        try lock.withLock { state in
+            if let idx = state.manualNodes.firstIndex(where: { $0.id == node.id }) {
+                state.manualNodes[idx] = node
+            } else {
+                state.manualNodes.append(node)
+            }
+            if !node.password.isEmpty {
+                secretPayload.nodePasswords[node.id] = node.password
+            }
+            try persistLocked(state)
+        }
+    }
+
+    func deleteNode(id: String) throws {
+        try lock.withLock { state in
+            for idx in state.subscriptions.indices {
+                state.subscriptions[idx].nodes.removeAll { $0.id == id }
+            }
+            state.manualNodes.removeAll { $0.id == id }
+            secretPayload.nodePasswords.removeValue(forKey: id)
+            pruneDanglingSlotsLocked(&state)
+            try persistLocked(state)
+        }
+    }
+
+    func deleteSubscription(id: String) throws {
+        try lock.withLock { state in
+            let removedNodeIDs = state.subscriptions.first(where: { $0.id == id })?.nodes.map(\.id) ?? []
+            state.subscriptions.removeAll { $0.id == id }
+            secretPayload.subscriptionURLs.removeValue(forKey: id)
+            for nodeID in removedNodeIDs {
+                secretPayload.nodePasswords.removeValue(forKey: nodeID)
+            }
+            if state.activeSubscriptionID == id {
+                state.activeSubscriptionID = state.subscriptions.first?.id
+            }
+            pruneDanglingSlotsLocked(&state)
+            try persistLocked(state)
+        }
+    }
+
+    func assignSlot(_ slot: UInt8, nodeID: String?) throws {
+        guard (1...4).contains(slot) else { return }
+        try lock.withLock { state in
+            if let nodeID {
+                let allIDs = Set(state.subscriptions.flatMap(\.nodes).map(\.id) + state.manualNodes.map(\.id))
+                if allIDs.contains(nodeID) {
+                    state.slotAssignments[slot] = nodeID
+                }
+            } else {
+                state.slotAssignments.removeValue(forKey: slot)
+            }
+            try persistLocked(state)
+        }
+    }
+
+    func buildRustOutboundSlots() -> [RustOutboundSlotConfig] {
+        lock.withLock { state in
+            let nodesByID = Dictionary(
+                (state.subscriptions.flatMap(\.nodes) + state.manualNodes).map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var configs: [RustOutboundSlotConfig] = []
+            for slot in UInt8(1)...UInt8(4) {
+                guard let nodeID = state.slotAssignments[slot], let node = nodesByID[nodeID] else {
+                    continue
+                }
+                configs.append(
+                    RustOutboundSlotConfig(
+                        slot: slot,
+                        id: node.id,
+                        label: node.tag,
+                        kind: "anytls",
+                        server: node.server,
+                        port: UInt16(clamping: node.port),
+                        password: node.password,
+                        sni: node.sni,
+                        alpn: node.alpn,
+                        insecure: node.insecure,
+                        udp: node.udp,
+                        idleCheckSecs: UInt64(max(1, node.keepaliveCheckIntervalSeconds)),
+                        idleTimeoutSecs: UInt64(max(1, node.keepaliveTimeoutSeconds)),
+                        minIdleSession: UInt32(max(0, node.minIdleSession))
+                    )
+                )
+            }
+            return configs
+        }
+    }
+
+    // MARK: - Persistence
+
+    private var fileURL: URL {
+        home.appendingPathComponent(Self.filename)
+    }
+
+    private func pruneDanglingSlotsLocked(_ state: inout GLaDOSStoreSnapshot) {
+        let validIDs = Set(state.subscriptions.flatMap(\.nodes).map(\.id) + state.manualNodes.map(\.id))
+        state.slotAssignments = state.slotAssignments.filter { slot, nodeID in
+            (1...4).contains(slot) && validIDs.contains(nodeID)
+        }
+    }
+
+    private func persistLocked(_ state: GLaDOSStoreSnapshot) throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+
+        // Redact passwords from disk JSON; store all secrets in SecretStoring.
+        var sanitized = state
+        sanitized.subscriptions = state.subscriptions.map { sub in
+            var copy = sub
+            copy.nodes = sub.nodes.map { $0.redactedForDisk() }
+            return copy
+        }
+        sanitized.manualNodes = state.manualNodes.map { $0.redactedForDisk() }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let diskData = try encoder.encode(sanitized)
+        try diskData.write(to: fileURL, options: .atomic)
+
+        let secretData = try encoder.encode(secretPayload)
+        try secretStore.writeSecret(secretData, account: Self.secretAccount)
+    }
+
+    private func loadFromDisk() {
+        lock.withLock { state in
+            if let secretData = try? secretStore.readSecret(account: Self.secretAccount),
+               let decodedSecrets = try? JSONDecoder().decode(GLaDOSSecretPayload.self, from: secretData) {
+                secretPayload = decodedSecrets
+            }
+
+            guard let data = try? Data(contentsOf: fileURL),
+                  var decoded = try? JSONDecoder().decode(GLaDOSStoreSnapshot.self, from: data) else {
+                return
+            }
+
+            for idx in decoded.subscriptions.indices {
+                for nIdx in decoded.subscriptions[idx].nodes.indices {
+                    let id = decoded.subscriptions[idx].nodes[nIdx].id
+                    if let pw = secretPayload.nodePasswords[id] {
+                        decoded.subscriptions[idx].nodes[nIdx].password = pw
+                    }
+                }
+            }
+            for nIdx in decoded.manualNodes.indices {
+                let id = decoded.manualNodes[nIdx].id
+                if let pw = secretPayload.nodePasswords[id] {
+                    decoded.manualNodes[nIdx].password = pw
+                }
+            }
+            pruneDanglingSlotsLocked(&decoded)
+            state = decoded
+        }
+    }
+}
