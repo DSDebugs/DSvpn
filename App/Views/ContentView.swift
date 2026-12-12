@@ -445,15 +445,18 @@ struct ContentView: View {
             }
 
             // Lower 2-Card Bento Telemetry Row (Latency + Today Traffic Breakdown)
-            HStack(alignment: .stretch, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
                 HeroLatencyTelemetryTile(
                     model: model,
                     displayLatency: displayLatency,
                     isDark: isDark,
                     t: t
                 )
+                .frame(maxHeight: .infinity, alignment: .top)
                 heroTrafficTelemetryTile
+                    .frame(maxHeight: .infinity, alignment: .top)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
