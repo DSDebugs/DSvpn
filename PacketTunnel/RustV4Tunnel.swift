@@ -54,6 +54,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         let socks5_port: UInt16
         let socks5_user: String?
         let socks5_pass: String?
+        let outbound_slots: [RustOutboundSlotConfig]
     }
 
     private struct RustLogItem: Decodable {
@@ -613,7 +614,8 @@ final class RustV4Tunnel: @unchecked Sendable {
             socks5_host: nil,
             socks5_port: 0,
             socks5_user: nil,
-            socks5_pass: nil
+            socks5_pass: nil,
+            outbound_slots: GLaDOSSubscriptionStore().buildRustOutboundSlots()
         )
         let data = try JSONEncoder().encode(cfg)
         guard let str = String(data: data, encoding: .utf8) else {

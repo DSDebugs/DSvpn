@@ -668,6 +668,7 @@ final class VPNModel {
                    let totalNum = obj["total"] as? NSNumber {
                     self.todayTrafficBytes = todayNum.uint64Value
                     self.totalTrafficBytes = totalNum.uint64Value
+                    await self.evaluateNotificationTriggersIfNeeded()
                 }
                 do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { break }
             }
