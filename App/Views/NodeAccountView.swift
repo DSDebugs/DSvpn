@@ -32,10 +32,6 @@ struct NodeAccountView: View {
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
-    private var cardBackground: Color {
-        colorScheme == .dark ? Color(red: 0.095, green: 0.102, blue: 0.125) : Color(.secondarySystemGroupedBackground)
-    }
-
     private var cardBorder: Color {
         colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
     }

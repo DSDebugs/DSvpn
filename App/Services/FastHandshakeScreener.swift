@@ -12,6 +12,13 @@ enum FastHandshakeScreener {
         let retried: Bool
     }
 
+    struct ScreeningUnavailableError: LocalizedError, Sendable {
+        let errnoCode: Int32
+        var errorDescription: String? {
+            "当前网络未就绪或未授予网络权限（UDP errno \(errnoCode)）"
+        }
+    }
+
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
     private static let awgI1Suffix: [UInt8] = [
         0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
@@ -74,12 +81,17 @@ enum FastHandshakeScreener {
             var slots: [Slot] = []
             slots.reserveCapacity(endpoints.count)
             var scratch = [UInt8](repeating: 0, count: 2048)
+            var attemptedCount = 0
+            var lastSocketErrno: Int32 = 0
 
             let startUptime = ProcessInfo.processInfo.systemUptime
 
             for endpoint in endpoints {
                 guard endpoint.kind == .wg || endpoint.kind == .awg else { continue }
-                guard let fd = makeConnectedUDPSocket(host: endpoint.host, port: UInt16(endpoint.port), isIPv6: endpoint.family == .ipv6, ifIndex: ifIndex) else {
+                attemptedCount += 1
+                let sockResult = makeConnectedUDPSocket(host: endpoint.host, port: UInt16(endpoint.port), isIPv6: endpoint.family == .ipv6, ifIndex: ifIndex)
+                guard let fd = sockResult.fd else {
+                    if sockResult.errnoCode != 0 { lastSocketErrno = sockResult.errnoCode }
                     continue
                 }
                 let index = UInt32.random(in: 1...0x00FF_FFFF)
@@ -112,7 +124,12 @@ enum FastHandshakeScreener {
                 }
             }
 
-            guard !slots.isEmpty else { return [] }
+            if slots.isEmpty {
+                if attemptedCount > 0 && lastSocketErrno != 0 {
+                    throw ScreeningUnavailableError(errnoCode: lastSocketErrno)
+                }
+                return []
+            }
 
             let deadline = startUptime + max(0.8, timeout)
             let retryAt = startUptime + min(0.85, timeout * 0.45)
@@ -197,10 +214,10 @@ enum FastHandshakeScreener {
         }.value
     }
 
-    private static func makeConnectedUDPSocket(host: String, port: UInt16, isIPv6: Bool, ifIndex: UInt32) -> Int32? {
+    private static func makeConnectedUDPSocket(host: String, port: UInt16, isIPv6: Bool, ifIndex: UInt32) -> (fd: Int32?, errnoCode: Int32) {
         let family: Int32 = isIPv6 ? AF_INET6 : AF_INET
         let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return (nil, errno) }
 
         // Non-blocking + prevent SIGPIPE
         let flags = fcntl(fd, F_GETFL, 0)
@@ -225,7 +242,7 @@ enum FastHandshakeScreener {
             addr.sin6_port = port.bigEndian
             guard inet_pton(AF_INET6, host, &addr.sin6_addr) == 1 else {
                 Darwin.close(fd)
-                return nil
+                return (nil, EINVAL)
             }
             connected = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -239,7 +256,7 @@ enum FastHandshakeScreener {
             addr.sin_port = port.bigEndian
             guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
                 Darwin.close(fd)
-                return nil
+                return (nil, EINVAL)
             }
             connected = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -249,10 +266,11 @@ enum FastHandshakeScreener {
         }
 
         if connected != 0 && errno != EINPROGRESS {
+            let err = errno
             Darwin.close(fd)
-            return nil
+            return (nil, err)
         }
-        return fd
+        return (fd, 0)
     }
 
     private static func sendInitiation(fd: Int32, kind: WARPProtocol, initPacket: [UInt8]) {

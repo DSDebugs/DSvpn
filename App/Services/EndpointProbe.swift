@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Coordinates foreground WARP endpoint screening & exit-location verification using the pure-Rust
@@ -37,12 +38,14 @@ enum EndpointProbe {
         Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) workers=\(maxWorkers) engine=rust-pure", process: "probe")
         var waves = 0
         var didResetCursorForSupplement = false
+        var consecutiveSocketUnavailable = 0
         let minimumDesiredNodes = min(3, targetCount)
         while state.completed.count < targetCount {
             try Task.checkCancellation()
             var remaining = state.candidates.dropFirst(state.cursor)
             if state.pending.isEmpty && remaining.isEmpty {
                 if !didResetCursorForSupplement,
+                   consecutiveSocketUnavailable == 0,
                    state.completed.count < minimumDesiredNodes,
                    !state.candidates.isEmpty,
                    now + 6 < deadline {
@@ -66,17 +69,38 @@ enum EndpointProbe {
                         title: "极速 UDP 握手初筛", detail: "Rust 引擎并发筛选 \(nodes.count) 个候选节点",
                         substep: state.cursor + nodes.count, substepTotal: state.candidates.count, substepLabel: "候选节点")))
                     let waveStart = now
-                    let udpMatches = try await FastHandshakeScreener.screen(
-                        endpoints: nodes,
-                        account: account,
-                        timeout: min(1.8, max(0.9, deadline - now)),
-                        maxWinners: max(targetCount * 2, 12),
-                        bindInterface: bindInterface
-                    )
+                    let udpMatches: [FastHandshakeScreener.Match]
+                    do {
+                        udpMatches = try await FastHandshakeScreener.screen(
+                            endpoints: nodes,
+                            account: account,
+                            timeout: min(1.8, max(0.9, deadline - now)),
+                            maxWinners: max(targetCount * 2, 12),
+                            bindInterface: bindInterface
+                        )
+                    } catch let err as FastHandshakeScreener.ScreeningUnavailableError {
+                        consecutiveSocketUnavailable += 1
+                        Diagnostics.record("Rust UDP wave unavailable attempt=\(consecutiveSocketUnavailable) error=\(err.localizedDescription)", process: "probe")
+                        if consecutiveSocketUnavailable >= 3 || now + 1.0 >= deadline {
+                            throw err
+                        }
+                        let backoffNs = UInt64(consecutiveSocketUnavailable) * 400_000_000
+                        try await Task.sleep(nanoseconds: backoffNs)
+                        continue
+                    }
                     try Task.checkCancellation()
                     let passed = udpMatches.map(\.endpoint)
                     let ms = Int((now - waveStart) * 1000)
                     Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms", process: "probe")
+                    if passed.isEmpty && ms < 25 {
+                        consecutiveSocketUnavailable += 1
+                        if consecutiveSocketUnavailable >= 3 {
+                            throw FastHandshakeScreener.ScreeningUnavailableError(errnoCode: ENETUNREACH)
+                        }
+                        try await Task.sleep(nanoseconds: UInt64(consecutiveSocketUnavailable) * 350_000_000)
+                        continue
+                    }
+                    consecutiveSocketUnavailable = 0
                     try await journal.advance(waveSize: nodes.count, passed: passed)
                     waves += 1
                 } else {

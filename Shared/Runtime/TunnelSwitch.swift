@@ -58,6 +58,10 @@ struct ActiveTunnelState: Codable, Equatable, Sendable {
     var lastRequestID: UUID? = nil
     var tunOpenCount: Int = 1
     var routingRevision: String? = nil
+    var gladosNodeID: String? = nil
+    var gladosNodeName: String? = nil
+    var gladosServer: String? = nil
+    var gladosPort: Int? = nil
 
     func selecting(_ endpoint: WARPEndpoint, automatic: Bool, requestID: UUID, settings: UserSettings) -> Self {
         var next = Self(sessionID: sessionID, startedAt: startedAt, endpoint: endpoint, settings: settings, automatic: automatic)

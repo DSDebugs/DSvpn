@@ -2,32 +2,10 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct AdvancedSettingsView: View {
+struct NetworkAndResolverView: View {
     var model: VPNModel
 
-    private enum ActiveAlert {
-        case validation(String)
-
-        func title(_ t: (LocalizedText) -> String) -> String {
-            switch self {
-            case .validation: return t("设置提示")
-            }
-        }
-
-        func message(_ t: (LocalizedText) -> String) -> String {
-            switch self {
-            case .validation(let text): return text
-            }
-        }
-
-        func buttonLabel(_ t: (LocalizedText) -> String) -> String {
-            switch self {
-            case .validation: return t("好")
-            }
-        }
-    }
-
-    @State private var activeAlert: ActiveAlert?
+    @State private var validationError: String?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
@@ -62,96 +40,7 @@ struct AdvancedSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
-                    // Section 1: 账号与节点
-                    SettingsBentoSection(title: t("账号与节点")) {
-                        NavigationLink {
-                            NodeAccountView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "person.crop.circle.fill", tint: DSTheme.sapphire)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t("节点账号"))
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(t(LocalizedText(model.activeAccountSummary)))
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 8)
-                                softPill(
-                                    text: t(LocalizedText(model.settings.accountMode.label)),
-                                    tint: model.settings.accountMode == .personal ? DSTheme.sapphire : Color(red: 0.35, green: 0.62, blue: 1.0)
-                                )
-                                chevronIcon
-                            }
-                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("nodeAccountRow")
-
-                        SettingsHairlineDivider()
-
-                        NavigationLink {
-                            GLaDOSSubscriptionsView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "externaldrive.connected.to.line.below.fill", tint: .purple)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("AnyTLS 节点")
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(model.gladosSummaryLabel)
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 8)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("gladosSubscriptionsRow")
-                    }
-
-                    // Section 1.5: 路由与分流
-                    SettingsBentoSection(title: t("路由与分流")) {
-                        NavigationLink {
-                            SplitRulesView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "map.fill", tint: .red)
-                                Text(t("分流规则"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 8)
-                                Text(
-                                    model.settings.routing.mode == .global
-                                        ? t("全局模式 · 规则暂停")
-                                        : (model.splitRuleConfig.finalAction == .direct
-                                            ? "\(model.splitRuleConfig.enabledGroupCount) \(t("组")) · \(t("国内直连"))"
-                                            : "\(model.splitRuleConfig.enabledGroupCount) \(t("组")) · \(t(LocalizedText(model.splitRuleConfig.finalAction.label)))")
-                                )
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("splitRulesRow")
-                    }
-
-                    // Section 2: 网络设置
-                    SettingsBentoSection(title: t("网络设置")) {
+                    SettingsBentoSection(title: t("DNS 与网络")) {
                         NavigationLink {
                             ResolverSettingsView(model: model)
                         } label: {
@@ -170,7 +59,9 @@ struct AdvancedSettingsView: View {
                                 Text(t(isDefaultResolver ? "默认" : "自定义"))
                                     .font(.subheadline)
                                     .foregroundStyle(Color(.secondaryLabel))
-                                chevronIcon
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(.tertiaryLabel))
                             }
                             .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
                             .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
@@ -259,41 +150,25 @@ struct AdvancedSettingsView: View {
             }
             .scrollIndicators(.hidden)
         }
-        .navigationTitle(t("高级选项"))
+        .navigationTitle(t("网络与解析"))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.refreshPersonalAccount() }
         .alert(
-            activeAlert?.title(t) ?? "",
+            t("设置提示"),
             isPresented: Binding(
-                get: { activeAlert != nil },
-                set: { if !$0 { activeAlert = nil } }
+                get: { validationError != nil },
+                set: { if !$0 { validationError = nil } }
             )
         ) {
-            Button(activeAlert?.buttonLabel(t) ?? t("知道了")) { activeAlert = nil }
+            Button(t("好")) { validationError = nil }
         } message: {
-            Text(activeAlert?.message(t) ?? "")
+            Text(validationError ?? "")
         }
         .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
-    private var chevronIcon: some View {
-        Image(systemName: "chevron.right")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Color(.tertiaryLabel))
-    }
-
-    private func softPill(text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(tint.opacity(isDark ? 0.20 : 0.14)))
-    }
-
     private func apply(_ value: UserSettings) {
         guard value != model.settings else { return }
-        do { try model.applySettings(value) } catch { activeAlert = .validation(error.localizedDescription) }
+        do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
     }
 }
 
@@ -343,7 +218,7 @@ struct DiagnosticsView: View {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                             overviewTile(
                                 title: t("内核引擎"),
-                                value: "Rust-lwIP-V4 · 4.0",
+                                value: model.isRunningGLaDOS ? "Rust-lwIP-V4 · AnyTLS" : "Rust-lwIP-V4 · 5.0",
                                 icon: "cpu",
                                 tint: DSTheme.sapphire
                             )
@@ -355,14 +230,16 @@ struct DiagnosticsView: View {
                             )
                             overviewTile(
                                 title: t("协议与网络"),
-                                value: "\(model.effectiveSettings.tunnelProtocol.rawValue.uppercased()) · \(model.effectiveSettings.addressFamily.label)",
+                                value: "\(model.runningProtocolBadgeLabel) · \(model.effectiveSettings.addressFamily.label)",
                                 icon: "network",
                                 tint: .teal
                             )
                             overviewTile(
-                                title: t("缓存状态"),
-                                value: "\(model.cache?.results.count ?? 0) \(t("条线路"))",
-                                icon: "clock.fill",
+                                title: model.settings.protocolPreference == .glados ? t("AnyTLS 节点") : t("缓存状态"),
+                                value: model.settings.protocolPreference == .glados
+                                    ? "\(model.allGLaDOSNodes.count) \(t("条线路"))"
+                                    : "\(model.cache?.results.count ?? 0) \(t("条线路"))",
+                                icon: model.settings.protocolPreference == .glados ? "server.rack" : "clock.fill",
                                 tint: .orange
                             )
                         }

@@ -29,7 +29,15 @@ struct SettingsView: View {
         }
     }
 
+    private enum LineConfigTab: String, CaseIterable, Identifiable {
+        case cloudfare = "CloudFare"
+        case anytls = "AnyTLS"
+        var id: String { rawValue }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedLineTab: LineConfigTab = .cloudfare
+    @State private var didInitLineTab = false
     @State private var validationError: String?
     @State private var exportFormat: NodeExportFormat = .clash
     @State private var exportCount = 0
@@ -44,6 +52,28 @@ struct SettingsView: View {
     private var exportKey: String { model.settings.protocolKey + ":" + exportFamily.rawValue }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
+
+    private var splitRulesSummary: String {
+        if model.settings.routing.mode == .global {
+            return t("全局 · 规则暂停")
+        }
+        let tail = model.splitRuleConfig.finalAction == .direct
+            ? t("国内直连")
+            : t(LocalizedText(model.splitRuleConfig.finalAction.label))
+        return "\(model.splitRuleConfig.enabledGroupCount) 组 · \(tail)"
+    }
+
+    private var networkResolverSummary: String {
+        let family = model.settings.addressFamily.label
+        let reconnect = model.settings.onDemandEnabled ? t("自动重连") : t("手动重连")
+        return "\(family) · \(reconnect)"
+    }
+
+    private var trafficSummaryText: String {
+        model.settings.trafficStatsEnabled
+            ? "\(t(LocalizedText(model.settings.trafficDisplayPeriod.label))) · \(VPNModel.formatTraffic(model.configuredTrafficSummary.totalBytes))"
+            : t("已关闭")
+    }
 
     var body: some View {
         ZStack {
@@ -63,9 +93,15 @@ struct SettingsView: View {
             .allowsHitTesting(false)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // Section 1: 通用
-                    sectionGroup("通用") {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Section 1: 通用功能 2x2 Bento
+                    universalBentoGrid
+
+                    // Section 2: 线路配置 [ CloudFare | AnyTLS ]
+                    lineConfigSection
+
+                    // Section 3: 偏好与关于
+                    sectionGroup("偏好与关于") {
                         NavigationLink {
                             ThemeSelectionView(model: model, selection: setting(\.theme))
                         } label: {
@@ -90,43 +126,11 @@ struct SettingsView: View {
 
                         hairlineDivider
 
-                        NavigationLink {
-                            AdvancedSettingsView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "slider.horizontal.3", tint: DSTheme.sapphire)
-                                Text(t("高级选项"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(t("账号、分流、AnyTLS 与网络"))
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("advancedSettingsButton")
-
-                    }
-
-                    // Section 1.5: 通知提醒（默认重要事件 + 临时测试按钮）
-                    sectionGroup("通知提醒") {
                         HStack(spacing: 12) {
                             glassBadge(systemName: "bell.badge.fill", tint: .orange)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("重要事件弹窗通知")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Text("默认推送异常断线、节点阻断、线路失效与订阅更新失败")
-                                    .font(.caption)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                            Text(t("通知弹窗"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Color(.label))
                             Spacer(minLength: 8)
                             Toggle(
                                 "",
@@ -159,219 +163,6 @@ struct SettingsView: View {
 
                         hairlineDivider
 
-                        Button {
-                            Task {
-                                let ok = await model.sendTestNotification()
-                                model.message = ok ? "已发送测试弹窗通知，请留意顶部横幅" : "未获得系统通知权限，请在 iOS 设置中开启"
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "paperplane.fill", tint: DSTheme.sapphire)
-                                Text("发送测试弹窗通知（临时测试）")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(DSTheme.sapphire)
-                                Spacer(minLength: 8)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("sendTestNotificationButton")
-                    }
-
-                    // Section 2: 优选与连接
-                    sectionGroup("优选与连接") {
-                        NavigationLink {
-                            StrengthSelectionView(model: model, selection: setting(\.strength))
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "gauge.with.dots.needle.67percent", tint: DSTheme.emerald)
-                                Text(t("优选强度"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(t(LocalizedText(model.settings.strength.label)))
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("settingsStrengthPicker")
-
-                        hairlineDivider
-
-                        NavigationLink {
-                            CacheDurationSelectionView(model: model, selection: cacheDurationBinding)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "clock.fill", tint: .orange)
-                                Text(t("缓存时长"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(t(LocalizedText(SettingsView.CacheDurationOption.from(settings: model.settings).label)))
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("cacheDurationPicker")
-
-                        hairlineDivider
-
-                        HStack(spacing: 12) {
-                            glassBadge(systemName: "link", tint: DSTheme.emerald)
-                            Text(t("自动连接"))
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(Color(.label))
-                            Spacer(minLength: 10)
-                            Toggle("", isOn: setting(\.autoConnectAfterOptimization))
-                                .labelsHidden()
-                                .tint(DSTheme.emerald)
-                                .accessibilityIdentifier("autoConnectAfterOptimizationSwitch")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                    }
-
-                    // Section 3: 实用工具
-                    sectionGroup("实用工具", footer: exportAvailabilityError) {
-                        NavigationLink {
-                            TrafficStatsSettingsView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "chart.bar.fill", tint: DSTheme.sapphire)
-                                Text(t("流量统计"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(
-                                    model.settings.trafficStatsEnabled
-                                        ? "\(t(LocalizedText(model.settings.trafficDisplayPeriod.label))) · \(VPNModel.formatTraffic(model.configuredTrafficSummary.totalBytes))"
-                                        : t("已关闭")
-                                )
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                    .monospacedDigit()
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("trafficStatsSettingsButton")
-
-                        hairlineDivider
-
-                        HStack(spacing: 12) {
-                            glassBadge(systemName: "square.and.arrow.up", tint: .indigo)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t("导出节点"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                if exportFormats.count > 1 {
-                                    Menu {
-                                        ForEach(exportFormats, id: \.self) { fmt in
-                                            Button {
-                                                exportFormat = fmt
-                                                exportCopied = false
-                                            } label: {
-                                                if fmt == activeExportFormat {
-                                                    Label(fmt.label, systemImage: "checkmark")
-                                                } else {
-                                                    Text(fmt.label)
-                                                }
-                                            }
-                                        }
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            Text(activeExportFormat.label)
-                                            Image(systemName: "chevron.down")
-                                                .font(.system(size: 9, weight: .semibold))
-                                        }
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                    }
-                                } else {
-                                    Text(activeExportFormat.label)
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                }
-                            }
-                            Spacer()
-                            Button {
-                                copyNodes()
-                            } label: {
-                                Text(t(exportCopied ? "已复制" : "复制"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(exportCount == 0 ? Color(.secondaryLabel) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire))
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        Capsule()
-                                            .fill(
-                                                exportCount == 0
-                                                    ? (isDark ? Color.white.opacity(0.06) : Color(.systemGray5))
-                                                    : (exportCopied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.20 : 0.12)
-                                            )
-                                            .overlay(
-                                                Capsule()
-                                                    .strokeBorder(
-                                                        exportCount == 0
-                                                            ? Color.clear
-                                                            : (exportCopied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.40 : 0.22),
-                                                        lineWidth: 0.75
-                                                    )
-                                            )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(exportCount == 0)
-                            .accessibilityIdentifier("copyNodesButton")
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-
-                        hairlineDivider
-
-                        NavigationLink {
-                            DiagnosticsView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "waveform.path.ecg", tint: Color(.systemGray))
-                                Text(t("连接诊断"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(t("日志与排错"))
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("diagnosticsButton")
-                    }
-
-                    // Section 4: 关于
-                    sectionGroup("关于") {
                         HStack(spacing: 12) {
                             glassBadge(systemName: "info.circle.fill", tint: Color(.systemGray))
                             Text(t("版本"))
@@ -416,6 +207,14 @@ struct SettingsView: View {
         .disabled(model.switching || model.measuring || model.disconnectingForOptimization)
         .navigationTitle(t("设置"))
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if !didInitLineTab {
+                selectedLineTab = model.settings.protocolPreference == .glados ? .anytls : .cloudfare
+                didInitLineTab = true
+            }
+            model.refreshPersonalAccount()
+            model.reloadGLaDOSState()
+        }
         .task(id: exportKey) { exportCopied = false; refreshExportCount() }
         .onChange(of: model.cache) { _, _ in refreshExportCount() }
         .background {
@@ -434,6 +233,397 @@ struct SettingsView: View {
             Text(validationError ?? model.errorMessage ?? "")
         }
         .preferredColorScheme(model.settings.theme.colorScheme)
+    }
+
+    // MARK: - Universal 2x2 Bento Grid
+
+    private var universalBentoGrid: some View {
+        LazyVGrid(
+            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+            spacing: 10
+        ) {
+            NavigationLink {
+                SplitRulesView(model: model)
+            } label: {
+                bentoGridCard(
+                    title: t("分流规则"),
+                    subtitle: splitRulesSummary,
+                    icon: "map.fill",
+                    tint: .red
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("splitRulesBentoCard")
+
+            NavigationLink {
+                NetworkAndResolverView(model: model)
+            } label: {
+                bentoGridCard(
+                    title: t("网络与解析"),
+                    subtitle: networkResolverSummary,
+                    icon: "server.rack",
+                    tint: .teal
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("networkResolverBentoCard")
+
+            NavigationLink {
+                TrafficStatsSettingsView(model: model)
+            } label: {
+                bentoGridCard(
+                    title: t("流量统计"),
+                    subtitle: trafficSummaryText,
+                    icon: "chart.bar.fill",
+                    tint: DSTheme.sapphire
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("trafficStatsSettingsButton")
+
+            NavigationLink {
+                DiagnosticsView(model: model)
+            } label: {
+                bentoGridCard(
+                    title: t("连接诊断"),
+                    subtitle: t("日志与排错"),
+                    icon: "waveform.path.ecg",
+                    tint: .indigo
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("diagnosticsButton")
+        }
+    }
+
+    private func bentoGridCard(title: String, subtitle: String, icon: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                glassBadge(systemName: icon, tint: tint)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color(.tertiaryLabel))
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color(.label))
+                    .lineLimit(1)
+
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .lineLimit(1)
+                    .monospacedDigit()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(cardSurface)
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Line Config Section
+
+    private var lineConfigSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(t("线路配置"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+
+            // Segmented Switcher [ CloudFare | AnyTLS ]
+            HStack(spacing: 3) {
+                ForEach(LineConfigTab.allCases) { tab in
+                    let isSelected = selectedLineTab == tab
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                            selectedLineTab = tab
+                        }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? .white : Color(.secondaryLabel))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(isSelected ? DSTheme.sapphire : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("lineTab_\(tab.rawValue)")
+                }
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(isDark ? Color.white.opacity(0.08) : Color(.tertiarySystemFill))
+            )
+
+            VStack(spacing: 0) {
+                if selectedLineTab == .cloudfare {
+                    cloudfareConfigRows
+                } else {
+                    anytlsConfigRows
+                }
+            }
+            .background(cardSurface)
+
+            if selectedLineTab == .cloudfare, let footer = exportAvailabilityError, !footer.isEmpty {
+                Text(footer)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .accessibilityIdentifier("exportStatus")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cloudfareConfigRows: some View {
+        NavigationLink {
+            NodeAccountView(model: model)
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "person.crop.circle.fill", tint: DSTheme.sapphire)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("节点账号"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color(.label))
+                    Text(t(LocalizedText(model.activeAccountSummary)))
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 10)
+                Text(t(LocalizedText(model.settings.accountMode.label)))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(model.settings.accountMode == .personal ? DSTheme.sapphire : Color(red: 0.35, green: 0.62, blue: 1.0))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.14)))
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("nodeAccountRow")
+
+        hairlineDivider
+
+        NavigationLink {
+            StrengthSelectionView(model: model, selection: setting(\.strength))
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "gauge.with.dots.needle.67percent", tint: DSTheme.emerald)
+                Text(t("优选强度"))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color(.label))
+                Spacer(minLength: 10)
+                Text(t(LocalizedText(model.settings.strength.label)))
+                    .font(.subheadline)
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .lineLimit(1)
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("settingsStrengthPicker")
+
+        hairlineDivider
+
+        NavigationLink {
+            CacheDurationSelectionView(model: model, selection: cacheDurationBinding)
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "clock.fill", tint: .orange)
+                Text(t("缓存时长"))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color(.label))
+                Spacer(minLength: 10)
+                Text(t(LocalizedText(SettingsView.CacheDurationOption.from(settings: model.settings).label)))
+                    .font(.subheadline)
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .lineLimit(1)
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("cacheDurationPicker")
+
+        hairlineDivider
+
+        HStack(spacing: 12) {
+            glassBadge(systemName: "link", tint: DSTheme.emerald)
+            Text(t("自动连接"))
+                .font(.body.weight(.medium))
+                .foregroundStyle(Color(.label))
+            Spacer(minLength: 10)
+            Toggle("", isOn: setting(\.autoConnectAfterOptimization))
+                .labelsHidden()
+                .tint(DSTheme.emerald)
+                .accessibilityIdentifier("autoConnectAfterOptimizationSwitch")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+
+        hairlineDivider
+
+        HStack(spacing: 12) {
+            glassBadge(systemName: "square.and.arrow.up", tint: .indigo)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("导出节点"))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color(.label))
+                if exportFormats.count > 1 {
+                    Menu {
+                        ForEach(exportFormats, id: \.self) { fmt in
+                            Button {
+                                exportFormat = fmt
+                                exportCopied = false
+                            } label: {
+                                if fmt == activeExportFormat {
+                                    Label(fmt.label, systemImage: "checkmark")
+                                } else {
+                                    Text(fmt.label)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(activeExportFormat.label)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                    }
+                } else {
+                    Text(activeExportFormat.label)
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                }
+            }
+            Spacer()
+            Button {
+                copyNodes()
+            } label: {
+                Text(t(exportCopied ? "已复制" : "复制"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(exportCount == 0 ? Color(.secondaryLabel) : (exportCopied ? DSTheme.emerald : DSTheme.sapphire))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(
+                                exportCount == 0
+                                    ? (isDark ? Color.white.opacity(0.06) : Color(.systemGray5))
+                                    : (exportCopied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.20 : 0.12)
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        exportCount == 0
+                                            ? Color.clear
+                                            : (exportCopied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.40 : 0.22),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(exportCount == 0)
+            .accessibilityIdentifier("copyNodesButton")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private var anytlsConfigRows: some View {
+        NavigationLink {
+            AnyTLSSubscriptionsManageView(model: model)
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "antenna.radiowaves.left.and.right", tint: DSTheme.emerald)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("订阅管理"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color(.label))
+                    Text(model.anytlsSubscriptionSummary)
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 10)
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("anytlsSubscriptionsManageRow")
+
+        hairlineDivider
+
+        NavigationLink {
+            GLaDOSSubscriptionsView(model: model)
+        } label: {
+            HStack(spacing: 12) {
+                glassBadge(systemName: "rectangle.3.group.fill", tint: .purple)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t("节点与分组"))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(Color(.label))
+                    Text(model.anytlsGroupSummary)
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 10)
+                chevronIcon
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("gladosSubscriptionsRow")
+
+        hairlineDivider
+
+        HStack(spacing: 12) {
+            glassBadge(systemName: "arrow.triangle.2.circlepath", tint: DSTheme.sapphire)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(t("故障自动切换"))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color(.label))
+                Text(t("断线时自动切至同组最快节点"))
+                    .font(.caption)
+                    .foregroundStyle(Color(.secondaryLabel))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 10)
+            Toggle("", isOn: setting(\.autoFailover))
+                .labelsHidden()
+                .tint(DSTheme.sapphire)
+                .accessibilityIdentifier("anytlsAutoFailoverToggle")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     // MARK: - Frosted Bento Surface Helpers
@@ -556,41 +746,6 @@ struct SettingsView: View {
         }
     }
 
-    private func choiceRow<Value: Hashable>(
-        _ title: LocalizedText,
-        icon: String,
-        tint: Color,
-        choices: [Value],
-        selection: Binding<Value>,
-        label: @escaping (Value) -> String
-    ) -> some View {
-        NavigationLink {
-            SettingsSelectionList(
-                title: t(title),
-                choices: choices,
-                selection: selection,
-                label: label
-            )
-        } label: {
-            HStack(spacing: 12) {
-                glassBadge(systemName: icon, tint: tint)
-                Text(t(title))
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(Color(.label))
-                Spacer(minLength: 10)
-                Text(label(selection.wrappedValue))
-                    .font(.subheadline)
-                    .foregroundStyle(Color(.secondaryLabel))
-                    .lineLimit(1)
-                chevronIcon
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
     private func setting<Value>(_ keyPath: WritableKeyPath<UserSettings, Value>) -> Binding<Value> {
         Binding(
             get: { model.settings[keyPath: keyPath] },
@@ -601,23 +756,6 @@ struct SettingsView: View {
                 do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
             }
         )
-    }
-}
-
-/// Shared native iOS rounded-square icon badge used across Settings and Advanced Settings.
-struct SettingsIconBadge: View {
-    let systemName: String
-    let color: Color
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(color)
-                .frame(width: 28, height: 28)
-            Image(systemName: systemName)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-        }
     }
 }
 

@@ -36,7 +36,7 @@ extension ContentView {
         let gladosNode = model.activeGLaDOSNode
         let activeEndpoint = model.displayAutomatic ? model.automaticEndpoint : model.displaySelected
         let knownLoc = isGLaDOS ? nil : model.location(for: activeEndpoint)
-        let badge: (label: String, tint: Color) = isGLaDOS ? ("GLaDOS", DSTheme.emerald) : accountBadgeMeta
+        let badge: (label: String, tint: Color) = isGLaDOS ? (model.activeGLaDOSSubscriptionRemark, DSTheme.emerald) : accountBadgeMeta
 
         return Button {
             showingNodePicker = true
@@ -140,7 +140,7 @@ extension ContentView {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             } else {
-                                Text(t("点击导入 GLaDOS 订阅或选择节点"))
+                                Text(t("点击导入 AnyTLS 订阅或选择节点"))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -217,67 +217,106 @@ extension ContentView {
                     )
             }
 
-            HStack(spacing: 2) {
-                ForEach(UserSettings.ProtocolPreference.allCases) { pref in
-                    let isSelected = model.settings.protocolPreference == pref
-                    Button {
-                        guard !isSelected, model.canChangeProtocol else { return }
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                            model.selectProtocolPreference(pref)
-                        }
-                    } label: {
-                        Text(protocolShortLabel(pref))
-                            .font(.caption.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? .white : .secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(
-                                            isDark
-                                                ? LinearGradient(
-                                                    colors: [DSTheme.sapphire.opacity(0.85), DSTheme.sapphire.opacity(0.55)],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                                : LinearGradient(
-                                                    colors: [DSTheme.sapphire, DSTheme.sapphire],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                        )
-                                        .overlay(
-                                            Capsule()
-                                                .strokeBorder(
-                                                    isDark ? Color.white.opacity(0.32) : Color.clear,
-                                                    lineWidth: 0.75
-                                                )
-                                        )
-                                        .shadow(color: DSTheme.sapphire.opacity(0.24), radius: 4, y: 1)
-                                        .matchedGeometryEffect(id: "protocolActivePill", in: protocolSwitchNamespace)
-                                }
+            HStack(spacing: 8) {
+                // Left Track: CloudFare (自动 / AWG / WG)
+                HStack(spacing: 2) {
+                    ForEach([UserSettings.ProtocolPreference.automatic, .amneziaWG, .wireGuard]) { pref in
+                        let isSelected = model.settings.protocolPreference == pref
+                        Button {
+                            guard !isSelected, model.canChangeProtocol else { return }
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                                model.selectProtocolPreference(pref)
                             }
+                        } label: {
+                            Text(protocolShortLabel(pref))
+                                .font(.caption.weight(isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? .white : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background {
+                                    if isSelected {
+                                        protocolActiveCapsule
+                                            .matchedGeometryEffect(id: "protocolActivePill", in: protocolSwitchNamespace)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.canChangeProtocol)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!model.canChangeProtocol)
                 }
+                .padding(3)
+                .frame(maxWidth: .infinity)
+                .background(protocolTrackCapsule)
+
+                // Right Track: Active AnyTLS Subscription
+                let isAnyTLSSelected = model.settings.protocolPreference == .glados
+                Button {
+                    guard !isAnyTLSSelected, model.canChangeProtocol else { return }
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        model.selectProtocolPreference(.glados)
+                    }
+                } label: {
+                    Text(model.activeGLaDOSSubscriptionRemark)
+                        .font(.caption.weight(isAnyTLSSelected ? .semibold : .medium))
+                        .foregroundStyle(isAnyTLSSelected ? .white : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background {
+                            if isAnyTLSSelected {
+                                protocolActiveCapsule
+                                    .matchedGeometryEffect(id: "protocolActivePill", in: protocolSwitchNamespace)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.canChangeProtocol)
+                .padding(3)
+                .frame(width: 124)
+                .background(protocolTrackCapsule)
             }
-            .padding(3)
-            .background(
-                Capsule()
-                    .fill(isDark ? Color.white.opacity(0.06) : Color(.tertiarySystemFill))
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.04), lineWidth: 0.75)
-                    )
-            )
             .opacity(model.canChangeProtocol ? 1.0 : 0.65)
             .accessibilityIdentifier("protocolPreferencePicker")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .background(cardSurface(cornerRadius: 20))
+    }
+
+    private var protocolActiveCapsule: some View {
+        Capsule()
+            .fill(
+                isDark
+                    ? LinearGradient(
+                        colors: [DSTheme.sapphire.opacity(0.85), DSTheme.sapphire.opacity(0.55)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    : LinearGradient(
+                        colors: [DSTheme.sapphire, DSTheme.sapphire],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isDark ? Color.white.opacity(0.32) : Color.clear,
+                        lineWidth: 0.75
+                    )
+            )
+            .shadow(color: DSTheme.sapphire.opacity(0.24), radius: 4, y: 1)
+    }
+
+    private var protocolTrackCapsule: some View {
+        Capsule()
+            .fill(isDark ? Color.white.opacity(0.06) : Color(.tertiarySystemFill))
+            .overlay(
+                Capsule()
+                    .strokeBorder(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.04), lineWidth: 0.75)
+            )
     }
 
     // MARK: - Card 4A: Routing Mode Bento Card
@@ -574,7 +613,109 @@ extension ContentView {
         .accessibilityIdentifier("trafficStatsCard")
     }
 
+    @ViewBuilder
     var nodeCacheBentoCard: some View {
+        if model.settings.protocolPreference == .glados {
+            anytlsNodeBentoCard
+        } else {
+            warpNodeCacheBentoCard
+        }
+    }
+
+    private var anytlsNodeBentoCard: some View {
+        let totalCount = model.allGLaDOSNodes.count
+        let measuredCount = model.allGLaDOSNodes.filter { (model.gladosLatenciesMs[$0.id] ?? -1) > 0 }.count
+        let ratio: Double = totalCount > 0 ? Double(measuredCount) / Double(totalCount) : 0
+        let fastestFooter: String = {
+            if model.gladosMeasuring { return "正在并发测速…" }
+            if case .groupAutoFastest(let gid) = model.gladosSelectionMode,
+               let best = model.fastestNode(inGroupID: gid),
+               let ms = best.latencyMs {
+                return "当前分组最快 \(ms) ms"
+            }
+            if let active = model.activeGLaDOSNode,
+               let ms = model.gladosLatenciesMs[active.id], ms > 0 {
+                return "当前节点延迟 \(ms) ms"
+            }
+            return totalCount > 0 ? "点击右上角测速评估延迟" : "请前往设置导入订阅"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                glassIconBadge(systemName: "server.rack", tint: .purple)
+                Text(t("AnyTLS 节点"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 4)
+                Button {
+                    Task { await model.measureGLaDOSNodes() }
+                } label: {
+                    Text(t(model.gladosMeasuring ? "测速中" : "测速"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(model.gladosMeasuring ? DSTheme.sapphire : (isDark ? Color.white.opacity(0.82) : DSTheme.sapphire))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(model.gladosMeasuring
+                                      ? DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)
+                                      : (isDark ? Color.white.opacity(0.07) : DSTheme.sapphire.opacity(0.10)))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            model.gladosMeasuring
+                                                ? DSTheme.sapphire.opacity(0.40)
+                                                : (isDark ? Color.white.opacity(0.12) : DSTheme.sapphire.opacity(0.20)),
+                                            lineWidth: 0.75
+                                        )
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(totalCount == 0 || model.gladosMeasuring)
+            }
+
+            Spacer(minLength: 0)
+
+            Text(totalCount > 0 ? "\(totalCount) \(t("条可用节点"))" : t("暂未导入节点"))
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            GeometryReader { geo in
+                let width = max(0, geo.size.width)
+                let fillWidth = ratio > 0 ? max(6, width * CGFloat(ratio)) : 0
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(isDark ? Color.white.opacity(0.10) : Color(.tertiarySystemFill))
+                    if fillWidth > 0 {
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.purple.opacity(0.95), DSTheme.emerald.opacity(0.85)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: fillWidth)
+                    }
+                }
+            }
+            .frame(height: 4)
+
+            Text(t(LocalizedText(fastestFooter)))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
+        .liquidGlassCard(cornerRadius: 20, isDark: isDark)
+    }
+
+    private var warpNodeCacheBentoCard: some View {
         TimelineView(.everyMinute) { context in
             let ratio = model.cacheRemainingRatio(at: context.date)
             let expiringSoon = model.isCacheExpiringSoon(at: context.date)
@@ -663,7 +804,7 @@ extension ContentView {
         case .auto: return t("自动")
         case .awg: return "AWG"
         case .wg: return "WG"
-        case .glados: return "GLaDOS"
+        case .glados: return "AnyTLS"
         }
     }
 

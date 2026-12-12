@@ -487,7 +487,7 @@ struct NodePickerSheet: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     NavigationLink {
-                        GLaDOSSubscriptionsView(model: model)
+                        AnyTLSSubscriptionsManageView(model: model)
                     } label: {
                         Text(t("前往导入订阅"))
                             .font(.subheadline.weight(.semibold))
@@ -505,9 +505,19 @@ struct NodePickerSheet: View {
                         .fill(Color(.secondarySystemGroupedBackground))
                 )
             } else {
-                VStack(spacing: 10) {
-                    ForEach(model.gladosGroups) { section in
-                        gladosGroupPickerCard(section)
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(model.gladosSubscriptionSections) { subSec in
+                        VStack(alignment: .leading, spacing: 8) {
+                            if model.gladosSubscriptionSections.count > 1 {
+                                Text(subSec.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                            }
+                            ForEach(subSec.groups) { section in
+                                gladosGroupPickerCard(section)
+                            }
+                        }
                     }
                 }
             }
@@ -518,7 +528,7 @@ struct NodePickerSheet: View {
                 if case .pinnedNode(let nid) = model.gladosSelectionMode,
                    let match = model.gladosGroups.first(where: { $0.nodes.contains(where: { $0.id == nid }) }) {
                     expandedGLaDOSGroups.insert(match.id)
-                } else if let pending = model.gladosGroups.first(where: { $0.group.id == AnyTLSNode.pendingGroupID }) {
+                } else if let pending = model.gladosGroups.first(where: { $0.group.isPendingGroup }) {
                     expandedGLaDOSGroups.insert(pending.id)
                 }
             }
@@ -555,9 +565,6 @@ struct NodePickerSheet: View {
                         Image(systemName: isGroupAutoSelected ? "checkmark.circle.fill" : "circle")
                             .font(.title3)
                             .foregroundStyle(isGroupAutoSelected ? DSTheme.sapphire : .secondary)
-
-                        Text(group.flagEmoji)
-                            .font(.title3)
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {

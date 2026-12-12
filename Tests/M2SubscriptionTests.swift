@@ -306,10 +306,16 @@ final class M2SubscriptionTests: XCTestCase {
         anytls://pw1@us.example.com:443#US-Balancer
         anytls://pw2@fast.example.com:443#Fast-B2-1
         """
-        try store.importContent(raw, name: "GLaDOS")
+        let bundle = try store.importContent(raw, name: "GLaDOS")
 
         let initialGroups = store.resolvedGroups()
-        XCTAssertEqual(initialGroups.map(\.group.id), ["region:US", AnyTLSNode.pendingGroupID])
+        XCTAssertEqual(
+            initialGroups.map(\.group.id),
+            [
+                AnyTLSNode.scopedRegionGroupID(scopeID: bundle.id, regionCode: "US"),
+                AnyTLSNode.scopedPendingGroupID(scopeID: bundle.id),
+            ]
+        )
 
         let custom = try store.createCustomGroup(name: "流媒体专用")
         let fastNode = try XCTUnwrap(store.allNodes().first(where: { $0.tag == "Fast-B2-1" }))
@@ -323,5 +329,26 @@ final class M2SubscriptionTests: XCTestCase {
 
         try reloaded.setSelectionMode(.pinnedNode(nodeID: fastNode.id))
         XCTAssertEqual(reloaded.snapshot.selectionMode, .pinnedNode(nodeID: fastNode.id))
+    }
+
+    func testRuleBindingsAreStrictlyOneToOneAndTransferOnUpdate() throws {
+        let store = GLaDOSSubscriptionStore(home: tempDir, secretStore: InMemorySecretStore())
+        let raw = """
+        anytls://pw1@us.example.com:443#US-Balancer
+        anytls://pw2@jp.example.com:443#JP-Fixed-1
+        """
+        try store.importContent(raw, name: "GLaDOS")
+        let jpNode = try XCTUnwrap(store.allNodes().first(where: { $0.tag == "JP-Fixed-1" }))
+
+        // Bind rule "streaming" to US group
+        try store.updateRuleBindings(for: .group(id: "region:US"), selectedRuleIDs: ["streaming", "ai"])
+        XCTAssertEqual(store.snapshot.ruleBindings["streaming"], .group(id: "region:US"))
+        XCTAssertEqual(store.snapshot.ruleBindings["ai"], .group(id: "region:US"))
+
+        // Updating "streaming" onto JP fixed node transfers it away from US group (1-to-1)
+        try store.updateRuleBindings(for: .node(id: jpNode.id), selectedRuleIDs: ["streaming"])
+        let reloaded = GLaDOSSubscriptionStore(home: tempDir, secretStore: InMemorySecretStore())
+        XCTAssertEqual(reloaded.snapshot.ruleBindings["streaming"], .node(id: jpNode.id))
+        XCTAssertEqual(reloaded.snapshot.ruleBindings["ai"], .group(id: "region:US"))
     }
 }

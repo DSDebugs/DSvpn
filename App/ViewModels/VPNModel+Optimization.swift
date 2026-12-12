@@ -19,13 +19,6 @@ extension VPNModel {
         return measurements[endpoint.id]?.latencyMS ?? results[endpoint.id]?.median.map(Int.init)
     }
 
-    /// Returns the pure cold-start probe median when available so disconnected re-optimization
-    /// compares apples-to-apples instead of against a previously connected Keep-Alive RTT.
-    func probedLatency(for endpoint: WARPEndpoint) -> Int? {
-        if let med = results[endpoint.id]?.median.map(Int.init), med > 0 { return med }
-        return measurements[endpoint.id]?.latencyMS
-    }
-
     func syncConnectionLatency() {
         guard let cache, let connectionLatency, cache.results.contains(where: { $0.endpoint == selected }) else { return }
         let existing = measurements[selected.id]
@@ -40,23 +33,6 @@ extension VPNModel {
     }
     func preferredNode(in cache: NodeCache) -> WARPEndpoint? {
         CachedNodeChoice.resolve(cache, stored: "auto", measurements: measurements)?.endpoint
-    }
-
-    func measureCurrentNodeLatency() async {
-        guard connected, !measuring, !switching else { return }
-        let target = selected
-        measuring = true
-        testingNodeIDs = [target.id]
-        defer { testingNodeIDs.remove(target.id); measuring = false }
-        do {
-            let trace = try await verifyCurrentTunnel()
-            connectionLocation = trace.location
-            if let loc = trace.location { nodeLocations[target.id] = loc }
-            connectionLatency = trace.milliseconds
-            syncConnectionLatency()
-        } catch {
-            Diagnostics.record("live latency check failed: \(error.localizedDescription)", process: "app")
-        }
     }
 
     func resetIdentity() {
@@ -376,7 +352,7 @@ extension VPNModel {
                     pendingAutoConnect = nil
                     message = "本轮优选时间已到，已保存进度，可继续优选。"
                     progress = progress.stopped(failed: false, detail: message)
-                } else if settings.protocolPreference == .auto, let fallback = nextAutoProtocol(after: kind) {
+                } else if !(error is FastHandshakeScreener.ScreeningUnavailableError), settings.protocolPreference == .auto, let fallback = nextAutoProtocol(after: kind) {
                     autoProtocolAttempted.insert(kind)
                     Diagnostics.record("auto protocol fallback \(kind.rawValue) -> \(fallback.rawValue)", process: "app")
                     var updated = settings
@@ -906,7 +882,6 @@ extension VPNModel {
         // Run bypass optimization over the physical interface without disconnecting an active VPN.
         startPreparation(force: !resumablePreparation, allowOptimization: true, allowWhileConnected: connected)
     }
-    func stopScan() { preparationTask?.cancel() }
 
     func pausePreparation() {
         guard scanning else { return }

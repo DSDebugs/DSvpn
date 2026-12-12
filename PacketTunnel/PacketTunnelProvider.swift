@@ -340,7 +340,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
             started = Date()
-            runtimeState = nil
+            let placeholderEP = WARPEndpoint.placeholder(for: preferences)
+            var state = ActiveTunnelState(
+                sessionID: (protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerConfiguration?["sessionID"].flatMap { ($0 as? String).flatMap(UUID.init(uuidString:)) } ?? UUID(),
+                startedAt: started ?? Date(),
+                endpoint: placeholderEP,
+                settings: preferences,
+                automatic: false
+            )
+            state.tunOpenCount = tunOpenCount
+            state.routingRevision = policy.revision
+            state.gladosNodeID = node.id
+            state.gladosNodeName = node.localizedDisplayName
+            state.gladosServer = node.server
+            state.gladosPort = node.port
+            try? runtimeStore.save(state)
+            runtimeState = state
             runningCache = nil
             Diagnostics.record("tunnel started core=Rust-lwIP-V4-AnyTLS mtu=\(mtu) node=\(node.tag) routing=\(preferences.routing.mode.rawValue) route=\(routePlan.mode.summary) included=\(routePlan.includedCount) excluded=\(routePlan.excludedCount)", process: "tunnel")
             completionHandler(nil)

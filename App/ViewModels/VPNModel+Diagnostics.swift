@@ -65,9 +65,19 @@ extension VPNModel {
     }
 
     var diagnosticsOverview: String {
-        let acctMode = effectiveSettings.accountMode == .personal ? (personalAccount?.displaySummary ?? "personal-unbound") : "auto-free"
+        let gladosActive = isRunningGLaDOS
+        let acctMode = gladosActive
+            ? "glados (nodes=\(allGLaDOSNodes.count))"
+            : (effectiveSettings.accountMode == .personal ? (personalAccount?.displaySummary ?? "personal-unbound") : "auto-free")
         let cacheDesc = effectiveSettings.cacheNeverExpires ? "never" : "\(effectiveSettings.cacheDays)d"
-        var text = "App: v\(versionLabel) · iOS \(UIDevice.current.systemVersion) · Net: \(networkTypeLabel)\nMTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS) (\(effectiveSettings.selectedDNSID))\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue) · DNS leak: \(effectiveSettings.dnsLeakProtection)\nSettings: pref=\(effectiveSettings.protocolPreference.rawValue) autoSelect=\(automaticSelection) autoFailover=\(effectiveSettings.autoFailover) onDemand=\(effectiveSettings.onDemandEnabled) cache=\(cacheDesc)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: Rust-lwIP-V4 (BoringTun 0.6.0 + lwIP 0.3) · Probe: smoltcp 0.12.0\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
+        let coreLine = gladosActive
+            ? "Rust-lwIP-V4 (AnyTLS + lwIP 0.3) · Probe: TCP/NWConnection"
+            : "Rust-lwIP-V4 (BoringTun 0.6.0 + lwIP 0.3) · Probe: smoltcp 0.12.0"
+        let protoLine = gladosActive ? "anytls" : selected.kind.rawValue
+        var text = "App: v\(versionLabel) · iOS \(UIDevice.current.systemVersion) · Net: \(networkTypeLabel)\nMTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS) (\(effectiveSettings.selectedDNSID))\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue) · DNS leak guard: \(effectiveSettings.dnsLeakProtection ? "on" : "off")\nSettings: pref=\(effectiveSettings.protocolPreference.rawValue) autoSelect=\(automaticSelection) autoFailover=\(effectiveSettings.autoFailover) onDemand=\(effectiveSettings.onDemandEnabled) cache=\(cacheDesc)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: \(coreLine)\nVPN: \(statusLabel)\nProtocol: \(protoLine)\nFamily: \(addressFamily.rawValue)\n"
+        if gladosActive, let nodeName = runningGLaDOSDisplayName {
+            text += "AnyTLS node: \(nodeName)\n"
+        }
         if let connectionLocation { text += "Connection location: \(connectionLocation.country) \(connectionLocation.colo)\n" }
         return text
     }
@@ -106,6 +116,8 @@ extension VPNModel {
         let effectiveSettings = effectiveSettings
         let cacheValidationSettings = cacheValidationSettings
         let (kind, family, cache, scanning) = (selected.kind, addressFamily, cache, scanning)
+        let isGLaDOSDiag = isRunningGLaDOS
+        let gladosSummaryDiag = gladosSummaryLabel
         let splitConfig = splitRuleConfig
         let splitRev = publishedSplitRevision ?? "-"
         let routingMode = effectiveSettings.routing.mode.rawValue
@@ -117,7 +129,9 @@ extension VPNModel {
         #endif
         let local = Task.detached(priority: .utility) {
             let cacheStatus: String
-            if let cache, cache.kind == kind {
+            if isGLaDOSDiag {
+                cacheStatus = "AnyTLS 订阅节点 · \(gladosSummaryDiag)"
+            } else if let cache, cache.kind == kind {
                 if let account = try? accounts.load(kind),
                    cache.isValid(for: account, now: Date(), family: family, settings: cacheValidationSettings) {
                     if cacheValidationSettings.cacheNeverExpires {

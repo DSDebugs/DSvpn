@@ -67,7 +67,7 @@ struct UserSettings: Codable, Equatable, Sendable {
             case .auto: return "自动推荐"
             case .awg: return "AmneziaWG"
             case .wg: return "WireGuard"
-            case .glados: return "GLaDOS"
+            case .glados: return "AnyTLS"
             }
         }
         var concreteProtocol: WARPProtocol? {

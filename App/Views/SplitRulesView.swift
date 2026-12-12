@@ -318,6 +318,17 @@ struct SplitRulesView: View {
                                         Capsule().fill(isDark ? Color.white.opacity(0.10) : Color(.systemGray5))
                                     )
                             }
+                            if sub.effectivePrimaryAction == .proxy {
+                                if let boundLabel = model.ruleBindingDisplayLabel(forRuleID: sub.id) {
+                                    Text("唯一走：\(boundLabel)")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.purple)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.purple.opacity(isDark ? 0.22 : 0.12)))
+                                        .lineLimit(1)
+                                }
+                            }
                         }
 
                         if let err = sub.lastError, !err.isEmpty {
@@ -552,24 +563,7 @@ private struct RuleSubscriptionEditorSheet: View {
                     Text(t("IP 规则支持代理/直连/拒绝（按列表顺序优先生效）；域名规则在原生 L3 模式下仅支持 DNS 拦截（拒绝）。"))
                 }
 
-                if action == .proxy {
-                    Section {
-                        Picker("指定出站线路", selection: $outboundSlot) {
-                            Text(model.slotSummaryLabel(for: 0)).tag(UInt8(0))
-                            ForEach(UInt8(1)...UInt8(4), id: \.self) { slot in
-                                Text(model.slotSummaryLabel(for: slot)).tag(slot)
-                            }
-                        }
-                        if outboundSlot > 0 {
-                            Picker("节点缺失兜底", selection: $fallbackPolicy) {
-                                Text("自动回退主线路").tag(UInt8(0))
-                                Text("严格阻断并告警").tag(UInt8(1))
-                            }
-                        }
-                    } header: {
-                        Text("5 路出站指定")
-                    }
-                }
+
 
                 Section {
                     NavigationLink {

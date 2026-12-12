@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import Network
 
 @MainActor
@@ -6,17 +7,35 @@ extension VPNModel {
     func reloadGLaDOSState() {
         let snap = gladosStore.snapshot
         gladosSubscriptions = snap.subscriptions
+        gladosActiveSubscriptionID = snap.activeSubscriptionID ?? snap.subscriptions.first?.id
         gladosManualNodes = snap.manualNodes
         gladosSlotAssignments = snap.slotAssignments
         gladosSelectionMode = snap.selectionMode
-        gladosGroups = gladosStore.resolvedGroups().map {
-            GLaDOSGroupSection(group: $0.group, nodes: $0.nodes)
+        gladosRuleBindings = snap.ruleBindings
+        let subSections = gladosStore.resolvedSubscriptionSections().map { sec in
+            GLaDOSSubscriptionGroupSection(
+                scopeID: sec.scopeID,
+                title: sec.title,
+                isManual: sec.isManual,
+                groups: sec.groups.map { GLaDOSGroupSection(group: $0.group, nodes: $0.nodes) }
+            )
         }
+        gladosSubscriptionSections = subSections
+        gladosGroups = subSections.flatMap(\.groups)
         syncSelectedGLaDOSNodeFromMode()
+        syncRuleOutboundSlots()
+    }
+
+    var activeGLaDOSSubscription: GLaDOSSubscriptionBundle? {
+        if let id = gladosActiveSubscriptionID,
+           let match = gladosSubscriptions.first(where: { $0.id == id }) {
+            return match
+        }
+        return gladosSubscriptions.first
     }
 
     var allGLaDOSNodes: [AnyTLSNode] {
-        gladosSubscriptions.flatMap(\.nodes) + gladosManualNodes
+        (activeGLaDOSSubscription?.nodes ?? []) + gladosManualNodes
     }
 
     var activeGLaDOSNode: AnyTLSNode? {
@@ -37,6 +56,73 @@ extension VPNModel {
             return found
         }
         return allGLaDOSNodes.first
+    }
+
+    var activeGLaDOSSubscriptionRemark: String {
+        if let bundle = activeGLaDOSSubscription {
+            let trimmed = bundle.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "AnyTLS 订阅" : trimmed
+        }
+        if !gladosManualNodes.isEmpty {
+            return "自建节点"
+        }
+        return "AnyTLS"
+    }
+
+    func setActiveGLaDOSSubscription(id: String) {
+        gladosError = nil
+        do {
+            try gladosStore.setActiveSubscription(id: id)
+            reloadGLaDOSState()
+            if connected && isRunningGLaDOS, let target = activeGLaDOSNode {
+                beginGLaDOSSwitch(to: target, previousSettings: settings)
+            }
+        } catch {
+            gladosError = error.localizedDescription
+        }
+    }
+
+    var anytlsSubscriptionSummary: String {
+        let total = allGLaDOSNodes.count
+        guard total > 0 else { return "未导入订阅" }
+        return "\(activeGLaDOSSubscriptionRemark) · \(total) 节点"
+    }
+
+    var anytlsGroupSummary: String {
+        guard !allGLaDOSNodes.isEmpty else { return "暂未导入节点" }
+        if case .groupAutoFastest(let gid) = gladosSelectionMode,
+           let grp = gladosGroups.first(where: { $0.group.id == gid })?.group {
+            if let best = fastestNode(inGroupID: gid), let ms = best.latencyMs, ms > 0 {
+                return "\(grp.name) · \(ms) ms"
+            }
+            return grp.name
+        }
+        if let active = activeGLaDOSNode {
+            if let ms = gladosLatenciesMs[active.id], ms > 0 {
+                return "\(active.localizedDisplayName) · \(ms) ms"
+            }
+            return active.localizedDisplayName
+        }
+        return "\(gladosGroups.count) 分组"
+    }
+
+    func groupName(for node: AnyTLSNode) -> String {
+        if let section = gladosGroups.first(where: { $0.nodes.contains(where: { $0.id == node.id }) }) {
+            return section.group.name
+        }
+        if let code = node.effectiveRegionCode {
+            return AnyTLSNode.regionDisplayName(for: code)
+        }
+        return "待定分组"
+    }
+
+    func effectiveSplitRuleNames(for node: AnyTLSNode) -> [String] {
+        let direct = boundRuleNames(for: .node(id: node.id))
+        if !direct.isEmpty { return direct }
+        if let section = gladosGroups.first(where: { $0.nodes.contains(where: { $0.id == node.id }) }) {
+            return boundRuleNames(for: .group(id: section.group.id))
+        }
+        return []
     }
 
     var gladosSummaryLabel: String {
@@ -80,6 +166,11 @@ extension VPNModel {
         } catch {
             gladosError = error.localizedDescription
         }
+        if connected && isRunningGLaDOS,
+           let target = activeGLaDOSNode,
+           target.id != runtimeState?.gladosNodeID {
+            beginGLaDOSSwitch(to: target, previousSettings: settings)
+        }
         if gladosLatenciesMs.isEmpty && !gladosMeasuring {
             Task { await measureGLaDOSNodes() }
         }
@@ -97,6 +188,9 @@ extension VPNModel {
         var value = settings
         value.selectedGLaDOSNodeID = node.id
         do { try applySettings(value) } catch { fail(error) }
+        if connected && isRunningGLaDOS && node.id != runtimeState?.gladosNodeID {
+            beginGLaDOSSwitch(to: node, previousSettings: settings)
+        }
     }
 
     private func syncSelectedGLaDOSNodeFromMode() {
@@ -108,8 +202,8 @@ extension VPNModel {
         }
     }
 
-    func measureGLaDOSNodes() async {
-        let nodes = allGLaDOSNodes
+    func measureGLaDOSNodes(nodes customNodes: [AnyTLSNode]? = nil) async {
+        let nodes = customNodes ?? allGLaDOSNodes
         guard !nodes.isEmpty, !gladosMeasuring else { return }
         gladosMeasuring = true
         defer { gladosMeasuring = false }
@@ -176,13 +270,113 @@ extension VPNModel {
         }
     }
 
-    func createGLaDOSCustomGroup(name: String) {
+
+    // MARK: - 1-to-1 Rule Bindings & Auto Slot Mapping
+
+    func boundRuleIDs(for target: AnyTLSRuleTarget) -> [String] {
+        splitRuleConfig.subscriptions
+            .filter { gladosRuleBindings[$0.id] == target }
+            .map(\.id)
+    }
+
+    func boundRuleNames(for target: AnyTLSRuleTarget) -> [String] {
+        splitRuleConfig.subscriptions
+            .filter { gladosRuleBindings[$0.id] == target }
+            .map(\.name)
+    }
+
+    func ruleBindingDisplayLabel(forRuleID ruleID: String) -> String? {
+        guard let target = gladosRuleBindings[ruleID] else { return nil }
+        switch target {
+        case .group(let gid):
+            if let grp = gladosGroups.first(where: { $0.group.id == gid })?.group {
+                return grp.name
+            }
+            return "AnyTLS 分组"
+        case .node(let nid):
+            if let node = allGLaDOSNodes.first(where: { $0.id == nid }) {
+                return node.localizedDisplayName
+            }
+            return "AnyTLS 节点"
+        }
+    }
+
+    func updateRuleBindings(for target: AnyTLSRuleTarget, selectedRuleIDs: Set<String>) {
         gladosError = nil
+        let previousSlots = gladosSlotAssignments
         do {
-            _ = try gladosStore.createCustomGroup(name: name)
+            try gladosStore.updateRuleBindings(for: target, selectedRuleIDs: selectedRuleIDs)
             reloadGLaDOSState()
+            syncRuleOutboundSlots()
+            if connected && isRunningGLaDOS && gladosSlotAssignments != previousSlots,
+               let active = activeGLaDOSNode {
+                beginGLaDOSSwitch(to: active, previousSettings: settings)
+            }
         } catch {
             gladosError = error.localizedDescription
+        }
+    }
+
+    func syncRuleOutboundSlots() {
+        var nodeToSlot: [String: UInt8] = [:]
+        var nextSlot: UInt8 = 1
+        var slotAssignments: [UInt8: String] = [:]
+        var splitChanged = false
+
+        for idx in splitRuleConfig.subscriptions.indices {
+            let sub = splitRuleConfig.subscriptions[idx]
+            let resolvedNodeID: String? = {
+                guard let target = gladosRuleBindings[sub.id] else { return nil }
+                switch target {
+                case .node(let nid):
+                    return allGLaDOSNodes.first(where: { $0.id == nid })?.id
+                case .group(let gid):
+                    return fastestNode(inGroupID: gid)?.node.id
+                }
+            }()
+
+            let desiredSlot: UInt8
+            if let nodeID = resolvedNodeID {
+                if let existing = nodeToSlot[nodeID] {
+                    desiredSlot = existing
+                } else if nextSlot <= 4 {
+                    let s = nextSlot
+                    nextSlot += 1
+                    nodeToSlot[nodeID] = s
+                    slotAssignments[s] = nodeID
+                    desiredSlot = s
+                } else {
+                    desiredSlot = 0
+                }
+            } else {
+                desiredSlot = 0
+            }
+
+            if splitRuleConfig.subscriptions[idx].outboundSlot != desiredSlot {
+                splitRuleConfig.subscriptions[idx].outboundSlot = desiredSlot
+                splitChanged = true
+            }
+        }
+
+        if gladosSlotAssignments != slotAssignments {
+            try? gladosStore.replaceSlotAssignments(slotAssignments)
+            gladosSlotAssignments = slotAssignments
+        }
+        if splitChanged {
+            persistAndApplySplitRules()
+        }
+    }
+
+    @discardableResult
+    func createGLaDOSCustomGroup(name: String, subscriptionID: String? = nil) -> AnyTLSNodeGroup? {
+        gladosError = nil
+        do {
+            let group = try gladosStore.createCustomGroup(name: name, subscriptionID: subscriptionID)
+            reloadGLaDOSState()
+            return group
+        } catch {
+            gladosError = error.localizedDescription
+            return nil
         }
     }
 
@@ -207,35 +401,17 @@ extension VPNModel {
     }
 
     func moveGLaDOSNode(id: String, toGroupID groupID: String?) {
+        moveGLaDOSNodes(ids: [id], toGroupID: groupID)
+    }
+
+    func moveGLaDOSNodes(ids: [String], toGroupID groupID: String?) {
         gladosError = nil
         do {
-            try gladosStore.moveNode(id: id, toGroupID: groupID)
+            try gladosStore.moveNodes(ids: ids, toGroupID: groupID)
             reloadGLaDOSState()
         } catch {
             gladosError = error.localizedDescription
         }
-    }
-
-    // MARK: - Legacy Slot Compatibility (SplitRulesView / Tests)
-
-    var pinnedOutboundSlotCount: Int {
-        gladosSlotAssignments.keys.filter { (1...4).contains($0) }.count
-    }
-
-    func gladosNode(forSlot slot: UInt8) -> AnyTLSNode? {
-        guard (1...4).contains(slot), let nodeID = gladosSlotAssignments[slot] else { return nil }
-        return allGLaDOSNodes.first { $0.id == nodeID }
-    }
-
-    func slotSummaryLabel(for slot: UInt8) -> String {
-        if slot == 0 {
-            return "跟随主线路 (WARP/AWG)"
-        }
-        if let node = gladosNode(forSlot: slot) {
-            let mult = node.trafficMultiplier > 1.0 ? " · \(Int(node.trafficMultiplier))x" : ""
-            return "槽位 \(slot)：\(node.localizedDisplayName)\(mult)"
-        }
-        return "槽位 \(slot)：未绑定节点"
     }
 
     func importGLaDOSSubscription(urlString: String, name: String?) async {
@@ -283,6 +459,23 @@ extension VPNModel {
         }
     }
 
+    func refreshAllGLaDOSSubscriptionsAndMeasure() async {
+        guard !gladosImporting, !gladosMeasuring else { return }
+        gladosError = nil
+        let subs = gladosSubscriptions
+        var refreshedAny = false
+        for sub in subs {
+            if gladosStore.subscriptionURL(for: sub.id) != nil {
+                await refreshGLaDOSSubscription(id: sub.id)
+                refreshedAny = true
+            }
+        }
+        await measureGLaDOSNodes()
+        if gladosError == nil {
+            message = refreshedAny ? "已刷新 AnyTLS 订阅并完成测速" : "AnyTLS 节点测速完成"
+        }
+    }
+
     func refreshGLaDOSSubscription(id: String) async {
         guard let url = gladosStore.subscriptionURL(for: id) else {
             gladosError = "该订阅为本地文本导入，未保存远程更新链接。"
@@ -325,13 +518,17 @@ extension VPNModel {
         }
     }
 
-    func assignOutboundSlot(_ slot: UInt8, nodeID: String?) {
-        gladosError = nil
-        do {
-            try gladosStore.assignSlot(slot, nodeID: nodeID)
-            reloadGLaDOSState()
-        } catch {
-            gladosError = error.localizedDescription
+    func requestNotificationPermissionOnLaunchIfNeeded() async {
+        guard offlineSettingsRoot == nil else { return }
+        let center = UNUserNotificationCenter.current()
+        let authSettings = await center.notificationSettings()
+        if authSettings.authorizationStatus == .notDetermined {
+            let granted = await notificationService.requestPermission()
+            if !granted && settings.notificationSettings.isEnabled {
+                var updated = settings
+                updated.notificationSettings.isEnabled = false
+                try? applySettings(updated)
+            }
         }
     }
 

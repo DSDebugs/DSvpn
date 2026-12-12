@@ -67,6 +67,95 @@ extension VPNModel {
         }
     }
 
+    var isRunningGLaDOS: Bool {
+        if let running = runningSettings {
+            return running.protocolPreference == .glados
+        }
+        if let state = runtimeState {
+            return state.settings.protocolPreference == .glados
+        }
+        return settings.protocolPreference == .glados
+    }
+
+    var runningGLaDOSDisplayName: String? {
+        if let name = runtimeState?.gladosNodeName, !name.isEmpty { return name }
+        return activeGLaDOSNode?.localizedDisplayName
+    }
+
+    var runningProtocolBadgeLabel: String {
+        isRunningGLaDOS ? "AnyTLS" : (runtimeState?.endpoint.kind.label ?? selected.kind.label)
+    }
+
+    func beginGLaDOSSwitch(to node: AnyTLSNode, previousSettings: UserSettings) {
+        guard !switching else { return }
+        switching = true
+        invalidateVerification()
+        message = "正在切换至 AnyTLS 节点 (\(node.localizedDisplayName))"
+        switchingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await DisconnectedPreparation.run(
+                    disconnect: { await self.stopTunnelDisablingOnDemand() },
+                    waitUntilDisconnected: { try await self.waitUntilDisconnected() },
+                    prepare: { }
+                )
+                try Task.checkCancellation()
+                try await self.startGLaDOSTunnel(to: node)
+                try await self.waitForTunnel()
+                for _ in 0..<20 {
+                    self.refreshStatus()
+                    if self.runtimeState != nil { break }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+                let trace = try await self.verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+                self.markConnected(trace)
+                self.progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: "已切换至 AnyTLS 专线")
+                self.message = "已切换至 \(node.localizedDisplayName)"
+            } catch {
+                if !Task.isCancelled {
+                    if self.systemConnected { self.stopUnverifiedConnection() }
+                    self.fail(error)
+                }
+            }
+            self.switching = false
+            self.switchingTask = nil
+            self.endBackgroundExecution()
+            self.refreshStatus()
+        }
+    }
+
+    func beginWARPSwitchFromGLaDOS(previousSettings: UserSettings) {
+        guard !switching else { return }
+        switching = true
+        invalidateVerification()
+        message = "正在断开 AnyTLS 并切换至 \(settings.tunnelProtocol.label)"
+        switchingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await DisconnectedPreparation.run(
+                    disconnect: { await self.stopTunnelDisablingOnDemand() },
+                    waitUntilDisconnected: { try await self.waitUntilDisconnected() },
+                    prepare: { }
+                )
+                try Task.checkCancellation()
+                self.switching = false
+                self.switchingTask = nil
+                if self.cacheIsFresh, self.cache != nil {
+                    await self.connect()
+                } else {
+                    self.startPreparation(allowOptimization: true)
+                }
+                return
+            } catch {
+                if !Task.isCancelled { self.fail(error) }
+            }
+            self.switching = false
+            self.switchingTask = nil
+            self.endBackgroundExecution()
+            self.refreshStatus()
+        }
+    }
+
     func beginProtocolSwitch(to kind: WARPProtocol, previousSettings: UserSettings) {
         guard !switching else { return }
         let running = effectiveSettings
@@ -297,7 +386,7 @@ extension VPNModel {
 
     func verifyCurrentTunnel(minimumTimeout: Int = 6, allowFallback: Bool = true) async throws -> LiveNodeProbe.Trace {
         guard systemConnected, let runtime = runtimeState else { throw WARPError.message("无法读取隧道状态。") }
-        let trace = try await LiveNodeProbe.verify(settings: runtime.settings, minimumTimeout: minimumTimeout, allowFallback: allowFallback)
+        let trace = try await LiveNodeProbe.verify(settings: runtime.settings, minimumTimeout: minimumTimeout, expectWARP: runtime.settings.protocolPreference != .glados, allowFallback: allowFallback)
         try Task.checkCancellation()
         guard manager?.connection.status == .connected, runtimeState == runtime, !stoppingConnection else {
             throw WARPError.message("VPN 已断开。")
@@ -576,7 +665,8 @@ extension VPNModel {
                         if runtimeState != nil { break }
                         try? await Task.sleep(nanoseconds: 150_000_000)
                     }
-                    _ = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+                    let trace = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+                    markConnected(trace)
                 } catch {
                     if active { stopUnverifiedConnection() }
                     if !Task.isCancelled { fail(error) }

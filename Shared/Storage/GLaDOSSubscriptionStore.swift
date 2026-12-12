@@ -10,10 +10,11 @@ struct GLaDOSStoreSnapshot: Codable, Equatable, Sendable {
     var customGroups: [AnyTLSNodeGroup] = []
     var nodeGroupOverrides: [String: String] = [:]
     var selectionMode: AnyTLSSelectionMode?
+    var ruleBindings: [String: AnyTLSRuleTarget] = [:]
 
     enum CodingKeys: String, CodingKey {
         case subscriptions, manualNodes, slotAssignments, activeSubscriptionID
-        case customGroups, nodeGroupOverrides, selectionMode
+        case customGroups, nodeGroupOverrides, selectionMode, ruleBindings
     }
 
     init(
@@ -23,7 +24,8 @@ struct GLaDOSStoreSnapshot: Codable, Equatable, Sendable {
         activeSubscriptionID: String?,
         customGroups: [AnyTLSNodeGroup] = [],
         nodeGroupOverrides: [String: String] = [:],
-        selectionMode: AnyTLSSelectionMode? = nil
+        selectionMode: AnyTLSSelectionMode? = nil,
+        ruleBindings: [String: AnyTLSRuleTarget] = [:]
     ) {
         self.subscriptions = subscriptions
         self.manualNodes = manualNodes
@@ -32,6 +34,7 @@ struct GLaDOSStoreSnapshot: Codable, Equatable, Sendable {
         self.customGroups = customGroups
         self.nodeGroupOverrides = nodeGroupOverrides
         self.selectionMode = selectionMode
+        self.ruleBindings = ruleBindings
     }
 
     init(from decoder: Decoder) throws {
@@ -43,6 +46,7 @@ struct GLaDOSStoreSnapshot: Codable, Equatable, Sendable {
         customGroups = try c.decodeIfPresent([AnyTLSNodeGroup].self, forKey: .customGroups) ?? []
         nodeGroupOverrides = try c.decodeIfPresent([String: String].self, forKey: .nodeGroupOverrides) ?? [:]
         selectionMode = try c.decodeIfPresent(AnyTLSSelectionMode.self, forKey: .selectionMode)
+        ruleBindings = try c.decodeIfPresent([String: AnyTLSRuleTarget].self, forKey: .ruleBindings) ?? [:]
     }
 }
 
@@ -88,8 +92,29 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
 
     func allNodes() -> [AnyTLSNode] {
         lock.withLock { state in
-            let subNodes = state.subscriptions.flatMap(\.nodes)
-            return subNodes + state.manualNodes
+            let activeID = state.activeSubscriptionID ?? state.subscriptions.first?.id
+            let activeSubNodes = state.subscriptions.first(where: { $0.id == activeID })?.nodes ?? []
+            return activeSubNodes + state.manualNodes
+        }
+    }
+
+    func setActiveSubscription(id: String) throws {
+        try lock.withLock { state in
+            guard state.subscriptions.contains(where: { $0.id == id }) else { return }
+            var nextState = state
+            nextState.activeSubscriptionID = id
+            let validIDs = Set((nextState.subscriptions.first(where: { $0.id == id })?.nodes ?? []).map(\.id) + nextState.manualNodes.map(\.id))
+            if case .pinnedNode(let nid) = nextState.selectionMode, !validIDs.contains(nid) {
+                nextState.selectionMode = nil
+            }
+            if case .groupAutoFastest(let gid) = nextState.selectionMode {
+                let belongsToNewSub = gid.hasPrefix("sub:\(id):") || nextState.customGroups.contains(where: { $0.id == gid && $0.subscriptionID == id })
+                if !belongsToNewSub {
+                    nextState.selectionMode = nil
+                }
+            }
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
         }
     }
 
@@ -240,6 +265,21 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
             if nextState.activeSubscriptionID == id {
                 nextState.activeSubscriptionID = nextState.subscriptions.first?.id
             }
+            let removedCustomGroupIDs = Set(
+                nextState.customGroups.filter { $0.subscriptionID == id }.map(\.id)
+            )
+            nextState.customGroups.removeAll { $0.subscriptionID == id }
+            let subPrefix = "sub:\(id):"
+            nextState.ruleBindings = nextState.ruleBindings.filter { _, target in
+                if case .group(let gid) = target {
+                    return !removedCustomGroupIDs.contains(gid) && !gid.hasPrefix(subPrefix)
+                }
+                return true
+            }
+            if case .groupAutoFastest(let gid) = nextState.selectionMode,
+               (removedCustomGroupIDs.contains(gid) || gid.hasPrefix(subPrefix)) {
+                nextState.selectionMode = nil
+            }
             pruneDanglingSlotsLocked(&nextState)
             try persistLocked(nextState, secrets: nextSecrets)
 
@@ -268,8 +308,10 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
 
     func buildRustOutboundSlots() -> [RustOutboundSlotConfig] {
         lock.withLock { state in
+            let activeID = state.activeSubscriptionID ?? state.subscriptions.first?.id
+            let activeSubNodes = state.subscriptions.first(where: { $0.id == activeID })?.nodes ?? []
             let nodesByID = Dictionary(
-                (state.subscriptions.flatMap(\.nodes) + state.manualNodes).map { ($0.id, $0) },
+                (activeSubNodes + state.manualNodes).map { ($0.id, $0) },
                 uniquingKeysWith: { first, _ in first }
             )
             var configs: [RustOutboundSlotConfig] = []
@@ -307,19 +349,21 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
     }
 
     @discardableResult
-    func createCustomGroup(name: String) throws -> AnyTLSNodeGroup {
+    func createCustomGroup(name: String, subscriptionID: String? = nil) throws -> AnyTLSNodeGroup {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw NSError(domain: "GLaDOSSubscriptionStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "分组名称不能为空。"])
         }
         return try lock.withLock { state in
             var nextState = state
+            let targetSubID = subscriptionID ?? nextState.subscriptions.first?.id ?? AnyTLSNode.manualScopeID
             let group = AnyTLSNodeGroup(
                 id: "custom:\(UUID().uuidString)",
                 name: trimmed,
                 isSystem: false,
                 regionCode: nil,
-                sortOrder: 500 + nextState.customGroups.count
+                sortOrder: 500 + nextState.customGroups.count,
+                subscriptionID: targetSubID
             )
             nextState.customGroups.append(group)
             try persistLocked(nextState, secrets: secretPayload)
@@ -348,19 +392,58 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
             if case .groupAutoFastest(let gid) = nextState.selectionMode, gid == id {
                 nextState.selectionMode = nil
             }
+            nextState.ruleBindings = nextState.ruleBindings.filter {
+                if case .group(let gid) = $0.value { return gid != id }
+                return true
+            }
             try persistLocked(nextState, secrets: secretPayload)
             state = nextState
         }
     }
 
     func moveNode(id: String, toGroupID groupID: String?) throws {
+        try moveNodes(ids: [id], toGroupID: groupID)
+    }
+
+    func moveNodes(ids: [String], toGroupID groupID: String?) throws {
+        guard !ids.isEmpty else { return }
         try lock.withLock { state in
             var nextState = state
-            if let groupID {
-                nextState.nodeGroupOverrides[id] = groupID
-            } else {
-                nextState.nodeGroupOverrides.removeValue(forKey: id)
+            for id in ids {
+                if let groupID {
+                    nextState.nodeGroupOverrides[id] = groupID
+                } else {
+                    nextState.nodeGroupOverrides.removeValue(forKey: id)
+                }
             }
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+        }
+    }
+
+    func updateRuleBindings(for target: AnyTLSRuleTarget, selectedRuleIDs: Set<String>) throws {
+        try lock.withLock { state in
+            var nextState = state
+            // Remove previous bindings pointing to this target if unselected
+            nextState.ruleBindings = nextState.ruleBindings.filter { ruleID, existingTarget in
+                if existingTarget == target {
+                    return selectedRuleIDs.contains(ruleID)
+                }
+                return true
+            }
+            // Assign/transfer selected rules strictly 1-to-1 to this target
+            for ruleID in selectedRuleIDs {
+                nextState.ruleBindings[ruleID] = target
+            }
+            try persistLocked(nextState, secrets: secretPayload)
+            state = nextState
+        }
+    }
+
+    func replaceSlotAssignments(_ assignments: [UInt8: String]) throws {
+        try lock.withLock { state in
+            var nextState = state
+            nextState.slotAssignments = assignments.filter { (1...4).contains($0.key) }
             try persistLocked(nextState, secrets: secretPayload)
             state = nextState
         }
@@ -375,65 +458,133 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         }
     }
 
-    func resolvedGroups() -> [(group: AnyTLSNodeGroup, nodes: [AnyTLSNode])] {
+    struct ResolvedSubscriptionSection {
+        let scopeID: String
+        let title: String
+        let isManual: Bool
+        let groups: [(group: AnyTLSNodeGroup, nodes: [AnyTLSNode])]
+    }
+
+    func resolvedSubscriptionSections() -> [ResolvedSubscriptionSection] {
         lock.withLock { state in
-            let nodes = state.subscriptions.flatMap(\.nodes) + state.manualNodes
-            let customByID = Dictionary(uniqueKeysWithValues: state.customGroups.map { ($0.id, $0) })
+            let activeID = state.activeSubscriptionID ?? state.subscriptions.first?.id
+            let activeSubs = state.subscriptions.filter { $0.id == activeID }
+            var scopes: [(scopeID: String, title: String, isManual: Bool, nodes: [AnyTLSNode])] = activeSubs.map { sub in
+                let trimmed = sub.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (
+                    scopeID: sub.id,
+                    title: trimmed.isEmpty ? "AnyTLS 订阅" : trimmed,
+                    isManual: false,
+                    nodes: sub.nodes
+                )
+            }
+            if !state.manualNodes.isEmpty {
+                scopes.append((
+                    scopeID: AnyTLSNode.manualScopeID,
+                    title: "自建 / 手动节点",
+                    isManual: true,
+                    nodes: state.manualNodes
+                ))
+            }
 
-            var buckets: [String: [AnyTLSNode]] = [:]
-            var systemGroups: [String: AnyTLSNodeGroup] = [:]
-
-            for node in nodes {
-                let overrideID = state.nodeGroupOverrides[node.id]
-                let targetGroupID: String
-                if let overrideID, (overrideID == AnyTLSNode.pendingGroupID || overrideID.hasPrefix("region:") || customByID[overrideID] != nil) {
-                    targetGroupID = overrideID
-                } else {
-                    targetGroupID = node.defaultGroupID
-                }
-
-                if targetGroupID.hasPrefix("region:") {
-                    let code = String(targetGroupID.dropFirst("region:".count))
-                    if systemGroups[targetGroupID] == nil {
-                        systemGroups[targetGroupID] = AnyTLSNodeGroup(
-                            id: targetGroupID,
-                            name: "\(AnyTLSNode.regionDisplayName(for: code))节点",
-                            isSystem: true,
-                            regionCode: code,
-                            sortOrder: AnyTLSNode.regionSortOrder(for: code)
-                        )
+            let firstScopeID = scopes.first?.scopeID
+            return scopes.map { scope in
+                let scopeCustomGroups: [AnyTLSNodeGroup] = state.customGroups.filter { grp in
+                    if let subID = grp.subscriptionID {
+                        return subID == scope.scopeID
                     }
-                } else if targetGroupID == AnyTLSNode.pendingGroupID {
-                    systemGroups[targetGroupID] = AnyTLSNodeGroup.pendingGroup
+                    // Legacy global custom group migration: attach to first scope
+                    return scope.scopeID == firstScopeID
+                }
+                let customByID = Dictionary(uniqueKeysWithValues: scopeCustomGroups.map { ($0.id, $0) })
+
+                var buckets: [String: [AnyTLSNode]] = [:]
+                var systemGroups: [String: AnyTLSNodeGroup] = [:]
+
+                for node in scope.nodes {
+                    let overrideID = state.nodeGroupOverrides[node.id]
+                    let scopedPendingID = AnyTLSNode.scopedPendingGroupID(scopeID: scope.scopeID)
+                    let regionPrefix = "sub:\(scope.scopeID):region:"
+
+                    let targetGroupID: String
+                    if let overrideID, customByID[overrideID] != nil {
+                        targetGroupID = overrideID
+                    } else if let overrideID, overrideID == scopedPendingID || overrideID == AnyTLSNode.pendingGroupID {
+                        targetGroupID = scopedPendingID
+                    } else if let overrideID, overrideID.hasPrefix(regionPrefix) {
+                        targetGroupID = overrideID
+                    } else if let overrideID, overrideID.hasPrefix("region:") {
+                        let code = String(overrideID.dropFirst("region:".count))
+                        targetGroupID = AnyTLSNode.scopedRegionGroupID(scopeID: scope.scopeID, regionCode: code)
+                    } else if let code = node.effectiveRegionCode {
+                        targetGroupID = AnyTLSNode.scopedRegionGroupID(scopeID: scope.scopeID, regionCode: code)
+                    } else {
+                        targetGroupID = scopedPendingID
+                    }
+
+                    if targetGroupID.hasPrefix(regionPrefix) {
+                        let code = String(targetGroupID.dropFirst(regionPrefix.count))
+                        if systemGroups[targetGroupID] == nil {
+                            systemGroups[targetGroupID] = AnyTLSNodeGroup(
+                                id: targetGroupID,
+                                name: AnyTLSNode.regionDisplayName(for: code),
+                                isSystem: true,
+                                regionCode: code,
+                                sortOrder: AnyTLSNode.regionSortOrder(for: code),
+                                subscriptionID: scope.scopeID
+                            )
+                        }
+                    } else if targetGroupID == scopedPendingID {
+                        systemGroups[targetGroupID] = AnyTLSNodeGroup.pendingGroup(scopeID: scope.scopeID)
+                    }
+
+                    buckets[targetGroupID, default: []].append(node)
                 }
 
-                buckets[targetGroupID, default: []].append(node)
-            }
+                var orderedGroups: [AnyTLSNodeGroup] = []
+                orderedGroups.append(contentsOf: systemGroups.values.filter { !$0.isPendingGroup }.sorted {
+                    if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
+                    return $0.name < $1.name
+                })
+                orderedGroups.append(contentsOf: scopeCustomGroups.sorted { $0.sortOrder < $1.sortOrder })
+                let scopedPendingID = AnyTLSNode.scopedPendingGroupID(scopeID: scope.scopeID)
+                if systemGroups[scopedPendingID] != nil || !(buckets[scopedPendingID] ?? []).isEmpty {
+                    orderedGroups.append(AnyTLSNodeGroup.pendingGroup(scopeID: scope.scopeID))
+                }
 
-            var orderedGroups: [AnyTLSNodeGroup] = []
-            orderedGroups.append(contentsOf: systemGroups.values.filter { $0.id != AnyTLSNode.pendingGroupID }.sorted {
-                if $0.sortOrder != $1.sortOrder { return $0.sortOrder < $1.sortOrder }
-                return $0.name < $1.name
-            })
-            orderedGroups.append(contentsOf: state.customGroups.sorted { $0.sortOrder < $1.sortOrder })
-            if systemGroups[AnyTLSNode.pendingGroupID] != nil || !(buckets[AnyTLSNode.pendingGroupID] ?? []).isEmpty {
-                orderedGroups.append(AnyTLSNodeGroup.pendingGroup)
-            }
-
-            return orderedGroups.map { grp in
-                (group: grp, nodes: buckets[grp.id] ?? [])
+                let resolved = orderedGroups.map { grp in
+                    (group: grp, nodes: buckets[grp.id] ?? [])
+                }
+                return ResolvedSubscriptionSection(
+                    scopeID: scope.scopeID,
+                    title: scope.title,
+                    isManual: scope.isManual,
+                    groups: resolved
+                )
             }
         }
     }
 
+    func resolvedGroups() -> [(group: AnyTLSNodeGroup, nodes: [AnyTLSNode])] {
+        resolvedSubscriptionSections().flatMap(\.groups)
+    }
+
     private func pruneDanglingSlotsLocked(_ state: inout GLaDOSStoreSnapshot) {
-        let validIDs = Set(state.subscriptions.flatMap(\.nodes).map(\.id) + state.manualNodes.map(\.id))
+        let activeID = state.activeSubscriptionID ?? state.subscriptions.first?.id
+        let activeSubNodes = state.subscriptions.first(where: { $0.id == activeID })?.nodes ?? []
+        let validIDs = Set(activeSubNodes.map(\.id) + state.manualNodes.map(\.id))
         state.slotAssignments = state.slotAssignments.filter { slot, nodeID in
             (1...4).contains(slot) && validIDs.contains(nodeID)
         }
         state.nodeGroupOverrides = state.nodeGroupOverrides.filter { validIDs.contains($0.key) }
         if case .pinnedNode(let nid) = state.selectionMode, !validIDs.contains(nid) {
             state.selectionMode = nil
+        }
+        state.ruleBindings = state.ruleBindings.filter { _, target in
+            if case .node(let nid) = target {
+                return validIDs.contains(nid)
+            }
+            return true
         }
     }
 

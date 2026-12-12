@@ -162,7 +162,19 @@ struct ContentView: View {
             .sharedBackgroundVisibility(.hidden)
 
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if model.settings.accountMode != .personal {
+                if model.settings.protocolPreference == .glados {
+                    Button {
+                        Task { await model.refreshAllGLaDOSSubscriptionsAndMeasure() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
+                    .tint(.primary)
+                    .disabled(model.gladosImporting || model.gladosMeasuring || model.switching || model.authorizingVPN)
+                    .accessibilityLabel(t("刷新 AnyTLS 订阅并测速"))
+                    .accessibilityIdentifier("refreshAnyTLSButton")
+                } else if model.settings.accountMode != .personal {
                     Button {
                         activeHomeAlert = .resetIdentity
                     } label: {
@@ -315,7 +327,7 @@ struct ContentView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(DSTheme.emerald)
                                 .accessibilityIdentifier("homeConnectionStatus")
-                            Text(model.selected.kind.label)
+                            Text(model.runningProtocolBadgeLabel)
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 6)
@@ -328,7 +340,7 @@ struct ContentView: View {
                                 Image(systemName: "globe")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(DSTheme.sapphire)
-                                Text(location.regionTitle(in: model.settings.language))
+                                Text(model.isRunningGLaDOS ? (model.runningGLaDOSDisplayName ?? location.regionTitle(in: model.settings.language)) : location.regionTitle(in: model.settings.language))
                                     .font(.headline.weight(.bold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -366,7 +378,7 @@ struct ContentView: View {
                                 .buttonStyle(.plain)
                             }
                         } else {
-                            Text(model.nodeName(model.selected))
+                            Text(model.isRunningGLaDOS ? (model.runningGLaDOSDisplayName ?? t("AnyTLS 专线")) : model.nodeName(model.selected))
                                 .font(.headline.weight(.bold))
                                 .foregroundStyle(.primary)
                                 .accessibilityIdentifier("connectionLocation")
@@ -470,14 +482,6 @@ struct ContentView: View {
         }
         if model.scanning { return t("优选中…") }
         return t("点击连接")
-    }
-
-    private var heroTelemetryTileFill: Color {
-        isDark ? Color.white.opacity(0.06) : Color(red: 0.961, green: 0.969, blue: 0.984)
-    }
-
-    private var heroTelemetryTileStroke: Color {
-        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.04)
     }
 
     private var heroPrivacyControlBlock: some View {

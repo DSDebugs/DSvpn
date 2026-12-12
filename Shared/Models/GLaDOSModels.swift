@@ -164,22 +164,10 @@ struct AnyTLSNode: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    static func flagEmoji(for code: String?) -> String {
-        switch code?.uppercased() {
-        case "US": return "🇺🇸"
-        case "JP": return "🇯🇵"
-        case "SG": return "🇸🇬"
-        case "TW": return "🇹🇼"
-        case "HK": return "🇭🇰"
-        case "KR": return "🇰🇷"
-        case "UK", "GB": return "🇬🇧"
-        case "DE": return "🇩🇪"
-        case "FR": return "🇫🇷"
-        case "CA": return "🇨🇦"
-        case "AU": return "🇦🇺"
-        case "NL": return "🇳🇱"
-        default: return "🌐"
-        }
+    var regionBadgeCode: String {
+        let code = effectiveRegionCode?.uppercased() ?? ""
+        if code == "UK" { return "GB" }
+        return code.isEmpty ? "GL" : code
     }
 
     var effectiveRegionCode: String? {
@@ -191,19 +179,6 @@ struct AnyTLSNode: Codable, Equatable, Identifiable, Sendable {
             return Self.regionGroupID(for: code)
         }
         return Self.pendingGroupID
-    }
-
-    var hasAnyTLSTag: Bool {
-        let tokens = tag.uppercased().split { !$0.isLetter && !$0.isNumber }
-        return tokens.contains("TLS") || tokens.contains("ANYTLS")
-    }
-
-    var isDownloadNode: Bool {
-        tag.lowercased().contains("download")
-    }
-
-    var isBalancerNode: Bool {
-        tag.lowercased().contains("balancer")
     }
 
     /// 按 GLaDOS 节点命名规则转换为中文名称（保留序号与区分标识）
@@ -354,32 +329,59 @@ struct RustOutboundSlotConfig: Codable, Equatable, Sendable {
     }
 }
 
+extension AnyTLSNode {
+    static let manualScopeID = "__manual__"
+
+    static func scopedRegionGroupID(scopeID: String, regionCode: String) -> String {
+        "sub:\(scopeID):region:\(regionCode)"
+    }
+
+    static func scopedPendingGroupID(scopeID: String) -> String {
+        "sub:\(scopeID):pending"
+    }
+}
+
 struct AnyTLSNodeGroup: Codable, Equatable, Identifiable, Sendable {
     let id: String
     var name: String
     var isSystem: Bool
     var regionCode: String?
     var sortOrder: Int
+    var subscriptionID: String? = nil
 
-    var flagEmoji: String {
-        if id == AnyTLSNode.pendingGroupID {
-            return "📁"
-        }
-        return AnyTLSNode.flagEmoji(for: regionCode)
+    var isPendingGroup: Bool {
+        id == AnyTLSNode.pendingGroupID || id.hasSuffix(":pending")
     }
 
-    static var pendingGroup: AnyTLSNodeGroup {
+    static func pendingGroup(scopeID: String? = nil) -> AnyTLSNodeGroup {
         AnyTLSNodeGroup(
-            id: AnyTLSNode.pendingGroupID,
+            id: scopeID.map { AnyTLSNode.scopedPendingGroupID(scopeID: $0) } ?? AnyTLSNode.pendingGroupID,
             name: "待定分组",
             isSystem: true,
             regionCode: nil,
-            sortOrder: 9000
+            sortOrder: 9000,
+            subscriptionID: scopeID
         )
+    }
+
+    static var pendingGroup: AnyTLSNodeGroup {
+        pendingGroup(scopeID: nil)
     }
 }
 
 enum AnyTLSSelectionMode: Codable, Equatable, Sendable {
     case groupAutoFastest(groupID: String)
     case pinnedNode(nodeID: String)
+}
+
+enum AnyTLSRuleTarget: Codable, Equatable, Hashable, Sendable, Identifiable {
+    case group(id: String)
+    case node(id: String)
+
+    var id: String {
+        switch self {
+        case .group(let id): return "group:\(id)"
+        case .node(let id): return "node:\(id)"
+        }
+    }
 }

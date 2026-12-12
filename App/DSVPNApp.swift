@@ -19,6 +19,7 @@ struct DSVPNApp: App {
                 .tint(DSTheme.sapphire)
                 .task {
                     await model.prepare()
+                    await model.requestNotificationPermissionOnLaunchIfNeeded()
                 }
                 .task(id: scenePhase == .active) {
                     guard scenePhase == .active else { return }

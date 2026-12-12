@@ -13,7 +13,6 @@ final class VPNModel {
     var selected = WARPEndpoint.placeholder(for: UserSettings())
     var settings = UserSettings()
     var routingLastUpdated: Date?
-    var routingDownloading = false
     var splitRuleConfig: SplitRuleConfig = SplitRuleStore.shared.loadConfig()
     var updatingSplitRules = false
     var compilingSplitRules = false
@@ -77,11 +76,23 @@ final class VPNModel {
         var id: String { group.id }
     }
 
+    struct GLaDOSSubscriptionGroupSection: Identifiable, Equatable {
+        let scopeID: String
+        let title: String
+        let isManual: Bool
+        let groups: [GLaDOSGroupSection]
+        var id: String { scopeID }
+        var totalNodeCount: Int { groups.reduce(0) { $0 + $1.nodes.count } }
+    }
+
     var gladosSubscriptions: [GLaDOSSubscriptionBundle] = []
+    var gladosActiveSubscriptionID: String?
     var gladosManualNodes: [AnyTLSNode] = []
     var gladosSlotAssignments: [UInt8: String] = [:]
     var gladosGroups: [GLaDOSGroupSection] = []
+    var gladosSubscriptionSections: [GLaDOSSubscriptionGroupSection] = []
     var gladosSelectionMode: AnyTLSSelectionMode?
+    var gladosRuleBindings: [String: AnyTLSRuleTarget] = [:]
     var gladosLatenciesMs: [String: Int] = [:]
     var gladosMeasuring = false
     var gladosImporting = false
@@ -118,10 +129,6 @@ final class VPNModel {
     var selectionUnavailable: Bool { switching || scanning || measuring || disconnectingForOptimization || active && !connected }
     var nodeSwitchingUnavailable: Bool { switching || measuring || disconnectingForOptimization || (active && !connected && !restoredVerificationDegraded) }
     var canChangeProtocol: Bool { !switching && !measuring && !disconnectingForOptimization && (!active || connected) }
-    var routingUsesGlobalFallback: Bool {
-        guard settings.routing.mode == .split else { return false }
-        return routingLastUpdated == nil || connected && runtimeState?.routingRevision == nil
-    }
     var canOptimize: Bool {
         initialized && !switching && !measuring && !disconnectingForOptimization && (!active || connected)
     }
@@ -386,12 +393,6 @@ final class VPNModel {
         }
     }
 
-    func selectProtocol(_ kind: WARPProtocol) {
-        guard canChangeProtocol, kind != settings.tunnelProtocol else { return }
-        var value = settings; value.tunnelProtocol = kind
-        do { try applySettings(value) } catch { fail(error) }
-    }
-
     func selectProtocolPreference(_ preference: UserSettings.ProtocolPreference) {
         guard canChangeProtocol, preference != settings.protocolPreference else { return }
         var value = settings
@@ -413,16 +414,6 @@ final class VPNModel {
         guard mode != settings.routing.mode else { return }
         var value = settings
         value.routing.mode = mode
-        do { try applySettings(value) } catch { fail(error) }
-    }
-
-    func selectAddressFamily(_ family: IPAddressFamily) {
-        var value = settings; value.addressFamily = family
-        do { try applySettings(value) } catch { fail(error) }
-    }
-
-    func setTheme(_ theme: UserSettings.Theme) {
-        var value = settings; value.theme = theme
         do { try applySettings(value) } catch { fail(error) }
     }
 
@@ -470,8 +461,18 @@ final class VPNModel {
             return
         }
         if active {
-            if preferenceChanged && (old.protocolPreference == .glados || value.protocolPreference == .glados) {
-                message = "协议偏好已保存，断开重连后生效"
+            if preferenceChanged && value.protocolPreference == .glados {
+                if let gladosNode = activeGLaDOSNode {
+                    beginGLaDOSSwitch(to: gladosNode, previousSettings: old)
+                } else {
+                    try? old.save(root: offlineSettingsRoot)
+                    settings = old
+                    errorMessage = "请先在「设置 -> 高级选项 -> AnyTLS 节点」导入订阅或添加节点。"
+                }
+                return
+            } else if preferenceChanged && old.protocolPreference == .glados && value.protocolPreference != .glados {
+                beginWARPSwitchFromGLaDOS(previousSettings: old)
+                return
             } else if preferenceChanged && value.protocolPreference == .auto {
                 let sibling: WARPProtocol = (value.tunnelProtocol == .awg) ? .wg : .awg
                 if !hasValidCache(for: sibling, family: addressFamily, settings: effectiveSettings) {

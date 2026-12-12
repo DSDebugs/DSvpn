@@ -2005,6 +2005,7 @@ async fn run_engine_loop(
 
             _ = wg_tick.tick() => {
                 if !is_sleeping {
+                    let mut trigger_auto_rebind = false;
                     if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
                         match t.update_timers(&mut wg_enc_buf) {
                             TunnResult::WriteToNetwork(enc) => {
@@ -2012,7 +2013,14 @@ async fn run_engine_loop(
                                 if let Err(ref e) = sock.send(enc).await {
                                     stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
                                     push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", format!("send: {e}"));
+                                    if is_interface_send_error(e) {
+                                        udp_send_err_streak = udp_send_err_streak.saturating_add(1);
+                                        if udp_send_err_streak >= 2 && last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                            trigger_auto_rebind = true;
+                                        }
+                                    }
                                 } else {
+                                    udp_send_err_streak = 0;
                                     stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -2021,6 +2029,29 @@ async fn run_engine_loop(
                                 push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                             }
                             _ => {}
+                        }
+                    }
+                    if trigger_auto_rebind {
+                        udp_send_err_streak = 0;
+                        last_auto_rebind = Instant::now();
+                        udp_nat.clear();
+                        if if_index > 0 {
+                            if_index = 0;
+                            if_idx_atomic.store(0, Ordering::Relaxed);
+                        }
+                        if let Some(addr) = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port).parse().ok() {
+                            if let Ok(u) = connect_direct_udp(addr, if_index).await {
+                                warp_udp = Some(Arc::new(u));
+                                if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
+                                    let mut hs = [0u8; 256];
+                                    if let TunnResult::WriteToNetwork(hpkt) = t.format_handshake_initiation(&mut hs, false) {
+                                        stamp_reserved(hpkt, cfg.reserved);
+                                        let _ = sock.send(hpkt).await;
+                                        stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                push_error_log(&error_logs, &error_throttle, start_instant, "udp_io", "auto-rebind after timer send error".to_string());
+                            }
                         }
                     }
                 }
