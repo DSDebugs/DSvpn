@@ -216,9 +216,10 @@ final class TunnelSwitchTests: XCTestCase {
         table.clear(appRejected.id)
         XCTAssertNil(table.entries[appRejected.id])
 
-        // Entries older than TTL expire automatically.
+        // Entries older than TTL expire automatically (current was marked at 120, appRejected at 100).
         table.markFailed([appRejected.id], now: 100)
-        XCTAssertEqual(table.activeIDs(now: 699), [appRejected.id])
-        XCTAssertTrue(table.activeIDs(now: 700).isEmpty)
+        XCTAssertEqual(Set(table.activeIDs(now: 699)), Set([appRejected.id, current.id]))
+        XCTAssertEqual(table.activeIDs(now: 700), [current.id])
+        XCTAssertTrue(table.activeIDs(now: 720).isEmpty)
     }
 }
