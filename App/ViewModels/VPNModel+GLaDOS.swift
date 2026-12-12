@@ -13,6 +13,20 @@ extension VPNModel {
         gladosSubscriptions.flatMap(\.nodes) + gladosManualNodes
     }
 
+    var activeGLaDOSNode: AnyTLSNode? {
+        if let id = settings.selectedGLaDOSNodeID,
+           let found = allGLaDOSNodes.first(where: { $0.id == id }) {
+            return found
+        }
+        return allGLaDOSNodes.first
+    }
+
+    func selectGLaDOSNode(_ node: AnyTLSNode) {
+        var value = settings
+        value.selectedGLaDOSNodeID = node.id
+        do { try applySettings(value) } catch { fail(error) }
+    }
+
     var pinnedOutboundSlotCount: Int {
         gladosSlotAssignments.keys.filter { (1...4).contains($0) }.count
     }
@@ -92,6 +106,11 @@ extension VPNModel {
             reloadGLaDOSState()
         } catch {
             gladosError = error.localizedDescription
+            await notifyImportantEvent(
+                key: "sub_update_fail_\(id)",
+                title: "AnyTLS 订阅更新失败",
+                body: error.localizedDescription
+            )
         }
     }
 
@@ -137,41 +156,19 @@ extension VPNModel {
         await notificationService.postTestNotification(settings: settings.notificationSettings)
     }
 
-    func evaluateNotificationTriggersIfNeeded(now: Date = Date()) async {
+    func notifyImportantEvent(key: String, title: String, body: String, now: Date = Date()) async {
         let notif = settings.notificationSettings
-        guard notif.isEnabled, connected else { return }
+        guard notif.isEnabled else { return }
+        _ = await notificationService.postImportantAlert(
+            key: key,
+            title: title,
+            body: body,
+            settings: notif,
+            now: now
+        )
+    }
 
-        if notif.trafficMilestoneEnabled {
-            let stepBytes = UInt64(max(50, notif.trafficMilestoneMB)) * 1024 * 1024
-            let current = todayTrafficBytes
-            if current >= lastTrafficMilestoneBytes + stepBytes {
-                lastTrafficMilestoneBytes = (current / stepBytes) * stepBytes
-                let mb = Double(current) / (1024.0 * 1024.0)
-                let body = String(format: "今日累计流量已达 %.0f MB · 主线路 %@", mb, selected.address)
-                _ = await notificationService.postStatusReport(
-                    title: "DSVPN 流量播报",
-                    body: body,
-                    settings: notif,
-                    now: now
-                )
-                return
-            }
-        }
-
-        if notif.periodicReportEnabled {
-            let interval = TimeInterval(max(5, notif.periodicIntervalMinutes) * 60)
-            if lastPeriodicReportAt == nil || now.timeIntervalSince(lastPeriodicReportAt!) >= interval {
-                lastPeriodicReportAt = now
-                let latencyText = connectionLatency.map { "\($0) ms" } ?? "--"
-                let mb = Double(todayTrafficBytes) / (1024.0 * 1024.0)
-                let body = String(format: "延迟 %@ · 今日已用 %.1f MB · %@ 槽位已绑定", latencyText, mb, "\(pinnedOutboundSlotCount)/4")
-                _ = await notificationService.postStatusReport(
-                    title: "DSVPN 连接状态",
-                    body: body,
-                    settings: notif,
-                    now: now
-                )
-            }
-        }
+    func evaluateNotificationTriggersIfNeeded(now: Date = Date()) async {
+        // Periodic & traffic milestone reports removed per simplified important-event design.
     }
 }

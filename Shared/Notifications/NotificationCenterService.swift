@@ -13,8 +13,27 @@ protocol NotificationDelivering: Sendable {
     func schedule(identifier: String, title: String, body: String, sound: Bool) async -> Bool
 }
 
+final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = ForegroundNotificationDelegate()
+
+    static func installIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        if center.delegate == nil {
+            center.delegate = shared
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+}
+
 struct UNUserNotificationCenterAdapter: NotificationDelivering {
     func requestAuthorization() async -> Bool {
+        ForegroundNotificationDelegate.installIfNeeded()
         do {
             return try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
         } catch {
@@ -23,16 +42,27 @@ struct UNUserNotificationCenterAdapter: NotificationDelivering {
     }
 
     func schedule(identifier: String, title: String, body: String, sound: Bool) async -> Bool {
+        ForegroundNotificationDelegate.installIfNeeded()
+        let center = UNUserNotificationCenter.current()
+
+        var authStatus = await center.notificationSettings().authorizationStatus
+        if authStatus == .notDetermined {
+            _ = await requestAuthorization()
+            authStatus = await center.notificationSettings().authorizationStatus
+        }
+        guard authStatus == .authorized || authStatus == .provisional || authStatus == .ephemeral else {
+            return false
+        }
+
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         if sound {
             content.sound = .default
         }
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.2, repeats: false)
-        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         do {
-            try await UNUserNotificationCenter.current().add(request)
+            try await center.add(request)
             return true
         } catch {
             return false
@@ -96,9 +126,7 @@ final class NotificationCenterService: @unchecked Sendable {
         settings: UserSettings.NotificationSettings,
         now: Date = Date()
     ) async -> Bool {
-        guard settings.isEnabled,
-              settings.importantAlertsEnabled,
-              !isWithinQuietHours(date: now, settings: settings) else {
+        guard settings.isEnabled, settings.importantAlertsEnabled else {
             return false
         }
         let id = "\(Self.importantAlertPrefix)\(key)"
@@ -107,10 +135,11 @@ final class NotificationCenterService: @unchecked Sendable {
 
     @discardableResult
     func postTestNotification(settings: UserSettings.NotificationSettings) async -> Bool {
+        let uniqueID = "\(Self.testIdentifier).\(Int(Date().timeIntervalSince1970 * 1000))"
         return await deliverer.schedule(
-            identifier: Self.testIdentifier,
+            identifier: uniqueID,
             title: "DSVPN 通知测试",
-            body: "通道 B 系统弹窗提醒已就绪，状态播报与重要告警将通过横幅送达。",
+            body: "系统弹窗提醒已就绪，异常断线、节点阻断等重要事件将通过横幅送达。",
             sound: settings.soundEnabled
         )
     }

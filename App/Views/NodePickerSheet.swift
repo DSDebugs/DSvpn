@@ -19,6 +19,9 @@ struct NodePickerSheet: View {
                         liveExitSummaryCard
                     }
 
+                    if model.settings.protocolPreference == .glados {
+                        gladosNodeSection
+                    } else {
                     // 2. Automatic Selection Toggle Card
                     automaticToggleCard
 
@@ -119,6 +122,7 @@ struct NodePickerSheet: View {
                             }
                         }
                     }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
@@ -133,6 +137,14 @@ struct NodePickerSheet: View {
                     Button(t("完成")) { dismiss() }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
+                    if model.settings.protocolPreference == .glados {
+                        NavigationLink {
+                            GLaDOSSubscriptionsView(model: model)
+                        } label: {
+                            Image(systemName: "plus.circle")
+                                .font(.body)
+                        }
+                    } else {
                     Button {
                         model.refreshFromNodePicker()
                     } label: {
@@ -145,6 +157,7 @@ struct NodePickerSheet: View {
                     }
                     .disabled(!model.canRefreshFromNodePicker)
                     .accessibilityIdentifier("latencyTestButton")
+                    }
                 }
             }
         }
@@ -432,5 +445,96 @@ struct NodePickerSheet: View {
                         lineWidth: highlighted ? 1.5 : 1
                     )
             )
+    }
+
+    private var gladosNodeSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(t("AnyTLS 节点"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(model.allGLaDOSNodes.count) \(t("条"))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 4)
+
+            if model.allGLaDOSNodes.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text(t("暂无 GLaDOS AnyTLS 节点"))
+                        .font(.subheadline.weight(.semibold))
+                    Text(t("导入订阅链接或手动添加 AnyTLS 节点后即可作为主线路连接。"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    NavigationLink {
+                        GLaDOSSubscriptionsView(model: model)
+                    } label: {
+                        Text(t("前往导入订阅"))
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(Capsule().fill(DSTheme.sapphire))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(24)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color(.secondarySystemGroupedBackground))
+                )
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(model.allGLaDOSNodes) { node in
+                        let isSelected = model.activeGLaDOSNode?.id == node.id
+                        Button {
+                            model.selectGLaDOSNode(node)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isSelected ? DSTheme.emerald : .secondary)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(node.tag)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(verbatim: "\(node.server):\(node.port)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if node.trafficMultiplier > 1.0 {
+                                    Text("\(Int(node.trafficMultiplier))x")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                }
+                            }
+                            .padding(14)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(Color(.secondarySystemGroupedBackground))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                            .strokeBorder(isSelected ? DSTheme.emerald.opacity(0.45) : Color.clear, lineWidth: 1)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
     }
 }

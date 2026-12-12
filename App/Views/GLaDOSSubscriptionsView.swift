@@ -7,6 +7,8 @@ struct GLaDOSSubscriptionsView: View {
     @State private var urlInput = ""
     @State private var contentInput = ""
     @State private var nameInput = ""
+    @State private var pendingDeleteSubscription: GLaDOSSubscriptionBundle?
+    @State private var pendingDeleteNode: AnyTLSNode?
 
     private enum ImportMode: String, CaseIterable, Identifiable {
         case subscriptionURL = "订阅链接"
@@ -22,6 +24,17 @@ struct GLaDOSSubscriptionsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
                     slotOverviewCard
+
+                    if model.gladosImporting {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在同步 GLaDOS 订阅…")
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                        .padding(.horizontal, 6)
+                    }
 
                     if let err = model.gladosError, !err.isEmpty {
                         Text(err)
@@ -39,7 +52,7 @@ struct GLaDOSSubscriptionsView: View {
             }
             .scrollIndicators(.hidden)
         }
-        .navigationTitle("GLaDOS · AnyTLS 线路")
+        .navigationTitle("AnyTLS 节点")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -58,6 +71,42 @@ struct GLaDOSSubscriptionsView: View {
         .sheet(isPresented: $showImportSheet) {
             importSheet
                 .preferredColorScheme(model.settings.theme.colorScheme)
+        }
+        .alert(
+            "确认删除订阅",
+            isPresented: Binding(
+                get: { pendingDeleteSubscription != nil },
+                set: { if !$0 { pendingDeleteSubscription = nil } }
+            ),
+            presenting: pendingDeleteSubscription
+        ) { sub in
+            Button("取消", role: .cancel) {
+                pendingDeleteSubscription = nil
+            }
+            Button("删除", role: .destructive) {
+                model.deleteGLaDOSSubscription(id: sub.id)
+                pendingDeleteSubscription = nil
+            }
+        } message: { sub in
+            Text("确定删除订阅「\(sub.name)」及其包含的 \(sub.nodes.count) 个节点吗？已绑定的分流槽位将自动解除。")
+        }
+        .alert(
+            "确认删除节点",
+            isPresented: Binding(
+                get: { pendingDeleteNode != nil },
+                set: { if !$0 { pendingDeleteNode = nil } }
+            ),
+            presenting: pendingDeleteNode
+        ) { node in
+            Button("取消", role: .cancel) {
+                pendingDeleteNode = nil
+            }
+            Button("删除", role: .destructive) {
+                model.deleteGLaDOSNode(id: node.id)
+                pendingDeleteNode = nil
+            }
+        } message: { node in
+            Text("确定删除节点「\(node.tag)」吗？若已绑定到分流槽位将自动解除。")
         }
     }
 
@@ -156,7 +205,7 @@ struct GLaDOSSubscriptionsView: View {
                             .disabled(model.gladosImporting)
 
                             Button(role: .destructive) {
-                                model.deleteGLaDOSSubscription(id: sub.id)
+                                pendingDeleteSubscription = sub
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.subheadline)
@@ -218,7 +267,7 @@ struct GLaDOSSubscriptionsView: View {
                                 }
                                 Divider()
                                 Button("删除节点", role: .destructive) {
-                                    model.deleteGLaDOSNode(id: node.id)
+                                    pendingDeleteNode = node
                                 }
                             } label: {
                                 Image(systemName: "ellipsis.circle")

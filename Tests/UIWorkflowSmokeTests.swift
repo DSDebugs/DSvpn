@@ -32,6 +32,9 @@ final class UIWorkflowSmokeTests: XCTestCase {
         XCTAssertEqual(model.settings.protocolPreference.concreteProtocol, .awg)
         model.settings.protocolPreference = .wg
         XCTAssertEqual(model.settings.protocolPreference.concreteProtocol, .wg)
+        model.settings.protocolPreference = .glados
+        XCTAssertNil(model.settings.protocolPreference.concreteProtocol)
+        XCTAssertEqual(UserSettings.ProtocolPreference.allCases.count, 4)
 
         model.settings.routing.mode = .split
         XCTAssertEqual(model.settings.routing.mode, .split)
@@ -44,6 +47,39 @@ final class UIWorkflowSmokeTests: XCTestCase {
         XCTAssertTrue(model.settings.autoFailover)
 
         hostLayoutSmoke(ContentView(model: model))
+
+        let anytlsNode = AnyTLSNode(
+            tag: "JP-Test",
+            server: "1.2.3.4",
+            port: 2577,
+            password: "pw",
+            sni: "example.com"
+        )
+        var gladosSettings = UserSettings()
+        gladosSettings.protocolPreference = .glados
+        gladosSettings.routing.mode = .global
+        let plan = try? TunnelNetworkSettings.makeAnyTLSNativeL3Plan(
+            node: anytlsNode,
+            mtu: 1280,
+            preferences: gladosSettings,
+            policy: .global,
+            useL4FakeIP: true
+        )
+        XCTAssertNotNil(plan)
+        XCTAssertEqual(plan?.settings.ipv4Settings?.addresses, ["172.16.0.2"])
+
+        var gladosV6 = gladosSettings
+        gladosV6.addressFamily = .ipv6
+        let planV6 = try? TunnelNetworkSettings.makeAnyTLSNativeL3Plan(
+            node: anytlsNode,
+            mtu: 1280,
+            preferences: gladosV6,
+            policy: .global,
+            resolvedServerIPs: ["1.2.3.4", "2001:db8::1"],
+            useL4FakeIP: true
+        )
+        XCTAssertNotNil(planV6)
+        XCTAssertEqual(planV6?.settings.ipv6Settings?.addresses, ["fd00::2"])
     }
 
     func testSplitRulesViewOrderingAndToggleSmoke() {

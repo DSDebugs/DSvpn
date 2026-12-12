@@ -149,7 +149,7 @@ struct SettingsView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 glassBadge(systemName: "externaldrive.connected.to.line.below.fill", tint: .purple)
-                                Text("GLaDOS · AnyTLS 线路")
+                                Text("AnyTLS 节点")
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(Color(.label))
                                 Spacer(minLength: 10)
@@ -166,29 +166,72 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("gladosSubscriptionsRow")
 
-                        hairlineDivider
+                    }
 
-                        NavigationLink {
-                            NotificationSettingsView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                glassBadge(systemName: "bell.badge.fill", tint: .orange)
-                                Text("通知提醒")
+                    // Section 1.5: 通知提醒（默认重要事件 + 临时测试按钮）
+                    sectionGroup("通知提醒") {
+                        HStack(spacing: 12) {
+                            glassBadge(systemName: "bell.badge.fill", tint: .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("重要事件弹窗通知")
                                     .font(.body.weight(.medium))
                                     .foregroundStyle(Color(.label))
-                                Spacer(minLength: 10)
-                                Text(model.settings.notificationSettings.isEnabled ? "已开启" : "已关闭")
-                                    .font(.subheadline)
+                                Text("默认推送异常断线、节点阻断、线路失效与订阅更新失败")
+                                    .font(.caption)
                                     .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                chevronIcon
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { model.settings.notificationSettings.isEnabled },
+                                    set: { newValue in
+                                        var updated = model.settings
+                                        updated.notificationSettings.isEnabled = newValue
+                                        updated.notificationSettings.importantAlertsEnabled = true
+                                        try? model.applySettings(updated)
+                                        if newValue {
+                                            Task {
+                                                let granted = await model.enableNotificationsAndRequestPermission()
+                                                if !granted {
+                                                    var reverted = model.settings
+                                                    reverted.notificationSettings.isEnabled = false
+                                                    try? model.applySettings(reverted)
+                                                }
+                                            }
+                                        }
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .tint(DSTheme.emerald)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .accessibilityIdentifier("importantNotificationToggle")
+
+                        hairlineDivider
+
+                        Button {
+                            Task {
+                                let ok = await model.sendTestNotification()
+                                model.message = ok ? "已发送测试弹窗通知，请留意顶部横幅" : "未获得系统通知权限，请在 iOS 设置中开启"
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                glassBadge(systemName: "paperplane.fill", tint: DSTheme.sapphire)
+                                Text("发送测试弹窗通知（临时测试）")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(DSTheme.sapphire)
+                                Spacer(minLength: 8)
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
+                            .padding(.vertical, 12)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityIdentifier("notificationSettingsRow")
+                        .accessibilityIdentifier("sendTestNotificationButton")
                     }
 
                     // Section 2: 优选与连接

@@ -144,25 +144,39 @@ struct NotificationSettingsView: View {
 
                             if model.settings.notificationSettings.quietHoursEnabled {
                                 hairlineDivider
-                                HStack {
+                                HStack(spacing: 8) {
                                     Text("勿扰区间")
                                         .font(.subheadline)
-                                    Spacer()
-                                    Picker("开始", selection: notifBinding.quietStartHour) {
-                                        ForEach(0..<24, id: \.self) { h in
-                                            Text(String(format: "%02d:00", h)).tag(h)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Spacer(minLength: 8)
+                                    HStack(spacing: 4) {
+                                        Picker("开始", selection: notifBinding.quietStartHour) {
+                                            ForEach(0..<24, id: \.self) { h in
+                                                Text(String(format: "%02d:00", h))
+                                                    .monospacedDigit()
+                                                    .tag(h)
+                                            }
                                         }
-                                    }
-                                    .pickerStyle(.menu)
-                                    Text("至")
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                    Picker("结束", selection: notifBinding.quietEndHour) {
-                                        ForEach(0..<24, id: \.self) { h in
-                                            Text(String(format: "%02d:00", h)).tag(h)
+                                        .pickerStyle(.menu)
+                                        .labelsHidden()
+                                        .fixedSize(horizontal: true, vertical: false)
+
+                                        Text("至")
+                                            .font(.caption)
+                                            .foregroundStyle(Color(.secondaryLabel))
+                                            .fixedSize(horizontal: true, vertical: false)
+
+                                        Picker("结束", selection: notifBinding.quietEndHour) {
+                                            ForEach(0..<24, id: \.self) { h in
+                                                Text(String(format: "%02d:00", h))
+                                                    .monospacedDigit()
+                                                    .tag(h)
+                                            }
                                         }
+                                        .pickerStyle(.menu)
+                                        .labelsHidden()
+                                        .fixedSize(horizontal: true, vertical: false)
                                     }
-                                    .pickerStyle(.menu)
                                 }
                                 .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
                                 .padding(.vertical, 10)

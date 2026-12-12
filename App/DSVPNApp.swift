@@ -6,6 +6,7 @@ struct DSVPNApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        ForegroundNotificationDelegate.installIfNeeded()
         BackgroundRefreshManager.shared.register(model: VPNModel.shared)
     }
 

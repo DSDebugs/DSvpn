@@ -386,7 +386,11 @@ final class VPNModel {
         guard canChangeProtocol, preference != settings.protocolPreference else { return }
         var value = settings
         value.protocolPreference = preference
-        if let concrete = preference.concreteProtocol {
+        if preference == .glados {
+            if value.selectedGLaDOSNodeID == nil {
+                value.selectedGLaDOSNodeID = activeGLaDOSNode?.id
+            }
+        } else if let concrete = preference.concreteProtocol {
             value.tunnelProtocol = concrete
         } else {
             autoProtocolAttempted.removeAll()
@@ -456,7 +460,9 @@ final class VPNModel {
             return
         }
         if active {
-            if preferenceChanged && value.protocolPreference == .auto {
+            if preferenceChanged && (old.protocolPreference == .glados || value.protocolPreference == .glados) {
+                message = "协议偏好已保存，断开重连后生效"
+            } else if preferenceChanged && value.protocolPreference == .auto {
                 let sibling: WARPProtocol = (value.tunnelProtocol == .awg) ? .wg : .awg
                 if !hasValidCache(for: sibling, family: addressFamily, settings: effectiveSettings) {
                     message = "另一协议暂无缓存，断开后将自动补测并择优"
@@ -476,7 +482,8 @@ final class VPNModel {
             selected = WARPEndpoint.placeholder(for: value)
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
         }
-        if changed || old.cacheLifetime != value.cacheLifetime || (preferenceChanged && value.protocolPreference == .auto) {
+        if value.protocolPreference != .glados,
+           (changed || old.cacheLifetime != value.cacheLifetime || (preferenceChanged && value.protocolPreference == .auto)) {
             settingsDebounceTask?.cancel()
             let allowOpt = foreground && settings.autoConnectAfterOptimization
             settingsDebounceTask = Task { @MainActor [weak self] in

@@ -282,7 +282,11 @@ extension VPNModel {
                runtimeState?.sessionID == state.sessionID, runtimeState?.endpoint == state.endpoint { verifiedRuntime = state }
             else { clearConnectionVerification() }
         }
-        runtimeState = state; runningSettings = state.settings; selected = state.endpoint; automaticSelection = state.automatic
+        runtimeState = state; runningSettings = state.settings
+        if state.settings.protocolPreference != .glados {
+            selected = state.endpoint
+        }
+        automaticSelection = state.automatic
     }
     func invalidateVerification() { verificationID = UUID(); verifying = false; trace = "" }
 
@@ -542,6 +546,45 @@ extension VPNModel {
         }
         guard !preparingApp, !authorizingVPN, connectionTask == nil, !measuring, !switching, !disconnectingForOptimization, !active else { return }
         errorMessage = nil
+        if settings.protocolPreference == .glados {
+            guard let gladosNode = activeGLaDOSNode else {
+                errorMessage = "请先在「设置 -> AnyTLS 节点」导入订阅或添加节点。"
+                return
+            }
+            hideOptimizationStatus = true
+            completedOptimizationStage = nil
+            connectionProgress = "正在连接"
+            userInitiatedConnectPending = true
+            stoppingConnection = false
+            authorizingVPN = true
+            connectionTask = Task { [weak self] in
+                guard let self else { return }
+                if needsInitialSplitRuleSync {
+                    connectionProgress = "正在同步分流规则"
+                    _ = await refreshAllSplitRules(onlyDue: true)
+                }
+                defer {
+                    authorizingVPN = false; connectionTask = nil; connectionProgress = nil
+                    endBackgroundExecution()
+                }
+                do {
+                    try await startGLaDOSTunnel(to: gladosNode)
+                    authorizingVPN = false
+                    try await waitForTunnel()
+                    for _ in 0..<20 {
+                        refreshStatus()
+                        if runtimeState != nil { break }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    _ = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+                } catch {
+                    if active { stopUnverifiedConnection() }
+                    if !Task.isCancelled { fail(error) }
+                }
+            }
+            await connectionTask?.value
+            return
+        }
         guard cacheIsFresh, let cache else {
             startPreparation()
             if scanning {
@@ -591,6 +634,67 @@ extension VPNModel {
 
     func waitForTunnel() async throws {
         try await VPNConnectionAwaiter.wait(status: { self.manager?.connection.status ?? .invalid }, refresh: { self.refreshStatus() })
+    }
+
+    func startGLaDOSTunnel(to node: AnyTLSNode) async throws {
+        stopTask?.cancel()
+        stopTask = nil
+        trace = ""
+        let preferences = settings.connectionSettings
+        let encodedSettings = try JSONEncoder().encode(preferences)
+        let encodedNode = try JSONEncoder().encode(node)
+
+        func configure(_ target: NETunnelProviderManager) {
+            let config = NETunnelProviderProtocol()
+            config.providerBundleIdentifier = WARPConfiguration.providerID
+            config.serverAddress = "\(node.server):\(node.port)"
+            config.providerConfiguration = [
+                "primaryKind": "glados",
+                "gladosNode": encodedNode,
+                "family": preferences.addressFamily.rawValue,
+                "settings": encodedSettings,
+                "sessionID": UUID().uuidString,
+                "automatic": false,
+                "appGroup": AppIdentity.effectiveAppGroup
+            ]
+            config.disconnectOnSleep = false
+            let strictLockdown = preferences.privacyMode == .strict
+                && (preferences.routing.mode == .global || splitRuleConfig.finalAction != .direct)
+            self.runningIncludeAllNetworks = strictLockdown
+            config.includeAllNetworks = strictLockdown
+            config.excludeLocalNetworks = !strictLockdown
+            target.protocolConfiguration = config
+            target.localizedDescription = AppIdentity.vpnDisplayDescription
+            target.isEnabled = true
+            target.isOnDemandEnabled = settings.onDemandEnabled
+            target.onDemandRules = settings.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
+        }
+
+        if self.manager == nil && self.managersLoadTimedOut {
+            if let existing = try? await Self.loadManagersWithTimeout(seconds: 6.0),
+               let found = existing.first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == WARPConfiguration.providerID }) {
+                self.manager = found
+                self.managersLoadTimedOut = false
+            }
+        }
+        let manager = self.manager ?? NETunnelProviderManager()
+        configure(manager)
+        do {
+            try await VPNAuthorizationFlow.start(save: { try await manager.saveToPreferences() },
+                reload: { try await manager.loadFromPreferences(); self.manager = manager },
+                start: { try Task.checkCancellation(); try manager.connection.startVPNTunnel() })
+        } catch let err as NEVPNError where err.code == .configurationInvalid || err.code == .configurationStale {
+            let fresh = NETunnelProviderManager()
+            configure(fresh)
+            try await VPNAuthorizationFlow.start(save: { try await fresh.saveToPreferences() },
+                reload: { try await fresh.loadFromPreferences(); self.manager = fresh },
+                start: { try Task.checkCancellation(); try fresh.connection.startVPNTunnel() })
+        }
+        startTimeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            self?.handleStartTimeout()
+        }
+        refreshStatus()
     }
 
     func startTunnel(to endpoint: WARPEndpoint, automatic: Bool) async throws {

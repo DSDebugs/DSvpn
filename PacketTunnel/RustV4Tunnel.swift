@@ -54,6 +54,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         let socks5_port: UInt16
         let socks5_user: String?
         let socks5_pass: String?
+        let primary_slot_kind: String
+        let primary_anytls: RustOutboundSlotConfig?
         let outbound_slots: [RustOutboundSlotConfig]
     }
 
@@ -168,6 +170,15 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     func start(endpoint: WARPEndpoint, account: WARPAccount) throws {
         let jsonStr = try buildConfigJSON(endpoint: endpoint, account: account)
+        try startEngine(withConfigJSON: jsonStr)
+    }
+
+    func start(anyTLSNode: AnyTLSNode) throws {
+        let jsonStr = try buildAnyTLSConfigJSON(node: anyTLSNode)
+        try startEngine(withConfigJSON: jsonStr)
+    }
+
+    private func startEngine(withConfigJSON jsonStr: String) throws {
         let ptr: OpaquePointer? = jsonStr.withCString { cstr in
             let ctx = Unmanaged.passUnretained(self).toOpaque()
             return dsvpn_v4_start(cstr, rustV4TunTxCallback, ctx)
@@ -615,6 +626,70 @@ final class RustV4Tunnel: @unchecked Sendable {
             socks5_port: 0,
             socks5_user: nil,
             socks5_pass: nil,
+            primary_slot_kind: "warp",
+            primary_anytls: nil,
+            outbound_slots: GLaDOSSubscriptionStore().buildRustOutboundSlots()
+        )
+        let data = try JSONEncoder().encode(cfg)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw WARPError.message("配置编码失败。")
+        }
+        return str
+    }
+
+    private func buildAnyTLSConfigJSON(node: AnyTLSNode) throws -> String {
+        lock.lock()
+        let mtu = currentMTU
+        let prefs = preferences
+        let isGlobal = isGlobalMode
+        let finalAct = finalActionCode
+        lock.unlock()
+
+        let idxPath = isGlobal ? nil : (try? SplitRuleStore.shared.indexURL().path)
+        let customIPs = prefs.customDNSIPs()
+        let allowedDNS = customIPs.isEmpty ? ["1.1.1.1", "1.0.0.1"] : customIPs
+
+        let primarySlot = RustOutboundSlotConfig(
+            slot: 0,
+            id: node.id,
+            label: node.tag,
+            kind: "anytls",
+            server: node.server,
+            port: UInt16(clamping: node.port),
+            password: node.password,
+            sni: node.sni,
+            alpn: node.alpn,
+            insecure: node.insecure,
+            udp: node.udp,
+            idleCheckSecs: UInt64(max(1, node.keepaliveCheckIntervalSeconds)),
+            idleTimeoutSecs: UInt64(max(1, node.keepaliveTimeoutSeconds)),
+            minIdleSession: UInt32(max(0, node.minIdleSession))
+        )
+
+        let cfg = RustEngineConfigJSON(
+            private_key_b64: "",
+            peer_public_key_b64: "",
+            reserved: [0, 0, 0],
+            endpoint_host: "127.0.0.1",
+            endpoint_port: 0,
+            is_awg: false,
+            warp_ipv4: "172.16.0.2",
+            warp_ipv6: "fd00::2",
+            mtu: mtu,
+            is_global_mode: isGlobal,
+            final_action: finalAct,
+            use_ipv6_fakeip: prefs.addressFamily == .ipv6,
+            block_external_dns: prefs.privacyMode != .off,
+            allowed_dns_ipv4s: allowedDNS,
+            direct_dns_servers: ["223.5.5.5", "119.29.29.29"],
+            idx_path: idxPath,
+            if_index: currentInterfaceIndex(),
+            socks5_host: nil,
+            socks5_port: 0,
+            socks5_user: nil,
+            socks5_pass: nil,
+            primary_slot_kind: "anytls",
+            primary_anytls: primarySlot,
             outbound_slots: GLaDOSSubscriptionStore().buildRustOutboundSlots()
         )
         let data = try JSONEncoder().encode(cfg)

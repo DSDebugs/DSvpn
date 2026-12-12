@@ -93,22 +93,28 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         )
 
         try lock.withLock { state in
-            if let idx = state.subscriptions.firstIndex(where: { $0.id == targetID }) {
-                state.subscriptions[idx] = bundle
+            var nextState = state
+            var nextSecrets = secretPayload
+
+            if let idx = nextState.subscriptions.firstIndex(where: { $0.id == targetID }) {
+                nextState.subscriptions[idx] = bundle
             } else {
-                state.subscriptions.append(bundle)
+                nextState.subscriptions.append(bundle)
             }
-            if state.activeSubscriptionID == nil {
-                state.activeSubscriptionID = bundle.id
+            if nextState.activeSubscriptionID == nil {
+                nextState.activeSubscriptionID = bundle.id
             }
             if let urlStr = subscriptionURL?.absoluteString {
-                secretPayload.subscriptionURLs[bundle.id] = urlStr
+                nextSecrets.subscriptionURLs[bundle.id] = urlStr
             }
             for node in bundle.nodes where !node.password.isEmpty {
-                secretPayload.nodePasswords[node.id] = node.password
+                nextSecrets.nodePasswords[node.id] = node.password
             }
-            pruneDanglingSlotsLocked(&state)
-            try persistLocked(state)
+            pruneDanglingSlotsLocked(&nextState)
+            try persistLocked(nextState, secrets: nextSecrets)
+
+            state = nextState
+            secretPayload = nextSecrets
         }
         return bundle
     }
@@ -147,58 +153,79 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
 
     func addManualNode(_ node: AnyTLSNode) throws {
         try lock.withLock { state in
-            if let idx = state.manualNodes.firstIndex(where: { $0.id == node.id }) {
-                state.manualNodes[idx] = node
+            var nextState = state
+            var nextSecrets = secretPayload
+
+            if let idx = nextState.manualNodes.firstIndex(where: { $0.id == node.id }) {
+                nextState.manualNodes[idx] = node
             } else {
-                state.manualNodes.append(node)
+                nextState.manualNodes.append(node)
             }
             if !node.password.isEmpty {
-                secretPayload.nodePasswords[node.id] = node.password
+                nextSecrets.nodePasswords[node.id] = node.password
             }
-            try persistLocked(state)
+            try persistLocked(nextState, secrets: nextSecrets)
+
+            state = nextState
+            secretPayload = nextSecrets
         }
     }
 
     func deleteNode(id: String) throws {
         try lock.withLock { state in
-            for idx in state.subscriptions.indices {
-                state.subscriptions[idx].nodes.removeAll { $0.id == id }
+            var nextState = state
+            var nextSecrets = secretPayload
+
+            for idx in nextState.subscriptions.indices {
+                nextState.subscriptions[idx].nodes.removeAll { $0.id == id }
             }
-            state.manualNodes.removeAll { $0.id == id }
-            secretPayload.nodePasswords.removeValue(forKey: id)
-            pruneDanglingSlotsLocked(&state)
-            try persistLocked(state)
+            nextState.manualNodes.removeAll { $0.id == id }
+            nextSecrets.nodePasswords.removeValue(forKey: id)
+            pruneDanglingSlotsLocked(&nextState)
+            try persistLocked(nextState, secrets: nextSecrets)
+
+            state = nextState
+            secretPayload = nextSecrets
         }
     }
 
     func deleteSubscription(id: String) throws {
         try lock.withLock { state in
-            let removedNodeIDs = state.subscriptions.first(where: { $0.id == id })?.nodes.map(\.id) ?? []
-            state.subscriptions.removeAll { $0.id == id }
-            secretPayload.subscriptionURLs.removeValue(forKey: id)
+            var nextState = state
+            var nextSecrets = secretPayload
+
+            let removedNodeIDs = nextState.subscriptions.first(where: { $0.id == id })?.nodes.map(\.id) ?? []
+            nextState.subscriptions.removeAll { $0.id == id }
+            nextSecrets.subscriptionURLs.removeValue(forKey: id)
             for nodeID in removedNodeIDs {
-                secretPayload.nodePasswords.removeValue(forKey: nodeID)
+                nextSecrets.nodePasswords.removeValue(forKey: nodeID)
             }
-            if state.activeSubscriptionID == id {
-                state.activeSubscriptionID = state.subscriptions.first?.id
+            if nextState.activeSubscriptionID == id {
+                nextState.activeSubscriptionID = nextState.subscriptions.first?.id
             }
-            pruneDanglingSlotsLocked(&state)
-            try persistLocked(state)
+            pruneDanglingSlotsLocked(&nextState)
+            try persistLocked(nextState, secrets: nextSecrets)
+
+            state = nextState
+            secretPayload = nextSecrets
         }
     }
 
     func assignSlot(_ slot: UInt8, nodeID: String?) throws {
         guard (1...4).contains(slot) else { return }
         try lock.withLock { state in
+            var nextState = state
             if let nodeID {
-                let allIDs = Set(state.subscriptions.flatMap(\.nodes).map(\.id) + state.manualNodes.map(\.id))
+                let allIDs = Set(nextState.subscriptions.flatMap(\.nodes).map(\.id) + nextState.manualNodes.map(\.id))
                 if allIDs.contains(nodeID) {
-                    state.slotAssignments[slot] = nodeID
+                    nextState.slotAssignments[slot] = nodeID
                 }
             } else {
-                state.slotAssignments.removeValue(forKey: slot)
+                nextState.slotAssignments.removeValue(forKey: slot)
             }
-            try persistLocked(state)
+            try persistLocked(nextState, secrets: secretPayload)
+
+            state = nextState
         }
     }
 
@@ -249,10 +276,10 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         }
     }
 
-    private func persistLocked(_ state: GLaDOSStoreSnapshot) throws {
+    private func persistLocked(_ state: GLaDOSStoreSnapshot, secrets: GLaDOSSecretPayload) throws {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
 
-        // Redact passwords from disk JSON; store all secrets in SecretStoring.
+        // Redact passwords from disk JSON; store all secrets in SecretStoring first so disk/state stay atomic.
         var sanitized = state
         sanitized.subscriptions = state.subscriptions.map { sub in
             var copy = sub
@@ -264,10 +291,10 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let diskData = try encoder.encode(sanitized)
-        try diskData.write(to: fileURL, options: .atomic)
+        let secretData = try encoder.encode(secrets)
 
-        let secretData = try encoder.encode(secretPayload)
         try secretStore.writeSecret(secretData, account: Self.secretAccount)
+        try diskData.write(to: fileURL, options: .atomic)
     }
 
     private func loadFromDisk() {

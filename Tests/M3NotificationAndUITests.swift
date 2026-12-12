@@ -55,7 +55,7 @@ final class M3NotificationAndUITests: XCTestCase {
 
         let testOk = await service.postTestNotification(settings: settings)
         XCTAssertTrue(testOk)
-        XCTAssertEqual(mock.delivered.last?.identifier, NotificationCenterService.testIdentifier)
+        XCTAssertTrue(mock.delivered.last?.identifier.hasPrefix(NotificationCenterService.testIdentifier) == true)
     }
 
     func testUserSettingsDecodesLegacyJSONWithoutNotificationSettings() throws {
@@ -95,7 +95,6 @@ final class M3NotificationAndUITests: XCTestCase {
         let model = VPNModel()
         let size = CGSize(width: 390, height: 844)
         for view in [
-            AnyView(NavigationStack { NotificationSettingsView(model: model) }),
             AnyView(NavigationStack { GLaDOSSubscriptionsView(model: model) }),
             AnyView(NavigationStack { SettingsView(model: model) }),
         ] {

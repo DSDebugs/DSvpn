@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import NetworkExtension
 import os
@@ -75,10 +76,90 @@ enum TunnelNetworkSettings {
         dynamicDirectIPv4s: [IPv4CIDR] = [], useL4FakeIP: Bool = false) throws -> TunnelRoutePlan {
         guard endpoint.isValid, additionalEndpoints.allSatisfy(\.isValid) else { throw WARPError.message("无效的隧道端点。") }
         guard IPAddressFamily.ipv4.contains(account.ipv4) else { throw WARPError.message("WARP 账号缺少有效的 IPv4 隧道地址。") }
+        return try buildNativeL3Plan(
+            tunnelRemoteAddress: endpoint.transportEndpoint.host,
+            localIPv4: account.ipv4,
+            localIPv6: localIPv6,
+            endpointHosts: endpointHosts,
+            mtu: mtu,
+            preferences: preferences,
+            policy: policy,
+            systemDNS: systemDNS,
+            dynamicDirectIPv4s: dynamicDirectIPv4s,
+            useL4FakeIP: useL4FakeIP
+        )
+    }
+
+    static func resolveServerIPs(_ host: String) -> [String] {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if IPv4CIDR(cidrString: trimmed) != nil || IPAddressFamily.ipv6.contains(trimmed) {
+            return [trimmed]
+        }
+        var hints = addrinfo(
+            ai_flags: 0,
+            ai_family: AF_UNSPEC,
+            ai_socktype: SOCK_STREAM,
+            ai_protocol: IPPROTO_TCP,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(trimmed, nil, &hints, &res) == 0, let first = res else {
+            return []
+        }
+        defer { freeaddrinfo(res) }
+        var ips: [String] = []
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cur {
+            if let sa = info.pointee.ai_addr {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, info.pointee.ai_addrlen, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    if !ip.isEmpty && !ips.contains(ip) {
+                        ips.append(ip)
+                    }
+                }
+            }
+            cur = info.pointee.ai_next
+        }
+        return ips
+    }
+
+    static func makeAnyTLSNativeL3Plan(node: AnyTLSNode, mtu: Int, preferences: UserSettings,
+        policy: ProviderRoutingPolicy, systemDNS: [String] = [],
+        resolvedServerIPs: [String] = [],
+        dynamicDirectIPv4s: [IPv4CIDR] = [], useL4FakeIP: Bool = false) throws -> TunnelRoutePlan {
+        let host = node.server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, (1...65535).contains(node.port) else {
+            throw WARPError.message("无效的 GLaDOS AnyTLS 节点地址或端口。")
+        }
+        let extraIPs = resolvedServerIPs.isEmpty ? resolveServerIPs(host) : resolvedServerIPs
+        let hosts = Array(Set([host] + extraIPs))
+        return try buildNativeL3Plan(
+            tunnelRemoteAddress: host,
+            localIPv4: "172.16.0.2",
+            localIPv6: "fd00::2",
+            endpointHosts: hosts,
+            mtu: mtu,
+            preferences: preferences,
+            policy: policy,
+            systemDNS: systemDNS,
+            dynamicDirectIPv4s: dynamicDirectIPv4s,
+            useL4FakeIP: useL4FakeIP
+        )
+    }
+
+    private static func buildNativeL3Plan(tunnelRemoteAddress: String, localIPv4: String, localIPv6: String,
+        endpointHosts: [String], mtu: Int, preferences: UserSettings,
+        policy: ProviderRoutingPolicy, systemDNS: [String] = [],
+        dynamicDirectIPv4s: [IPv4CIDR] = [], useL4FakeIP: Bool = false) throws -> TunnelRoutePlan {
         guard (policy.revision != nil) == (preferences.routing.mode == .split) else { throw WARPError.message("路由索引与模式不匹配。") }
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: endpoint.transportEndpoint.host)
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         settings.mtu = NSNumber(value: mtu)
-        let v4 = NEIPv4Settings(addresses: [account.ipv4], subnetMasks: ["255.255.255.255"])
+        let v4 = NEIPv4Settings(addresses: [localIPv4], subnetMasks: ["255.255.255.255"])
         let customIPs = preferences.customDNSIPs()
         let defaultProtectedServers = preferences.addressFamily == .ipv6
             ? UserSettings.defaultProxyDoHBootstrapIPv6 : UserSettings.defaultProxyDoHBootstrapIPs
@@ -108,7 +189,7 @@ enum TunnelNetworkSettings {
                               NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)]
             }
             var exclusions = preferences.privacyMode == .strict ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")] : CNExcludedRoutes.lanRoutes()
-            var hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }
+            var hosts = endpointHosts
                 + (effectiveDoNotSetDNS ? systemDNS : [])
             if preferences.privacyMode == .off {
                 hosts.append(contentsOf: ["223.5.5.5", "119.29.29.29"])
@@ -120,7 +201,7 @@ enum TunnelNetworkSettings {
             v4.excludedRoutes = exclusions
         case .split(let index):
             if useL4FakeIP {
-                let endpointExclusions: [NEIPv4Route] = Set(([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }).compactMap { host in
+                let endpointExclusions: [NEIPv4Route] = Set(endpointHosts).compactMap { host in
                     if let cidr = IPv4CIDR(cidrString: host) { return cidr.neIPv4Route }
                     if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
                     return nil
@@ -230,7 +311,7 @@ enum TunnelNetworkSettings {
                 // level. The full rule index remains in the data plane.
                 // Budget: 7 LAN + 100 CN aggregates + <=235 dynamic + 2 DNS = <=344 <= 350.
                 var candidates = CNExcludedRoutes.lanRoutes() + CNExcludedRoutes.cnRoutes(limit: 100)
-                for host in Set(([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host }) {
+                for host in Set(endpointHosts) {
                     if let cidr = IPv4CIDR(cidrString: host) { candidates.append(cidr.neIPv4Route) }
                     else if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
                 }
@@ -249,14 +330,14 @@ enum TunnelNetworkSettings {
         }
         settings.ipv4Settings = v4
         if preferences.addressFamily == .ipv6 || preferences.routing.mode == .split {
-            guard IPAddressFamily.ipv6.contains(account.ipv6) else { throw WARPError.message("无法安全设置 IPv6 路由，账号缺少 IPv6 隧道地址。") }
-            let v6 = NEIPv6Settings(addresses: [account.ipv6], networkPrefixLengths: [128])
+            guard IPAddressFamily.ipv6.contains(localIPv6) else { throw WARPError.message("无法安全设置 IPv6 路由，账号缺少 IPv6 隧道地址。") }
+            let v6 = NEIPv6Settings(addresses: [localIPv6], networkPrefixLengths: [128])
             v6.includedRoutes = v6Includes
             v6.excludedRoutes = v6Excludes
             settings.ipv6Settings = v6
         } else if preferences.routing.mode == .global {
             // Capture IPv6 in Global+IPv4 mode so dual-stack traffic cannot bypass the tunnel.
-            let v6Addr = IPAddressFamily.ipv6.contains(account.ipv6) ? account.ipv6 : "fd00::1"
+            let v6Addr = IPAddressFamily.ipv6.contains(localIPv6) ? localIPv6 : "fd00::1"
             let v6 = NEIPv6Settings(addresses: [v6Addr], networkPrefixLengths: [128])
             v6.includedRoutes = v6Includes
             v6.excludedRoutes = v6Excludes
@@ -321,7 +402,7 @@ enum TunnelNetworkSettings {
         let v6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::1"], networkPrefixLengths: [126])
         v4.includedRoutes = preferences.doNotSetDNS ? [NEIPv4Route(destinationAddress: "0.0.0.0", subnetMask: "128.0.0.0"), NEIPv4Route(destinationAddress: "128.0.0.0", subnetMask: "128.0.0.0")] : [.default()]
         v6.includedRoutes = preferences.doNotSetDNS ? [NEIPv6Route(destinationAddress: "::", networkPrefixLength: 1), NEIPv6Route(destinationAddress: "8000::", networkPrefixLength: 1)] : [.default()]
-        let hosts = ([endpoint] + additionalEndpoints).map { $0.transportEndpoint.host } + (preferences.doNotSetDNS ? systemDNS : [])
+        let hosts = endpointHosts + (preferences.doNotSetDNS ? systemDNS : [])
         var seen = Set<String>()
         let unique = hosts.filter { seen.insert($0).inserted }
         v4.excludedRoutes = unique.filter { IPAddressFamily.ipv4.contains($0) }.map { NEIPv4Route(destinationAddress: $0, subnetMask: "255.255.255.255") }

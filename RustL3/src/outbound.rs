@@ -143,6 +143,14 @@ impl OutboundPool {
         }
     }
 
+    pub fn set_if_index(&self, if_index: u32) {
+        for slot in self.slots.iter().flatten() {
+            if let OutboundBackend::AnyTls { pool } = &slot.backend {
+                pool.set_if_index(if_index);
+            }
+        }
+    }
+
     pub fn invalidate_all_anytls(&self, is_eaddrnotavail: bool) {
         for slot in self.slots.iter().flatten() {
             if let OutboundBackend::AnyTls { pool } = &slot.backend {

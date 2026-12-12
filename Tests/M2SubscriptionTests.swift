@@ -245,4 +245,43 @@ final class M2SubscriptionTests: XCTestCase {
             }
         }
     }
+
+    func testImportRollsBackStateAndDiskWhenSecretStoreFails() throws {
+        struct FailingSecretStore: SecretStoring {
+            func readSecret(account: String) throws -> Data? { nil }
+            func writeSecret(_ data: Data, account: String) throws {
+                throw SecretStoreError.keychainStatus(-34018)
+            }
+            func deleteSecret(account: String) throws {}
+        }
+
+        let store = GLaDOSSubscriptionStore(home: tempDir, secretStore: FailingSecretStore())
+        let raw = "anytls://pw123@jp.example.net:443?sni=example.com#JP-01"
+
+        XCTAssertThrowsError(try store.importContent(raw)) { err in
+            XCTAssertEqual(err as? SecretStoreError, .keychainStatus(-34018))
+            XCTAssertTrue(err.localizedDescription.contains("-34018"))
+        }
+
+        XCTAssertTrue(store.snapshot.subscriptions.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent(GLaDOSSubscriptionStore.filename).path))
+    }
+
+    func testKeychainSecretStorePersistsViaFallbackDirectoryWhenEntitlementMissing() throws {
+        let fallbackDir = tempDir.appendingPathComponent("secret-fallback", isDirectory: true)
+        let store = KeychainSecretStore(
+            service: "com.DSVPN.test.\(UUID().uuidString)",
+            fallbackDirectory: fallbackDir
+        )
+        let payload = Data("p12-resigned-secret".utf8)
+        try store.writeSecret(payload, account: "glados.subscriptions.secrets.v1")
+        XCTAssertEqual(try store.readSecret(account: "glados.subscriptions.secrets.v1"), payload)
+
+        let updated = Data("p12-resigned-secret-v2".utf8)
+        try store.writeSecret(updated, account: "glados.subscriptions.secrets.v1")
+        XCTAssertEqual(try store.readSecret(account: "glados.subscriptions.secrets.v1"), updated)
+
+        try store.deleteSecret(account: "glados.subscriptions.secrets.v1")
+        XCTAssertNil(try store.readSecret(account: "glados.subscriptions.secrets.v1"))
+    }
 }

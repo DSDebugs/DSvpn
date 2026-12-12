@@ -32,9 +32,11 @@ extension ContentView {
     // MARK: - Card 2: Full-Width Current Node Card
 
     var currentNodeCard: some View {
+        let isGLaDOS = model.settings.protocolPreference == .glados
+        let gladosNode = model.activeGLaDOSNode
         let activeEndpoint = model.displayAutomatic ? model.automaticEndpoint : model.displaySelected
-        let knownLoc = model.location(for: activeEndpoint)
-        let badge = accountBadgeMeta
+        let knownLoc = isGLaDOS ? nil : model.location(for: activeEndpoint)
+        let badge: (label: String, tint: Color) = isGLaDOS ? ("GLaDOS", DSTheme.emerald) : accountBadgeMeta
 
         return Button {
             showingNodePicker = true
@@ -65,10 +67,14 @@ extension ContentView {
                     )
 
                     Spacer(minLength: 4)
-                    if model.displayAutomatic {
+                    if !isGLaDOS && model.displayAutomatic {
                         Text(t("自动优选"))
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(DSTheme.sapphire)
+                    } else if isGLaDOS {
+                        Text("AnyTLS")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(DSTheme.emerald)
                     }
                 }
 
@@ -88,13 +94,20 @@ extension ContentView {
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(
-                                model.endpoints.isEmpty
-                                    ? t("暂无可用线路")
-                                    : model.nodeName(activeEndpoint)
-                            )
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                            if isGLaDOS {
+                                Text(gladosNode?.tag ?? t("暂未选择 GLaDOS 节点"))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            } else {
+                                Text(
+                                    model.endpoints.isEmpty
+                                        ? t("暂无可用线路")
+                                        : model.nodeName(activeEndpoint)
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            }
 
                             if let loc = knownLoc {
                                 Text(loc.regionTitle(in: model.settings.language))
@@ -114,7 +127,19 @@ extension ContentView {
                             }
                         }
 
-                        if model.endpoints.isEmpty {
+                        if isGLaDOS {
+                            if let gladosNode {
+                                Text(verbatim: "\(gladosNode.server):\(gladosNode.port)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else {
+                                Text(t("点击导入 GLaDOS 订阅或选择节点"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        } else if model.endpoints.isEmpty {
                             Text(t(model.scanning ? "正在准备优选节点…" : "点击查看或刷新节点"))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -632,6 +657,7 @@ extension ContentView {
         case .auto: return t("自动")
         case .awg: return "AWG"
         case .wg: return "WG"
+        case .glados: return "GLaDOS"
         }
     }
 
@@ -640,6 +666,7 @@ extension ContentView {
         case .auto: return t("双协议择优")
         case .awg: return t("抗干扰混淆")
         case .wg: return t("标准轻量")
+        case .glados: return t("AnyTLS 专线")
         }
     }
 }

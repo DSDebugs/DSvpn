@@ -54,6 +54,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastDirectRouteRefreshUptime: TimeInterval = 0
     private var isSleeping = false
     private var activeAccount: WARPAccount?
+    private var activeGLaDOSNode: AnyTLSNode?
     private var activePolicy: ProviderRoutingPolicy = .global
     private var installedSettings: NEPacketTunnelNetworkSettings?
     private var activeRouteMode: RouteCaptureMode = .global
@@ -90,8 +91,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 hasCancelledTunnel = false
                 Diagnostics.rotatePreservingTail("tunnel", maxLines: 200)
-                guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration,
-                      let endpoint = WARPEndpoint.fromProviderConfiguration(config),
+                guard let config = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration else {
+                    throw WARPError.message("缺少节点配置。")
+                }
+                if (config["primaryKind"] as? String) == "glados" {
+                    try startGLaDOSTunnelLocked(config: config, completionHandler: completionHandler)
+                    return
+                }
+                guard let endpoint = WARPEndpoint.fromProviderConfiguration(config),
                       let family = IPAddressFamily(rawValue: config["family"] as? String ?? "ipv4") else {
                     throw WARPError.message("缺少节点配置。")
                 }
@@ -163,6 +170,184 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 Diagnostics.record("start failed: \(error.localizedDescription)", process: "tunnel")
                 completionHandler(error)
             }
+        }
+    }
+
+    private func startGLaDOSTunnelLocked(
+        config: [String: Any],
+        completionHandler: @escaping (Error?) -> Void
+    ) throws {
+        var preferences = UserSettings()
+        if let data = config["settings"] as? Data {
+            preferences = try JSONDecoder().decode(UserSettings.self, from: data).validated()
+        }
+        let settingsStamp = SplitRuleLogStore.shared.settingsModDate()
+        let indexStamp = SplitRuleLogStore.shared.compiledModDate()
+        settingsOutcomeUnknown = false
+        settingsGeneration &+= 1
+        isApplyingSettingsOrSwitching = false
+        let latest = try UserSettings.load()
+        preferences.routing = latest.routing
+        preferences.privacyMode = latest.privacyMode
+        preferences.customDNS = latest.customDNS
+        preferences.doNotSetDNS = latest.doNotSetDNS
+        preferences.autoFailover = latest.autoFailover
+        preferences.onDemandEnabled = latest.onDemandEnabled
+        preferences.trafficStatsEnabled = latest.trafficStatsEnabled
+        preferences.trafficDisplayPeriod = latest.trafficDisplayPeriod
+        preferences.trafficBillingDay = latest.trafficBillingDay
+        preferences.trafficSplitNetworkType = latest.trafficSplitNetworkType
+        self.preferences = preferences
+
+        let gladosNode: AnyTLSNode
+        if let nodeData = config["gladosNode"] as? Data,
+           let decoded = try? JSONDecoder().decode(AnyTLSNode.self, from: nodeData) {
+            gladosNode = decoded
+        } else if let targetID = preferences.selectedGLaDOSNodeID,
+                  let found = GLaDOSSubscriptionStore().allNodes().first(where: { $0.id == targetID }) {
+            gladosNode = found
+        } else if let first = GLaDOSSubscriptionStore().allNodes().first {
+            gladosNode = first
+        } else {
+            throw WARPError.message("未找到可用的 GLaDOS AnyTLS 节点，请先导入订阅。")
+        }
+
+        selected = nil
+        activeAccount = nil
+        activeGLaDOSNode = gladosNode
+        let buildNum = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?"
+        Diagnostics.record("start build=\(buildNum) endpoint=glados:\(gladosNode.tag) engine=rust-v4-anytls", process: "tunnel")
+
+        let isCellularStart = self.defaultPath?.isExpensive ?? false
+        let mtu = preferences.effectiveMTU(for: preferences.addressFamily, isWiFi: !isCellularStart)
+        let policy = try ProviderRoutingPolicy.load(mode: preferences.routing.mode, verifyDigest: false)
+        let routePlan = try TunnelNetworkSettings.makeAnyTLSNativeL3Plan(
+            node: gladosNode, mtu: mtu, preferences: preferences, policy: policy, useL4FakeIP: true
+        )
+        applyNetworkSettings(routePlan.settings) { [weak self] result in
+            guard let self else {
+                completionHandler(WARPError.message("隧道已释放。"))
+                return
+            }
+            switch result {
+            case .failure(let error):
+                self.cleanup()
+                Diagnostics.record("start glados failed: \(error.localizedDescription)", process: "tunnel")
+                completionHandler(error)
+            case .success:
+                self.finishStartGLaDOSTunnelLocked(
+                    node: gladosNode,
+                    preferences: preferences,
+                    mtu: mtu,
+                    policy: policy,
+                    routePlan: routePlan,
+                    indexStamp: indexStamp,
+                    settingsStamp: settingsStamp,
+                    completionHandler: completionHandler
+                )
+            }
+        }
+    }
+
+    private func finishStartGLaDOSTunnelLocked(
+        node: AnyTLSNode,
+        preferences: UserSettings,
+        mtu: Int,
+        policy: ProviderRoutingPolicy,
+        routePlan: TunnelRoutePlan,
+        indexStamp: Date?,
+        settingsStamp: Date?,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        do {
+            installedSettings = routePlan.settings
+            activeRouteMode = routePlan.mode
+            activeIncludedRoutes = routePlan.includedCount
+            activeExcludedRoutes = routePlan.excludedCount
+            activeAccount = nil
+            activeGLaDOSNode = node
+            activePolicy = policy
+            appliedMTU = mtu
+            tunOpenCount += 1
+
+            lastFlushedSessionRx = 0
+            lastFlushedSessionTx = 0
+            cachedTrafficStats = TrafficStatsStore.shared.load()
+            hasUnpersistedTrafficBytes = false
+            lastTrafficResetToken = TrafficStatsStore.shared.readResetToken()
+            lastTrafficResetTokenModDate = TrafficStatsStore.shared.resetTokenModDate()
+            lastTrafficFlushUptime = 0
+            lastFlushedLogVersion = 0
+            lastLogFlushUptime = 0
+            TunnelSwitchCommandStore.shared.clearAll()
+            lastClearToken = SplitRuleLogStore.shared.readClearToken()
+            lastClearTokenModDate = SplitRuleLogStore.shared.clearTokenModDate()
+            lastCompiledModDate = indexStamp
+            lastSettingsModDate = settingsStamp
+            isSleeping = false
+            lastSameTypePathReconnectUptime = 0
+            watchdogLastTxPackets = 0
+            watchdogLastRxPackets = 0
+            watchdogStallSinceUptime = nil
+            watchdogLastFailoverUptime = 0
+            watchdogFailedEndpoints.reset()
+
+            let engine = RustV4Tunnel(provider: self)
+            engine.configureMTU(mtu)
+            engine.configurePrivacy(preferences: preferences)
+            engine.installPolicy(policy, preferences: preferences)
+            try engine.start(anyTLSNode: node)
+            nativeL3 = engine
+            lastDirectRouteVersion = engine.directRouteVersion()
+            lastDirectRouteRefreshUptime = 0
+            startTrafficFlushTimer()
+            startMaintenanceTimer()
+            startSwitchDirectoryWatcher()
+            lastPathStatus = self.defaultPath?.status ?? .unsatisfied
+            lastPathExpensive = self.defaultPath?.isExpensive
+            lastObservedPath = self.defaultPath
+            defaultPathObs?.invalidate()
+            defaultPathObs = self.observe(\.defaultPath, options: [.new]) { [weak self] provider, _ in
+                guard let self, let path = provider.defaultPath else { return }
+                self.queue.async {
+                    let prevStatus = self.lastPathStatus
+                    let prevExpensive = self.lastPathExpensive
+                    let prevPath = self.lastObservedPath
+                    self.lastPathStatus = path.status
+                    self.lastPathExpensive = path.isExpensive
+                    self.lastObservedPath = path
+                    guard path.status == .satisfied else { return }
+                    let recoveredFromOffline = prevStatus != .invalid && prevStatus != .satisfied
+                    let interfaceTypeChanged = prevExpensive != nil && prevExpensive != path.isExpensive
+                    let sameTypePathChanged: Bool
+                    if let prevPath, !recoveredFromOffline, !interfaceTypeChanged, !prevPath.isEqual(to: path) {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        sameTypePathChanged = (now - self.lastSameTypePathReconnectUptime) >= 2.0
+                        if sameTypePathChanged { self.lastSameTypePathReconnectUptime = now }
+                    } else {
+                        sameTypePathChanged = false
+                    }
+                    if recoveredFromOffline || interfaceTypeChanged || sameTypePathChanged {
+                        let reason = (interfaceTypeChanged || sameTypePathChanged) ? "interfaceSwitch" : "pathRecovered"
+                        self.pathDebounceItem?.cancel()
+                        let work = DispatchWorkItem { [weak self] in
+                            guard let self, !self.isSleeping, let curPath = self.defaultPath, curPath.status == .satisfied else { return }
+                            self.nativeL3?.reconnectForWake(reason: reason, isExpensive: curPath.isExpensive)
+                        }
+                        self.pathDebounceItem = work
+                        self.queue.asyncAfter(deadline: .now() + .milliseconds(500), execute: work)
+                    }
+                }
+            }
+            started = Date()
+            runtimeState = nil
+            runningCache = nil
+            Diagnostics.record("tunnel started core=Rust-lwIP-V4-AnyTLS mtu=\(mtu) node=\(node.tag) routing=\(preferences.routing.mode.rawValue) route=\(routePlan.mode.summary) included=\(routePlan.includedCount) excluded=\(routePlan.excludedCount)", process: "tunnel")
+            completionHandler(nil)
+        } catch {
+            cleanup()
+            Diagnostics.record("start glados failed: \(error.localizedDescription)", process: "tunnel")
+            completionHandler(error)
         }
     }
 
@@ -520,12 +705,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if (now - lastHealthSnapshotSaveUptime) >= 60.0 {
             lastHealthSnapshotSaveUptime = now
             let snap = nativeL3.snapshot()
-            let ep = runtimeState?.endpoint.id ?? "-"
+            let ep = runtimeState?.endpoint.id ?? activeGLaDOSNode.map { "glados:\($0.tag)" } ?? "-"
             Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB \(errStats.telemetryString) errors=\(errStats.summaryString)")
         }
     }
 
     private func checkBlackholeWatchdog(health: RustV4Tunnel.HealthSnapshot) {
+        guard activeGLaDOSNode == nil else {
+            watchdogStallSinceUptime = nil
+            return
+        }
         guard !isSleeping, !settingsOutcomeUnknown,
               let current = runtimeState,
               defaultPath?.status == .satisfied else {
@@ -595,6 +784,50 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func checkAndApplyExternalRoutingChanges() {
+        if let gladosNode = activeGLaDOSNode {
+            guard !settingsOutcomeUnknown, !isApplyingSettingsOrSwitching, let nativeL3 else { return }
+            let compiledMod = SplitRuleLogStore.shared.compiledModDate()
+            let settingsMod = SplitRuleLogStore.shared.settingsModDate()
+            let shouldCheckHeader = preferences.routing.mode == .split
+                && (compiledMod != lastCompiledModDate || maintenanceTickCount % 15 == 0)
+            let headerChanged = shouldCheckHeader && (try? SplitRuleStore.shared.currentRevision()) != activePolicy.revision
+            guard headerChanged || compiledMod != lastCompiledModDate || settingsMod != lastSettingsModDate else { return }
+            if let latest = try? UserSettings.load() {
+                var desired = preferences
+                desired.routing = latest.routing
+                desired.privacyMode = latest.privacyMode
+                desired.customDNS = latest.customDNS
+                desired.doNotSetDNS = latest.doNotSetDNS
+                desired.trafficStatsEnabled = latest.trafficStatsEnabled
+                if let policy = try? ProviderRoutingPolicy.load(mode: desired.routing.mode, verifyDigest: false) {
+                    let isCellular = lastPathExpensive ?? (defaultPath?.isExpensive ?? false)
+                    let mtu = appliedMTU ?? desired.effectiveMTU(for: desired.addressFamily, isWiFi: !isCellular)
+                    if let plan = try? TunnelNetworkSettings.makeAnyTLSNativeL3Plan(
+                        node: gladosNode, mtu: mtu, preferences: desired, policy: policy,
+                        dynamicDirectIPv4s: nativeL3.directRouteIPs(), useL4FakeIP: true
+                    ) {
+                        isApplyingSettingsOrSwitching = true
+                        applyNetworkSettings(plan.settings) { [weak self] result in
+                            guard let self else { return }
+                            self.isApplyingSettingsOrSwitching = false
+                            if case .success = result {
+                                self.preferences = desired
+                                self.activePolicy = policy
+                                self.installedSettings = plan.settings
+                                self.activeRouteMode = plan.mode
+                                self.activeIncludedRoutes = plan.includedCount
+                                self.activeExcludedRoutes = plan.excludedCount
+                                nativeL3.configurePrivacy(preferences: desired)
+                                nativeL3.installPolicy(policy, preferences: desired)
+                            }
+                            self.lastCompiledModDate = compiledMod
+                            self.lastSettingsModDate = settingsMod
+                        }
+                    }
+                }
+            }
+            return
+        }
         guard !settingsOutcomeUnknown, !isApplyingSettingsOrSwitching, let current = runtimeState else { return }
         let compiledMod = SplitRuleLogStore.shared.compiledModDate()
         let settingsMod = SplitRuleLogStore.shared.settingsModDate()
@@ -777,7 +1010,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         switchDirWatcher?.cancel()
         switchDirWatcher = nil
         settingsOutcomeUnknown = false
-        installedSettings = nil; activeRouteMode = .global; activeIncludedRoutes = 1; activeExcludedRoutes = 0; activeAccount = nil; activePolicy = .global
+        installedSettings = nil; activeRouteMode = .global; activeIncludedRoutes = 1; activeExcludedRoutes = 0; activeAccount = nil; activeGLaDOSNode = nil; activePolicy = .global
         runtimeState = nil; runningCache = nil; tunOpenCount = 0; started = nil
     }
 
@@ -836,8 +1069,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let s = nativeL3?.snapshot()
             var reply: [String: Any] = [
                 "core": "Rust-lwIP-V4",
-                "endpoint": selected?.id ?? "",
-                "family": selected?.family?.rawValue ?? "",
+                "endpoint": selected?.id ?? activeGLaDOSNode.map { "glados:\($0.tag)" } ?? "",
+                "family": selected?.family?.rawValue ?? (activeGLaDOSNode != nil ? preferences.addressFamily.rawValue : ""),
                 "started": started?.timeIntervalSince1970 ?? 0,
                 "mtu": appliedMTU ?? 0,
                 "dnsIssued": !preferences.doNotSetDNS,

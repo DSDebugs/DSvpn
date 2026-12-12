@@ -2,8 +2,12 @@ use crate::v4_dns::{
     build_a_response, build_aaaa_response, build_nodata, build_nxdomain, extract_a_records,
     parse_dns_question, FakeIpPool,
 };
+use crate::anytls::pool::AnyTlsSessionPool;
+use crate::anytls::proto::TargetAddr;
 use crate::anytls::AnyTlsConfig;
-use crate::outbound::{OutboundPool, OutboundResolveError, OutboundSlot, RuleFallbackPolicy};
+use crate::outbound::{
+    OutboundBackend, OutboundPool, OutboundResolveError, OutboundSlot, RuleFallbackPolicy,
+};
 use crate::v4_rules::{RuleAction, RuleEngine};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -92,6 +96,10 @@ pub struct V4EngineConfig {
     pub socks5_user: Option<String>,
     pub socks5_pass: Option<String>,
     #[serde(default)]
+    pub primary_slot_kind: String,
+    #[serde(default)]
+    pub primary_anytls: Option<V4OutboundSlotConfig>,
+    #[serde(default)]
     pub outbound_slots: Vec<V4OutboundSlotConfig>,
 }
 
@@ -127,50 +135,67 @@ pub struct V4OutboundSlotConfig {
     pub min_idle_session: u32,
 }
 
+fn make_anytls_config(slot_cfg: &V4OutboundSlotConfig) -> AnyTlsConfig {
+    AnyTlsConfig {
+        server: slot_cfg.server.clone(),
+        port: slot_cfg.port,
+        password: slot_cfg.password.clone(),
+        sni: slot_cfg.sni.clone(),
+        alpn: if slot_cfg.alpn.is_empty() {
+            vec!["h2".to_string(), "http/1.1".to_string()]
+        } else {
+            slot_cfg.alpn.clone()
+        },
+        insecure: slot_cfg.insecure,
+        udp: slot_cfg.udp,
+        idle_session_check_interval_secs: slot_cfg.idle_check_secs.clamp(1, u16::MAX as u64) as u16,
+        idle_session_timeout_secs: slot_cfg.idle_timeout_secs.clamp(1, u16::MAX as u64) as u16,
+        min_idle_session: slot_cfg.min_idle_session.min(u16::MAX as u32) as u16,
+    }
+}
+
 pub fn build_outbound_pool(cfg: &V4EngineConfig) -> OutboundPool {
     let mut pool = OutboundPool::new();
-    let primary_label = if cfg.is_awg { "AWG" } else { "WG" }.to_string();
-    let _ = pool.set_slot(
-        0,
-        Some(OutboundSlot::warp(
-            "primary".to_string(),
-            primary_label,
-            cfg.is_awg,
-            format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port),
-            cfg.socks5_host.is_some(),
-        )),
-    );
+    if cfg.primary_slot_kind.eq_ignore_ascii_case("anytls") {
+        if let Some(ref p_cfg) = cfg.primary_anytls {
+            let _ = pool.set_slot(
+                0,
+                Some(OutboundSlot::anytls(
+                    p_cfg.id.clone(),
+                    p_cfg.label.clone(),
+                    make_anytls_config(p_cfg),
+                )),
+            );
+        }
+    } else {
+        let primary_label = if cfg.is_awg { "AWG" } else { "WG" }.to_string();
+        let _ = pool.set_slot(
+            0,
+            Some(OutboundSlot::warp(
+                "primary".to_string(),
+                primary_label,
+                cfg.is_awg,
+                format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port),
+                cfg.socks5_host.is_some(),
+            )),
+        );
+    }
     for slot_cfg in &cfg.outbound_slots {
         if !(1..=4).contains(&slot_cfg.slot) {
             continue;
         }
         if slot_cfg.kind.eq_ignore_ascii_case("anytls") {
-            let anytls_cfg = AnyTlsConfig {
-                server: slot_cfg.server.clone(),
-                port: slot_cfg.port,
-                password: slot_cfg.password.clone(),
-                sni: slot_cfg.sni.clone(),
-                alpn: if slot_cfg.alpn.is_empty() {
-                    vec!["h2".to_string(), "http/1.1".to_string()]
-                } else {
-                    slot_cfg.alpn.clone()
-                },
-                insecure: slot_cfg.insecure,
-                udp: slot_cfg.udp,
-                idle_session_check_interval_secs: slot_cfg.idle_check_secs.clamp(1, u16::MAX as u64) as u16,
-                idle_session_timeout_secs: slot_cfg.idle_timeout_secs.clamp(1, u16::MAX as u64) as u16,
-                min_idle_session: slot_cfg.min_idle_session.min(u16::MAX as u32) as u16,
-            };
             let _ = pool.set_slot(
                 slot_cfg.slot,
                 Some(OutboundSlot::anytls(
                     slot_cfg.id.clone(),
                     slot_cfg.label.clone(),
-                    anytls_cfg,
+                    make_anytls_config(slot_cfg),
                 )),
             );
         }
     }
+    pool.set_if_index(cfg.if_index);
     pool
 }
 
@@ -750,6 +775,34 @@ fn udp_v4_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_seg: &[u8]) -> u16 {
     if c == 0 { 0xFFFF } else { c }
 }
 
+#[inline]
+fn udp_v6_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp_seg: &[u8]) -> u16 {
+    let mut sum = sum_words(&src.octets()) + sum_words(&dst.octets());
+    sum += 17u32 + (udp_seg.len() as u32);
+    sum += sum_words(udp_seg);
+    let c = fold_checksum(sum);
+    if c == 0 { 0xFFFF } else { c }
+}
+
+fn wrap_ipv6_udp(src_ip: Ipv6Addr, dst_ip: Ipv6Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = (8 + payload.len()) as u16;
+    let total_len = 40 + 8 + payload.len();
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[6] = 17;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&src_ip.octets());
+    pkt[24..40].copy_from_slice(&dst_ip.octets());
+    pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
+    pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[48..].copy_from_slice(payload);
+    let udp_csum = udp_v6_checksum(src_ip, dst_ip, &pkt[40..]);
+    pkt[46..48].copy_from_slice(&udp_csum.to_be_bytes());
+    pkt
+}
+
 fn record_routing_log(
     logs: &Arc<Mutex<VecDeque<RoutingLogEntry>>>,
     stats: &Arc<AtomicStats>,
@@ -789,6 +842,7 @@ async fn run_engine_loop(
     logs: Arc<Mutex<VecDeque<RoutingLogEntry>>>,
     error_logs: Arc<Mutex<VecDeque<ErrorLogEntry>>>,
     direct_ips: Arc<Mutex<HashSet<u32>>>,
+    outbound_pool: Arc<Mutex<OutboundPool>>,
     alive: Arc<AtomicBool>,
 ) {
     let start_instant = Instant::now();
@@ -822,10 +876,20 @@ async fn run_engine_loop(
     let mut pending_fake_pkt_total: usize = 0;
     let mut next_dns_sport: u16 = 0;
 
-    let mut tunn = build_tunn(&cfg);
-    let endpoint_addr: Option<SocketAddr> = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port)
-        .parse()
-        .ok();
+    let mut is_primary_anytls =
+        cfg.primary_slot_kind.eq_ignore_ascii_case("anytls") && cfg.primary_anytls.is_some();
+    let mut tunn = if is_primary_anytls {
+        None
+    } else {
+        build_tunn(&cfg)
+    };
+    let endpoint_addr: Option<SocketAddr> = if is_primary_anytls {
+        None
+    } else {
+        format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port)
+            .parse()
+            .ok()
+    };
     let mut warp_udp: Option<Arc<UdpSocket>> = match endpoint_addr {
         Some(addr) => connect_direct_udp(addr, if_index).await.ok().map(Arc::new),
         None => None,
@@ -871,15 +935,20 @@ async fn run_engine_loop(
 
     let fake_real_shared = Arc::new(Mutex::new(HashMap::<u32, Ipv4Addr>::new()));
     let fake_domain_shared = Arc::new(Mutex::new(HashMap::<u32, String>::new()));
+    let fake_domain_v6_shared = Arc::new(Mutex::new(HashMap::<[u8; 16], String>::new()));
     let socks5_shared = Arc::new(Mutex::new(Socks5Config::from_cfg(&cfg)));
     let socks5_flow_set = Arc::new(Mutex::new(HashSet::<(u16, SocketAddr)>::new()));
+    let anytls_flow_map = Arc::new(Mutex::new(HashMap::<(u16, SocketAddr), u8>::new()));
     if let Some(mut listener) = lwip_listener_opt.take() {
         let conns_counter = Arc::clone(&active_direct_conns);
         let if_idx_tcp = Arc::clone(&if_idx_atomic);
         let fake_real_map = Arc::clone(&fake_real_shared);
         let fake_domain_map = Arc::clone(&fake_domain_shared);
+        let fake_domain_v6_map = Arc::clone(&fake_domain_v6_shared);
         let socks5_cfg_ref = Arc::clone(&socks5_shared);
         let socks5_flows_ref = Arc::clone(&socks5_flow_set);
+        let anytls_flows_ref = Arc::clone(&anytls_flow_map);
+        let outbound_pool_ref = Arc::clone(&outbound_pool);
         let tcp_stats = Arc::clone(&stats);
         let tcp_err_logs = Arc::clone(&error_logs);
         let tcp_err_throttle = Arc::clone(&error_throttle);
@@ -890,10 +959,24 @@ async fn run_engine_loop(
                     drop(client_stream);
                     continue;
                 }
-                let use_socks5 = socks5_flows_ref
+                let anytls_slot_opt = anytls_flows_ref
                     .lock()
-                    .map(|mut s| s.remove(&(local_addr.port(), remote_addr)))
-                    .unwrap_or(false);
+                    .ok()
+                    .and_then(|mut m| m.remove(&(local_addr.port(), remote_addr)));
+                let anytls_pool_opt: Option<Arc<AnyTlsSessionPool>> = anytls_slot_opt.and_then(|slot_id| {
+                    outbound_pool_ref.lock().ok().and_then(|pool| {
+                        pool.get(slot_id).and_then(|s| match &s.backend {
+                            OutboundBackend::AnyTls { pool } => Some(Arc::clone(pool)),
+                            _ => None,
+                        })
+                    })
+                });
+
+                let use_socks5 = anytls_pool_opt.is_none()
+                    && socks5_flows_ref
+                        .lock()
+                        .map(|mut s| s.remove(&(local_addr.port(), remote_addr)))
+                        .unwrap_or(false);
                 let socks5_opt = if use_socks5 {
                     socks5_cfg_ref.lock().ok().and_then(|g| g.clone())
                 } else {
@@ -916,6 +999,14 @@ async fn run_engine_loop(
                             }
                         }
                     }
+                } else if let SocketAddr::V6(v6) = target {
+                    if FakeIpPool::is_fake_v6(*v6.ip()) {
+                        if let Ok(dg6) = fake_domain_v6_map.lock() {
+                            if let Some(dom) = dg6.get(&v6.ip().octets()) {
+                                fake_domain = Some((dom.clone(), v6.port()));
+                            }
+                        }
+                    }
                 }
                 let cur_if = if_idx_tcp.load(Ordering::Relaxed) as u32;
                 let counter = Arc::clone(&conns_counter);
@@ -925,25 +1016,48 @@ async fn run_engine_loop(
                 let is_s5 = socks5_opt.is_some();
                 counter.fetch_add(1, Ordering::Relaxed);
                 tokio::task::spawn_local(async move {
-                    let conn_res = if let Some(proxy_cfg) = socks5_opt {
-                        let s5_target = if let Some((dom, port)) = fake_domain {
-                            Socks5Target::Domain(dom, port)
+                    if let Some(anytls_pool) = anytls_pool_opt {
+                        let anytls_target = if let Some((dom, port)) = fake_domain {
+                            TargetAddr::Domain(dom, port)
                         } else {
-                            Socks5Target::Addr(target)
+                            match target {
+                                SocketAddr::V4(v4) => TargetAddr::V4(*v4.ip(), v4.port()),
+                                SocketAddr::V6(v6) => TargetAddr::V6(*v6.ip(), v6.port()),
+                            }
                         };
-                        connect_via_socks5(&proxy_cfg, s5_target, cur_if).await
+                        match anytls_pool.acquire_session().await {
+                            Ok(handle) => {
+                                if let Err(e) = handle.relay_bidirectional(client_stream, &anytls_target).await {
+                                    conn_stats.socks5_errors.fetch_add(1, Ordering::Relaxed);
+                                    push_error_log(&conn_err_logs, &conn_err_throttle, start_instant, "anytls", format!("{} -> {}", target, e));
+                                }
+                            }
+                            Err(e) => {
+                                conn_stats.socks5_errors.fetch_add(1, Ordering::Relaxed);
+                                push_error_log(&conn_err_logs, &conn_err_throttle, start_instant, "anytls", format!("{} -> {}", target, e));
+                            }
+                        }
                     } else {
-                        connect_direct_tcp(target, cur_if).await
-                    };
-                    match conn_res {
-                        Ok(mut server_stream) => {
-                            let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream).await;
+                        let conn_res = if let Some(proxy_cfg) = socks5_opt {
+                            let s5_target = if let Some((dom, port)) = fake_domain {
+                                Socks5Target::Domain(dom, port)
+                            } else {
+                                Socks5Target::Addr(target)
+                            };
+                            connect_via_socks5(&proxy_cfg, s5_target, cur_if).await
+                        } else {
+                            connect_direct_tcp(target, cur_if).await
+                        };
+                        match conn_res {
+                            Ok(mut server_stream) => {
+                                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream).await;
+                            }
+                            Err(ref e) if is_s5 => {
+                                conn_stats.socks5_errors.fetch_add(1, Ordering::Relaxed);
+                                push_error_log(&conn_err_logs, &conn_err_throttle, start_instant, "socks5", format!("{} -> {}", target, e));
+                            }
+                            Err(_) => {}
                         }
-                        Err(ref e) if is_s5 => {
-                            conn_stats.socks5_errors.fetch_add(1, Ordering::Relaxed);
-                            push_error_log(&conn_err_logs, &conn_err_throttle, start_instant, "socks5", format!("{} -> {}", target, e));
-                        }
-                        Err(_) => {}
                     }
                     counter.fetch_sub(1, Ordering::Relaxed);
                 });
@@ -983,7 +1097,13 @@ async fn run_engine_loop(
                         if let Ok(mut g) = fake_domain_shared.lock() {
                             g.clear();
                         }
+                        if let Ok(mut g) = fake_domain_v6_shared.lock() {
+                            g.clear();
+                        }
                         if let Ok(mut g) = socks5_flow_set.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = anytls_flow_map.lock() {
                             g.clear();
                         }
                         if let Ok(mut g) = direct_dns_cache.lock() {
@@ -994,10 +1114,17 @@ async fn run_engine_loop(
                         let prev_if = if_index;
                         if_index = new_if;
                         if_idx_atomic.store(new_if as u64, Ordering::Relaxed);
+                        if let Ok(pool) = outbound_pool.lock() {
+                            pool.set_if_index(new_if);
+                            if new_if != prev_if {
+                                pool.invalidate_all_anytls(false);
+                            }
+                        }
                         if new_if != prev_if {
                             udp_nat.clear();
                         }
                         udp_send_err_streak = 0;
+                        if !is_primary_anytls {
                         if let Some(addr) = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port).parse().ok() {
                             let reconnected = match connect_direct_udp(addr, if_index).await {
                                 Ok(u) => Ok(u),
@@ -1020,9 +1147,12 @@ async fn run_engine_loop(
                                 }
                             }
                         }
+                        }
                     }
                     EngineCmd::SwitchEndpoint { cfg: new_cfg, ack } => {
                         cfg = new_cfg;
+                        is_primary_anytls = cfg.primary_slot_kind.eq_ignore_ascii_case("anytls")
+                            && cfg.primary_anytls.is_some();
                         if let Ok(ip) = cfg.warp_ipv4.parse::<Ipv4Addr>() {
                             warp_local_v4 = ip;
                         }
@@ -1030,21 +1160,30 @@ async fn run_engine_loop(
                         if let Ok(mut g) = socks5_shared.lock() {
                             *g = Socks5Config::from_cfg(&cfg);
                         }
+                        if let Ok(mut pool) = outbound_pool.lock() {
+                            *pool = build_outbound_pool(&cfg);
+                        }
                         if cfg.if_index > 0 {
                             if_index = cfg.if_index;
                             if_idx_atomic.store(cfg.if_index as u64, Ordering::Relaxed);
                         }
-                        tunn = build_tunn(&cfg);
                         let mut rc = -1;
-                        if let Some(addr) = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port).parse().ok() {
-                            warp_udp = connect_direct_udp(addr, if_index).await.ok().map(Arc::new);
-                            if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
-                                let mut hs = [0u8; 256];
-                                if let TunnResult::WriteToNetwork(pkt) = t.format_handshake_initiation(&mut hs, false) {
-                                    stamp_reserved(pkt, cfg.reserved);
-                                    if sock.send(pkt).await.is_ok() {
-                                        stats.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                        rc = 0;
+                        if is_primary_anytls {
+                            tunn = None;
+                            warp_udp = None;
+                            rc = 0;
+                        } else {
+                            tunn = build_tunn(&cfg);
+                            if let Some(addr) = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port).parse().ok() {
+                                warp_udp = connect_direct_udp(addr, if_index).await.ok().map(Arc::new);
+                                if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
+                                    let mut hs = [0u8; 256];
+                                    if let TunnResult::WriteToNetwork(pkt) = t.format_handshake_initiation(&mut hs, false) {
+                                        stamp_reserved(pkt, cfg.reserved);
+                                        if sock.send(pkt).await.is_ok() {
+                                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                            rc = 0;
+                                        }
                                     }
                                 }
                             }
@@ -1083,10 +1222,15 @@ async fn run_engine_loop(
                     if proto == 17 && pkt.len() >= ihl + 8 {
                         let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                         let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-                        if dst_port == 53 && !cfg.is_global_mode {
+                        if dst_port == 53 && (!cfg.is_global_mode || is_primary_anytls) {
                             let dns_payload = &pkt[ihl + 8..];
                             if let Some(q) = parse_dns_question(dns_payload) {
-                                let (action, mtype) = rules.match_domain(&q.qname);
+                                let (action, dns_slot, mtype) = if cfg.is_global_mode {
+                                    (RuleAction::Proxy, 0u8, "global")
+                                } else {
+                                    let d = rules.match_domain_decision(&q.qname);
+                                    (d.action, d.outbound_slot, d.match_kind)
+                                };
                                 record_routing_log(&logs, &stats, &q.qname, action.label(), mtype);
                                 match action {
                                     RuleAction::Reject => {
@@ -1104,7 +1248,52 @@ async fn run_engine_loop(
                                                 }
                                                 dg.insert(u32::from(fip), q.qname.clone());
                                             }
-                                            if !fake_to_real_v4.contains_key(&u32::from(fip))
+                                            let anytls_dns_pool = outbound_pool.lock().ok().and_then(|pool| {
+                                                pool.get(dns_slot)
+                                                    .or_else(|| pool.get(0))
+                                                    .and_then(|s| match &s.backend {
+                                                        OutboundBackend::AnyTls { pool } => Some(Arc::clone(pool)),
+                                                        _ => None,
+                                                    })
+                                            });
+                                            if let Some(anytls_pool) = anytls_dns_pool {
+                                                let already_resolved = fake_real_shared
+                                                    .lock()
+                                                    .map(|g| g.contains_key(&u32::from(fip)))
+                                                    .unwrap_or(false);
+                                                if !already_resolved {
+                                                    stats.dns_proxy_queries.fetch_add(1, Ordering::Relaxed);
+                                                    let dns_query = dns_payload.to_vec();
+                                                    let fake_real_c = Arc::clone(&fake_real_shared);
+                                                    let stats_c = Arc::clone(&stats);
+                                                    let err_logs_c = Arc::clone(&error_logs);
+                                                    let err_throttle_c = Arc::clone(&error_throttle);
+                                                    let fkey = u32::from(fip);
+                                                    tokio::task::spawn_local(async move {
+                                                        let dns_srv = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53));
+                                                        match anytls_pool.acquire_session().await {
+                                                            Ok(handle) => match handle.exchange_tcp_dns(dns_srv, &dns_query).await {
+                                                                Ok(resp) => {
+                                                                    let addrs = extract_a_records(&resp);
+                                                                    if let Some(&real_ip) = addrs.first() {
+                                                                        if let Ok(mut g) = fake_real_c.lock() {
+                                                                            g.insert(fkey, real_ip);
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    stats_c.dns_proxy_timeouts.fetch_add(1, Ordering::Relaxed);
+                                                                    push_error_log(&err_logs_c, &err_throttle_c, start_instant, "dns_proxy", format!("anytls dns: {e}"));
+                                                                }
+                                                            },
+                                                            Err(e) => {
+                                                                stats_c.dns_proxy_timeouts.fetch_add(1, Ordering::Relaxed);
+                                                                push_error_log(&err_logs_c, &err_throttle_c, start_instant, "dns_proxy", format!("anytls dns dial: {e}"));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            } else if !fake_to_real_v4.contains_key(&u32::from(fip))
                                                 && !pending_proxy_dns.values().any(|p| p.fake_ip == fip)
                                             {
                                                 stats.dns_proxy_queries.fetch_add(1, Ordering::Relaxed);
@@ -1131,6 +1320,12 @@ async fn run_engine_loop(
                                             build_a_response(dns_payload, q.question_end, fip, 30)
                                         } else if q.qtype == 28 && cfg.use_ipv6_fakeip {
                                             let fip6 = fake_pool.alloc_v6(&q.qname);
+                                            if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                                                if dg6.len() > MAX_DNAT_ENTRIES {
+                                                    dg6.clear();
+                                                }
+                                                dg6.insert(fip6.octets(), q.qname.clone());
+                                            }
                                             build_aaaa_response(dns_payload, q.question_end, fip6, 30)
                                         } else {
                                             build_nodata(dns_payload, q.question_end)
@@ -1252,41 +1447,84 @@ async fn run_engine_loop(
                         }
                     }
 
-                    let effective_action = if cfg.is_global_mode {
-                        RuleAction::Proxy
+                    let (effective_action, requested_slot, fallback_policy) = if cfg.is_global_mode {
+                        (RuleAction::Proxy, 0u8, RuleFallbackPolicy::FallbackToPrimary)
                     } else if FakeIpPool::is_fake_v4(dst_ip) {
                         if let Some(dom) = fake_pool.lookup_v4(dst_ip) {
-                            let (act, _) = rules.match_domain(dom);
-                            act
+                            let d = rules.match_domain_decision(dom);
+                            (d.action, d.outbound_slot, d.fallback)
                         } else {
-                            RuleAction::Proxy
+                            (RuleAction::Proxy, 0u8, RuleFallbackPolicy::FallbackToPrimary)
                         }
                     } else {
-                        rules.match_ip(IpAddr::V4(dst_ip))
+                        (
+                            rules.match_ip(IpAddr::V4(dst_ip)),
+                            0u8,
+                            RuleFallbackPolicy::FallbackToPrimary,
+                        )
                     };
 
                     if effective_action == RuleAction::Reject {
                         continue;
                     }
 
-                    let socks5_active = socks5_shared
-                        .lock()
-                        .map(|g| g.is_some())
-                        .unwrap_or(false);
+                    let resolved_slot_opt: Option<u8> = if effective_action == RuleAction::Proxy {
+                        match outbound_pool.lock() {
+                            Ok(pool) => match pool.resolve_slot(requested_slot, fallback_policy) {
+                                Ok(s) => Some(s),
+                                Err(OutboundResolveError::PinnedSlotUnavailable(_))
+                                | Err(OutboundResolveError::NoPrimaryConfigured) => None,
+                            },
+                            Err(_) => Some(0),
+                        }
+                    } else {
+                        None
+                    };
+                    if effective_action == RuleAction::Proxy && resolved_slot_opt.is_none() {
+                        continue;
+                    }
+                    let resolved_slot = resolved_slot_opt.unwrap_or(0);
+                    let resolved_is_anytls = if effective_action == RuleAction::Proxy {
+                        outbound_pool
+                            .lock()
+                            .ok()
+                            .and_then(|pool| {
+                                pool.get(resolved_slot)
+                                    .map(|s| matches!(s.backend, OutboundBackend::AnyTls { .. }))
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+
+                    let socks5_active = !resolved_is_anytls
+                        && socks5_shared
+                            .lock()
+                            .map(|g| g.is_some())
+                            .unwrap_or(false);
                     if (effective_action == RuleAction::Direct
-                        || (effective_action == RuleAction::Proxy && socks5_active))
+                        || (effective_action == RuleAction::Proxy && (resolved_is_anytls || socks5_active)))
                         && proto == 6
                     {
-                        if effective_action == RuleAction::Proxy && socks5_active && pkt.len() >= ihl + 14 {
+                        if effective_action == RuleAction::Proxy && pkt.len() >= ihl + 14 {
                             let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                             let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                             let tcp_flags = pkt[ihl + 13];
                             if (tcp_flags & 0x02) != 0 {
-                                if let Ok(mut fs) = socks5_flow_set.lock() {
-                                    if fs.len() >= MAX_DIRECT_TCP_CONNS * 2 {
-                                        fs.clear();
+                                if resolved_is_anytls {
+                                    if let Ok(mut am) = anytls_flow_map.lock() {
+                                        if am.len() >= MAX_DIRECT_TCP_CONNS * 2 {
+                                            am.clear();
+                                        }
+                                        am.insert((sport, SocketAddr::from((dst_ip, dport))), resolved_slot);
                                     }
-                                    fs.insert((sport, SocketAddr::from((dst_ip, dport))));
+                                } else if socks5_active {
+                                    if let Ok(mut fs) = socks5_flow_set.lock() {
+                                        if fs.len() >= MAX_DIRECT_TCP_CONNS * 2 {
+                                            fs.clear();
+                                        }
+                                        fs.insert((sport, SocketAddr::from((dst_ip, dport))));
+                                    }
                                 }
                             }
                         }
@@ -1408,6 +1646,210 @@ async fn run_engine_loop(
                         }
                     }
                 } else if ver == 6 && pkt.len() >= 40 {
+                    let proto6 = pkt[6];
+                    let src_ip6 = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[8..24]).unwrap_or([0; 16]));
+                    let dst_ip6 = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap_or([0; 16]));
+
+                    if proto6 == 17 && pkt.len() >= 48 {
+                        let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
+                        let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
+                        if dst_port == 53 && (!cfg.is_global_mode || is_primary_anytls) {
+                            let dns_payload = &pkt[48..];
+                            if let Some(q) = parse_dns_question(dns_payload) {
+                                let (action, _dns_slot, mtype) = if cfg.is_global_mode {
+                                    (RuleAction::Proxy, 0u8, "global")
+                                } else {
+                                    let d = rules.match_domain_decision(&q.qname);
+                                    (d.action, d.outbound_slot, d.match_kind)
+                                };
+                                record_routing_log(&logs, &stats, &q.qname, action.label(), mtype);
+                                match action {
+                                    RuleAction::Reject => {
+                                        let resp = build_nxdomain(dns_payload, q.question_end);
+                                        let reply = wrap_ipv6_udp(dst_ip6, src_ip6, dst_port, src_port, &resp);
+                                        tx.send_to_tun(&reply);
+                                        continue;
+                                    }
+                                    RuleAction::Proxy => {
+                                        let resp = if q.qtype == 1 {
+                                            let fip = fake_pool.alloc_v4(&q.qname);
+                                            if let Ok(mut dg) = fake_domain_shared.lock() {
+                                                if dg.len() > MAX_DNAT_ENTRIES {
+                                                    dg.clear();
+                                                }
+                                                dg.insert(u32::from(fip), q.qname.clone());
+                                            }
+                                            build_a_response(dns_payload, q.question_end, fip, 30)
+                                        } else if q.qtype == 28 && cfg.use_ipv6_fakeip {
+                                            let fip6 = fake_pool.alloc_v6(&q.qname);
+                                            if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                                                if dg6.len() > MAX_DNAT_ENTRIES {
+                                                    dg6.clear();
+                                                }
+                                                dg6.insert(fip6.octets(), q.qname.clone());
+                                            }
+                                            build_aaaa_response(dns_payload, q.question_end, fip6, 30)
+                                        } else {
+                                            build_nodata(dns_payload, q.question_end)
+                                        };
+                                        let reply = wrap_ipv6_udp(dst_ip6, src_ip6, dst_port, src_port, &resp);
+                                        tx.send_to_tun(&reply);
+                                        continue;
+                                    }
+                                    RuleAction::Direct => {
+                                        stats.dns_direct_queries.fetch_add(1, Ordering::Relaxed);
+                                        let upstream = cfg
+                                            .direct_dns_servers
+                                            .first()
+                                            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                                            .unwrap_or(Ipv4Addr::new(223, 5, 5, 5));
+                                        let query_owned = dns_payload.to_vec();
+                                        let tx_dns = Arc::clone(&tx);
+                                        let stats_c = Arc::clone(&stats);
+                                        let cur_if = if_index;
+                                        tokio::task::spawn_local(async move {
+                                            let mut rbuf = [0u8; 1500];
+                                            if let Ok(sock) = connect_direct_udp(SocketAddr::from((upstream, 53)), cur_if).await {
+                                                if sock.send(&query_owned).await.is_ok() {
+                                                    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(1200), sock.recv(&mut rbuf)).await {
+                                                        if n > 0 {
+                                                            let reply = wrap_ipv6_udp(dst_ip6, src_ip6, dst_port, src_port, &rbuf[..n]);
+                                                            tx_dns.send_to_tun(&reply);
+                                                            return;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let (effective_action6, requested_slot6, fallback_policy6) = if cfg.is_global_mode {
+                        (RuleAction::Proxy, 0u8, RuleFallbackPolicy::FallbackToPrimary)
+                    } else if FakeIpPool::is_fake_v6(dst_ip6) {
+                        if let Some(dom) = fake_pool.lookup_v6(dst_ip6) {
+                            let d = rules.match_domain_decision(dom);
+                            (d.action, d.outbound_slot, d.fallback)
+                        } else {
+                            (RuleAction::Proxy, 0u8, RuleFallbackPolicy::FallbackToPrimary)
+                        }
+                    } else {
+                        (
+                            rules.match_ip(IpAddr::V6(dst_ip6)),
+                            0u8,
+                            RuleFallbackPolicy::FallbackToPrimary,
+                        )
+                    };
+
+                    if effective_action6 == RuleAction::Reject {
+                        continue;
+                    }
+
+                    let resolved_slot6_opt: Option<u8> = if effective_action6 == RuleAction::Proxy {
+                        match outbound_pool.lock() {
+                            Ok(pool) => match pool.resolve_slot(requested_slot6, fallback_policy6) {
+                                Ok(s) => Some(s),
+                                Err(OutboundResolveError::PinnedSlotUnavailable(_))
+                                | Err(OutboundResolveError::NoPrimaryConfigured) => None,
+                            },
+                            Err(_) => Some(0),
+                        }
+                    } else {
+                        None
+                    };
+                    if effective_action6 == RuleAction::Proxy && resolved_slot6_opt.is_none() {
+                        continue;
+                    }
+                    let resolved_slot6 = resolved_slot6_opt.unwrap_or(0);
+                    let resolved_is_anytls6 = if effective_action6 == RuleAction::Proxy {
+                        outbound_pool
+                            .lock()
+                            .ok()
+                            .and_then(|pool| {
+                                pool.get(resolved_slot6)
+                                    .map(|s| matches!(s.backend, OutboundBackend::AnyTls { .. }))
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let socks5_active6 = !resolved_is_anytls6
+                        && socks5_shared
+                            .lock()
+                            .map(|g| g.is_some())
+                            .unwrap_or(false);
+
+                    if (effective_action6 == RuleAction::Direct
+                        || (effective_action6 == RuleAction::Proxy && (resolved_is_anytls6 || socks5_active6)))
+                        && proto6 == 6
+                        && pkt.len() >= 54
+                    {
+                        if effective_action6 == RuleAction::Proxy {
+                            let sport = u16::from_be_bytes([pkt[40], pkt[41]]);
+                            let dport = u16::from_be_bytes([pkt[42], pkt[43]]);
+                            let tcp_flags = pkt[40 + 13];
+                            if (tcp_flags & 0x02) != 0 {
+                                if resolved_is_anytls6 {
+                                    if let Ok(mut am) = anytls_flow_map.lock() {
+                                        if am.len() >= MAX_DIRECT_TCP_CONNS * 2 {
+                                            am.clear();
+                                        }
+                                        am.insert((sport, SocketAddr::from((dst_ip6, dport))), resolved_slot6);
+                                    }
+                                } else if socks5_active6 {
+                                    if let Ok(mut fs) = socks5_flow_set.lock() {
+                                        if fs.len() >= MAX_DIRECT_TCP_CONNS * 2 {
+                                            fs.clear();
+                                        }
+                                        fs.insert((sport, SocketAddr::from((dst_ip6, dport))));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref ltx) = lwip_tx {
+                            let _ = ltx.try_send(pkt);
+                        }
+                        continue;
+                    }
+
+                    if effective_action6 == RuleAction::Direct && proto6 == 17 && pkt.len() >= 48 {
+                        let sport = u16::from_be_bytes([pkt[40], pkt[41]]);
+                        let dport = u16::from_be_bytes([pkt[42], pkt[43]]);
+                        let key = (IpAddr::V6(src_ip6), sport, IpAddr::V6(dst_ip6), dport);
+                        let payload = &pkt[48..];
+                        if let Some(entry) = udp_nat.get_mut(&key) {
+                            entry.last_used = Instant::now();
+                            let _ = entry.sock.send(payload).await;
+                        } else if udp_nat.len() < MAX_UDP_NAT_SESSIONS {
+                            if let Ok(sock) = connect_direct_udp(SocketAddr::from((dst_ip6, dport)), if_index).await {
+                                let sock_arc = Arc::new(sock);
+                                let _ = sock_arc.send(payload).await;
+                                udp_nat.insert(key, UdpNatEntry { sock: Arc::clone(&sock_arc), last_used: Instant::now() });
+                                let tx_udp = Arc::clone(&tx);
+                                tokio::task::spawn_local(async move {
+                                    let mut buf = [0u8; 2048];
+                                    loop {
+                                        match tokio::time::timeout(Duration::from_secs(60), sock_arc.recv(&mut buf)).await {
+                                            Ok(Ok(n)) if n > 0 => {
+                                                let reply = wrap_ipv6_udp(dst_ip6, src_ip6, dport, sport, &buf[..n]);
+                                                tx_udp.send_to_tun(&reply);
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            stats.udp_nat_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+
                     let mut trigger_auto_rebind = false;
                     if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
                         match t.encapsulate(&pkt, &mut wg_enc_buf) {
@@ -1679,6 +2121,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
     let logs_c = Arc::clone(&logs);
     let error_logs_c = Arc::clone(&error_logs);
     let direct_c = Arc::clone(&direct_ips);
+    let outbound_pool_c = Arc::clone(&outbound_pool);
     let alive_c = Arc::clone(&alive);
 
     let handle = std::thread::Builder::new()
@@ -1691,7 +2134,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
             {
                 let local = LocalSet::new();
                 rt.block_on(local.run_until(run_engine_loop(
-                    cfg, ingest_rx, cmd_rx, tx_sender, stats_c, logs_c, error_logs_c, direct_c, alive_c,
+                    cfg, ingest_rx, cmd_rx, tx_sender, stats_c, logs_c, error_logs_c, direct_c, outbound_pool_c, alive_c,
                 )));
             }
         })
@@ -2150,6 +2593,56 @@ mod tests {
             Err(OutboundResolveError::PinnedSlotUnavailable(2))
         );
         assert_eq!(pool.resolve_slot(2, RuleFallbackPolicy::FallbackToPrimary), Ok(0));
+    }
+
+    #[test]
+    fn outbound_pool_builds_primary_anytls_slot_zero() {
+        let json = r#"{
+            "private_key_b64": "",
+            "peer_public_key_b64": "",
+            "reserved": [0, 0, 0],
+            "endpoint_host": "127.0.0.1",
+            "endpoint_port": 0,
+            "is_awg": false,
+            "warp_ipv4": "172.16.0.2",
+            "warp_ipv6": null,
+            "mtu": 1280,
+            "is_global_mode": false,
+            "final_action": 1,
+            "use_ipv6_fakeip": false,
+            "block_external_dns": true,
+            "allowed_dns_ipv4s": ["1.1.1.1"],
+            "direct_dns_servers": ["223.5.5.5"],
+            "idx_path": null,
+            "if_index": 0,
+            "socks5_host": null,
+            "socks5_port": 0,
+            "socks5_user": null,
+            "socks5_pass": null,
+            "primary_slot_kind": "anytls",
+            "primary_anytls": {
+                "slot": 0,
+                "id": "glados-us",
+                "label": "US-GLaDOS-01",
+                "kind": "anytls",
+                "server": "us.example.com",
+                "port": 2577,
+                "password": "pw",
+                "sni": "152734.default.cloudflare.systems",
+                "alpn": ["h2", "http/1.1"],
+                "insecure": true,
+                "udp": true,
+                "idle_check_secs": 30,
+                "idle_timeout_secs": 30,
+                "min_idle_session": 0
+            },
+            "outbound_slots": []
+        }"#;
+        let cfg: V4EngineConfig = serde_json::from_str(json).expect("parse primary anytls cfg");
+        let pool = build_outbound_pool(&cfg);
+        assert!(!pool.get(0).unwrap().allows_socks5_double_hop());
+        assert_eq!(pool.get(0).unwrap().id, "glados-us");
+        assert_eq!(pool.resolve_slot(0, RuleFallbackPolicy::FallbackToPrimary), Ok(0));
     }
 
     #[test]

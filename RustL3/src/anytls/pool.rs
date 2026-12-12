@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,7 @@ pub struct AnyTlsSessionPool {
     connector: TlsConnector,
     idle: Mutex<VecDeque<PooledSession>>,
     generation: AtomicU64,
+    if_index: AtomicU32,
     pub metrics: Arc<AnyTlsPoolMetrics>,
 }
 
@@ -46,8 +48,13 @@ impl AnyTlsSessionPool {
             connector: TlsConnector::from(tls_cfg),
             idle: Mutex::new(VecDeque::with_capacity(4)),
             generation: AtomicU64::new(1),
+            if_index: AtomicU32::new(0),
             metrics: Arc::new(AnyTlsPoolMetrics::default()),
         }
+    }
+
+    pub fn set_if_index(&self, idx: u32) {
+        self.if_index.store(idx, Ordering::Relaxed);
     }
 
     pub fn config(&self) -> &AnyTlsConfig {
@@ -96,9 +103,8 @@ impl AnyTlsSessionPool {
     async fn dial_authenticated_session(&self) -> Result<PooledSession, String> {
         let started = Instant::now();
         let cur_gen = self.generation.load(Ordering::Acquire);
-        let addr = format!("{}:{}", self.config.server, self.config.port);
-
-        let tcp = TcpStream::connect(&addr)
+        let cur_if = self.if_index.load(Ordering::Relaxed);
+        let tcp = connect_bound_tcp_host(&self.config.server, self.config.port, cur_if)
             .await
             .map_err(|e| {
                 self.handle_io_error(&e);
@@ -107,7 +113,6 @@ impl AnyTlsSessionPool {
                     .fetch_add(1, Ordering::Relaxed);
                 format!("anytls tcp connect failed: {e}")
             })?;
-        let _ = tcp.set_nodelay(true);
 
         let sni_host = if self.config.sni.is_empty() {
             self.config.server.clone()
@@ -192,6 +197,93 @@ impl AnyTlsSessionPool {
     }
 }
 
+fn bind_anytls_socket_if(sock: &Socket, is_v6: bool, if_index: u32) {
+    if if_index == 0 {
+        return;
+    }
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let idx = if_index as libc::c_uint;
+        if is_v6 {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_BOUND_IF,
+                &idx as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        } else {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_BOUND_IF,
+                &idx as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    let _ = (sock, is_v6);
+}
+
+async fn connect_bound_tcp_host(server: &str, port: u16, if_index: u32) -> std::io::Result<TcpStream> {
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((server, port)),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "anytls dns lookup timeout"))??;
+
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        let is_v6 = addr.is_ipv6();
+        let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
+        let Ok(sock) = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)) else {
+            continue;
+        };
+        let _ = sock.set_nonblocking(true);
+        let _ = sock.set_nodelay(true);
+        bind_anytls_socket_if(&sock, is_v6, if_index);
+        match sock.connect(&addr.into()) {
+            Ok(()) => {}
+            Err(e)
+                if e.raw_os_error() == Some(libc::EINPROGRESS)
+                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        }
+        let std_tcp: std::net::TcpStream = sock.into();
+        let Ok(stream) = TcpStream::from_std(std_tcp) else {
+            continue;
+        };
+        match tokio::time::timeout(Duration::from_secs(6), stream.writable()).await {
+            Ok(Ok(())) => {
+                if let Ok(Some(err)) = stream.take_error() {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                last_err = Some(e);
+            }
+            Err(_) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "anytls tcp connect timeout",
+                ));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "anytls no reachable address")
+    }))
+}
+
 pub struct AnyTlsStreamHandle<'a> {
     pool: &'a AnyTlsSessionPool,
     session: Option<PooledSession>,
@@ -263,6 +355,202 @@ impl<'a> AnyTlsStreamHandle<'a> {
             let fin_frame = AnyTlsFrame::Fin { sid };
             if fin_frame.encode(&mut wire).is_ok() {
                 let _ = s.stream.write_all(&wire).await;
+            }
+        }
+    }
+
+    pub async fn relay_bidirectional<S>(
+        mut self,
+        client_stream: S,
+        target: &TargetAddr,
+    ) -> Result<(), String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let sid = self.open_stream(target).await?;
+        let session = self
+            .session
+            .take()
+            .ok_or_else(|| "session already consumed".to_string())?;
+        let next_sid = session.next_sid;
+        let generation = session.generation;
+        let (mut tls_rd, mut tls_wr) = tokio::io::split(session.stream);
+        let (mut cli_rd, mut cli_wr) = tokio::io::split(client_stream);
+        let pool = self.pool;
+
+        let uplink = async {
+            let mut buf = vec![0u8; 16384];
+            loop {
+                let n = cli_rd
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| format!("client read failed: {e}"))?;
+                if n == 0 {
+                    let mut fin = Vec::with_capacity(5);
+                    AnyTlsFrame::Fin { sid }.encode(&mut fin)?;
+                    tls_wr.write_all(&fin).await.map_err(|e| {
+                        pool.handle_io_error(&e);
+                        format!("anytls fin write failed: {e}")
+                    })?;
+                    let _ = tls_wr.flush().await;
+                    break;
+                }
+                let mut wire = Vec::with_capacity(7 + n);
+                AnyTlsFrame::Psh {
+                    sid,
+                    data: buf[..n].to_vec(),
+                }
+                .encode(&mut wire)?;
+                tls_wr.write_all(&wire).await.map_err(|e| {
+                    pool.handle_io_error(&e);
+                    format!("anytls data write failed: {e}")
+                })?;
+                tls_wr.flush().await.map_err(|e| {
+                    pool.handle_io_error(&e);
+                    format!("anytls data flush failed: {e}")
+                })?;
+            }
+            Ok::<(), String>(())
+        };
+
+        let downlink = async {
+            let mut acc = Vec::with_capacity(32768);
+            let mut tmp = vec![0u8; 16384];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(120), tls_rd.read(&mut tmp))
+                    .await
+                    .map_err(|_| "anytls stream idle timeout".to_string())?
+                    .map_err(|e| {
+                        pool.handle_io_error(&e);
+                        format!("anytls read failed: {e}")
+                    })?;
+                if n == 0 {
+                    let _ = cli_wr.shutdown().await;
+                    return Ok::<bool, String>(false);
+                }
+                acc.extend_from_slice(&tmp[..n]);
+                while let Some((frame, consumed)) = AnyTlsFrame::decode(&acc)? {
+                    acc.drain(..consumed);
+                    match frame {
+                        AnyTlsFrame::Psh { sid: fsid, data } if fsid == sid => {
+                            if !data.is_empty() {
+                                cli_wr
+                                    .write_all(&data)
+                                    .await
+                                    .map_err(|e| format!("client write failed: {e}"))?;
+                            }
+                        }
+                        AnyTlsFrame::SynAck {
+                            sid: fsid,
+                            error: Some(err),
+                        } if fsid == sid => {
+                            let _ = cli_wr.shutdown().await;
+                            return Err(format!("anytls synack error: {err}"));
+                        }
+                        AnyTlsFrame::Fin { sid: fsid } if fsid == sid => {
+                            let _ = cli_wr.shutdown().await;
+                            return Ok(acc.is_empty());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        tokio::pin!(uplink);
+        tokio::pin!(downlink);
+        let can_recycle = tokio::select! {
+            down_res = &mut downlink => {
+                down_res?
+            }
+            up_res = &mut uplink => {
+                up_res?;
+                match tokio::time::timeout(Duration::from_secs(15), &mut downlink).await {
+                    Ok(down_res) => down_res?,
+                    Err(_) => false,
+                }
+            }
+        };
+        if can_recycle {
+            let reunited = tls_rd.unsplit(tls_wr);
+            pool.release_session(PooledSession {
+                stream: reunited,
+                next_sid,
+                last_used: Instant::now(),
+                generation,
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn exchange_tcp_dns(
+        mut self,
+        dns_server: std::net::SocketAddr,
+        query: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let target = match dns_server {
+            std::net::SocketAddr::V4(v4) => TargetAddr::V4(*v4.ip(), v4.port()),
+            std::net::SocketAddr::V6(v6) => TargetAddr::V6(*v6.ip(), v6.port()),
+        };
+        let sid = self.open_stream(&target).await?;
+        let mut framed = Vec::with_capacity(2 + query.len());
+        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        framed.extend_from_slice(query);
+        self.send_data(sid, &framed).await?;
+        if let Some(s) = self.session.as_mut() {
+            s.stream.flush().await.map_err(|e| {
+                self.pool.handle_io_error(&e);
+                format!("anytls dns flush failed: {e}")
+            })?;
+        }
+
+        let mut acc = Vec::with_capacity(4096);
+        let mut dns_payload_acc = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        loop {
+            let n = tokio::time::timeout_at(deadline, self.read_raw(&mut tmp))
+                .await
+                .map_err(|_| "anytls dns timeout".to_string())??;
+            if n == 0 {
+                return Err("anytls dns eof".to_string());
+            }
+            acc.extend_from_slice(&tmp[..n]);
+            while let Some((frame, consumed)) = AnyTlsFrame::decode(&acc)? {
+                acc.drain(..consumed);
+                match frame {
+                    AnyTlsFrame::Psh { sid: fsid, data } if fsid == sid => {
+                        dns_payload_acc.extend_from_slice(&data);
+                        if dns_payload_acc.len() >= 2 {
+                            let msg_len = u16::from_be_bytes([dns_payload_acc[0], dns_payload_acc[1]]) as usize;
+                            if dns_payload_acc.len() >= 2 + msg_len {
+                                let resp = dns_payload_acc[2..2 + msg_len].to_vec();
+                                self.close_stream(sid).await;
+                                if acc.is_empty() {
+                                    self.recycle();
+                                }
+                                return Ok(resp);
+                            }
+                        }
+                    }
+                    AnyTlsFrame::SynAck {
+                        sid: fsid,
+                        error: Some(err),
+                    } if fsid == sid => {
+                        return Err(format!("anytls dns synack error: {err}"));
+                    }
+                    AnyTlsFrame::Fin { sid: fsid } if fsid == sid => {
+                        if dns_payload_acc.len() >= 2 {
+                            let msg_len = u16::from_be_bytes([dns_payload_acc[0], dns_payload_acc[1]]) as usize;
+                            if dns_payload_acc.len() >= 2 + msg_len {
+                                return Ok(dns_payload_acc[2..2 + msg_len].to_vec());
+                            }
+                        }
+                        return Err("anytls dns truncated before fin".to_string());
+                    }
+                    _ => {}
+                }
             }
         }
     }

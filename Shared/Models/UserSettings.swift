@@ -60,18 +60,19 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
     enum ProtocolPreference: String, Codable, CaseIterable, Identifiable, Sendable {
-        case auto, awg, wg
+        case auto, awg, wg, glados
         var id: String { rawValue }
         var label: String {
             switch self {
             case .auto: return "自动推荐"
             case .awg: return "AmneziaWG"
             case .wg: return "WireGuard"
+            case .glados: return "GLaDOS"
             }
         }
         var concreteProtocol: WARPProtocol? {
             switch self {
-            case .auto: return nil
+            case .auto, .glados: return nil
             case .awg: return .awg
             case .wg: return .wg
             }
@@ -199,6 +200,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     var trafficBillingDay = 1
     var trafficSplitNetworkType = true
     var notificationSettings = NotificationSettings()
+    var selectedGLaDOSNodeID: String? = nil
 
     /// Backward-compatible view onto `privacyMode` (true for `.standard` and `.strict`, false for `.off`).
     var dnsLeakProtection: Bool {
@@ -219,6 +221,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
         case customDNSEntries, selectedDNSID
         case notificationSettings
+        case selectedGLaDOSNodeID
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
@@ -272,6 +275,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         trafficBillingDay = try c.decodeIfPresent(Int.self, forKey: .trafficBillingDay) ?? trafficBillingDay
         trafficSplitNetworkType = try c.decodeIfPresent(Bool.self, forKey: .trafficSplitNetworkType) ?? trafficSplitNetworkType
         notificationSettings = try c.decodeIfPresent(NotificationSettings.self, forKey: .notificationSettings) ?? notificationSettings
+        selectedGLaDOSNodeID = try c.decodeIfPresent(String.self, forKey: .selectedGLaDOSNodeID)
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {
         switch hours {
