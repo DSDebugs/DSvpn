@@ -522,7 +522,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testV3084MemoryBudgetsAndAsyncSwitchTransaction() throws {
-        XCTAssertEqual(SplitRuleIndex.maxBytes, 16 * 1024 * 1024)
+        XCTAssertEqual(SplitRuleIndex.maxBytes, 64 * 1024 * 1024)
         var events: [String] = []
         let tx = TunnelSwitchTransaction(
             installUnionRoutes: {},

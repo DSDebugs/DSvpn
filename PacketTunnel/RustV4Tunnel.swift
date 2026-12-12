@@ -1,0 +1,422 @@
+import Darwin
+import DSVPNL3
+import Foundation
+import Network
+import NetworkExtension
+
+private func rustV4TunTxCallback(
+    _ ctx: UnsafeMutableRawPointer?,
+    _ data: UnsafePointer<UInt8>,
+    _ len: Int,
+    _ family: UInt8
+) {
+    guard let ctx, len > 0 else { return }
+    let tunnel = Unmanaged<RustV4Tunnel>.fromOpaque(ctx).takeUnretainedValue()
+    let pkt = Data(bytes: data, count: len)
+    let proto = NSNumber(value: family == 6 ? AF_INET6 : AF_INET)
+    tunnel.writePacketToFlow(pkt, proto: proto)
+}
+
+/// Pure-Rust v4.0.0 PacketTunnel data plane powered by single-thread Tokio + meow-lwip + BoringTun + daachorse.
+final class RustV4Tunnel: @unchecked Sendable {
+    struct TrafficSnapshot {
+        let packetsFromSystem: UInt64
+        let packetsToSystem: UInt64
+        let rxBytes: UInt64
+        let txBytes: UInt64
+    }
+
+    struct HealthSnapshot {
+        let txPackets: UInt64
+        let rxPackets: UInt64
+        let isRecentlyActive: Bool
+    }
+
+    private struct RustEngineConfigJSON: Encodable {
+        let private_key_b64: String
+        let peer_public_key_b64: String
+        let reserved: [UInt8]
+        let endpoint_host: String
+        let endpoint_port: UInt16
+        let is_awg: Bool
+        let warp_ipv4: String
+        let warp_ipv6: String?
+        let mtu: UInt16
+        let is_global_mode: Bool
+        let final_action: UInt8
+        let use_ipv6_fakeip: Bool
+        let block_external_dns: Bool
+        let allowed_dns_ipv4s: [String]
+        let direct_dns_servers: [String]
+        let idx_path: String?
+        let if_index: UInt32
+        let socks5_host: String?
+        let socks5_port: UInt16
+        let socks5_user: String?
+        let socks5_pass: String?
+    }
+
+    private struct RustLogItem: Decodable {
+        let timestamp: Double
+        let host: String
+        let action: String
+        let match_type: String
+    }
+
+    private weak var provider: NEPacketTunnelProvider?
+    private let lock = NSLock()
+    private var engine: OpaquePointer?
+    private var currentMTU: UInt16 = 1280
+    private var preferences = UserSettings()
+    private var isGlobalMode = true
+    private var finalActionCode: UInt8 = 1
+    private var running = false
+    private var policyTransition = false
+    private var lastRxPacketsObserved: UInt64 = 0
+    private var lastRxActivityUptime: TimeInterval = 0
+
+    init(provider: NEPacketTunnelProvider) {
+        self.provider = provider
+    }
+
+    deinit {
+        stop()
+    }
+
+    func configureMTU(_ mtu: Int) {
+        lock.lock()
+        currentMTU = UInt16(max(1200, min(1500, mtu)))
+        lock.unlock()
+    }
+
+    func configurePrivacy(preferences: UserSettings) {
+        lock.lock()
+        self.preferences = preferences
+        lock.unlock()
+    }
+
+    func installPolicy(_ policy: ProviderRoutingPolicy, preferences: UserSettings) {
+        lock.lock()
+        self.preferences = preferences
+        switch policy {
+        case .global:
+            self.isGlobalMode = true
+            self.finalActionCode = 1
+        case .split(let index):
+            self.isGlobalMode = false
+            self.finalActionCode = index.finalAction == .direct ? 0 : (index.finalAction == .reject ? 2 : 1)
+        }
+        let eng = self.engine
+        let isGlobal = self.isGlobalMode
+        let fa = self.finalActionCode
+        lock.unlock()
+
+        if let eng {
+            let idxPath = (try? SplitRuleStore.shared.indexURL().path)
+            if let idxPath {
+                idxPath.withCString { cstr in
+                    _ = dsvpn_v4_reload_rules(eng, cstr, isGlobal ? 1 : 0, fa)
+                }
+            } else {
+                _ = dsvpn_v4_reload_rules(eng, nil, isGlobal ? 1 : 0, fa)
+            }
+        }
+    }
+
+    func setPolicyTransition(_ active: Bool) {
+        lock.lock()
+        policyTransition = active
+        lock.unlock()
+    }
+
+    func start(endpoint: WARPEndpoint, account: WARPAccount) throws {
+        let jsonStr = try buildConfigJSON(endpoint: endpoint, account: account)
+        let ptr: OpaquePointer? = jsonStr.withCString { cstr in
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            return dsvpn_v4_start(cstr, rustV4TunTxCallback, ctx)
+        }
+        guard let ptr else {
+            throw WARPError.message("Rust v4.0 引擎启动失败。")
+        }
+        lock.lock()
+        if let old = engine {
+            dsvpn_v4_stop(old)
+        }
+        engine = ptr
+        running = true
+        lastRxPacketsObserved = 0
+        lastRxActivityUptime = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
+
+        startReadingPacketFlow()
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        let eng = engine
+        engine = nil
+        lock.unlock()
+        if let eng {
+            dsvpn_v4_stop(eng)
+        }
+    }
+
+    func switchEndpoint(to endpoint: WARPEndpoint, account: WARPAccount) throws {
+        let jsonStr = try buildConfigJSON(endpoint: endpoint, account: account)
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else {
+            throw WARPError.message("引擎未运行。")
+        }
+        let rc = jsonStr.withCString { cstr in
+            dsvpn_v4_switch_endpoint(eng, cstr)
+        }
+        if rc != 0 {
+            throw WARPError.message("切换节点失败。")
+        }
+    }
+
+    func reconnectForWake(reason _: String) {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return }
+        _ = dsvpn_v4_reconnect_udp(eng, currentInterfaceIndex())
+    }
+
+    func enterSleep() {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        if let eng {
+            dsvpn_v4_set_sleep(eng, 1)
+        }
+    }
+
+    func exitSleepAndWake(reason: String) {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        if let eng {
+            dsvpn_v4_set_sleep(eng, 0)
+            _ = dsvpn_v4_reconnect_udp(eng, currentInterfaceIndex())
+        }
+    }
+
+    func trimMemory() {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        if let eng {
+            dsvpn_v4_trim_memory(eng)
+        }
+    }
+
+    func snapshot() -> TrafficSnapshot {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else {
+            return TrafficSnapshot(packetsFromSystem: 0, packetsToSystem: 0, rxBytes: 0, txBytes: 0)
+        }
+        var st = DSVPNV4Stats()
+        dsvpn_v4_get_stats(eng, &st)
+        return TrafficSnapshot(
+            packetsFromSystem: st.packets_from_system,
+            packetsToSystem: st.packets_to_system,
+            rxBytes: st.rx_bytes,
+            txBytes: st.tx_bytes
+        )
+    }
+
+    func healthSnapshot() -> HealthSnapshot {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else {
+            return HealthSnapshot(txPackets: 0, rxPackets: 0, isRecentlyActive: false)
+        }
+        var st = DSVPNV4Stats()
+        dsvpn_v4_get_stats(eng, &st)
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        if st.rx_packets > lastRxPacketsObserved {
+            lastRxPacketsObserved = st.rx_packets
+            lastRxActivityUptime = now
+        }
+        let active = (now - lastRxActivityUptime) < 12.0
+        lock.unlock()
+        return HealthSnapshot(txPackets: st.tx_packets, rxPackets: st.rx_packets, isRecentlyActive: active)
+    }
+
+    func routingLogVersion() -> UInt64 {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return 0 }
+        var st = DSVPNV4Stats()
+        dsvpn_v4_get_stats(eng, &st)
+        return st.routing_log_version
+    }
+
+    func routingLogSnapshot() -> SplitRuleLogSnapshot {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return .empty }
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        let n = buf.withUnsafeMutableBufferPointer { ptr in
+            dsvpn_v4_copy_routing_logs(eng, ptr.baseAddress, ptr.count)
+        }
+        guard n > 0 else { return .empty }
+        guard let items = try? JSONDecoder().decode([RustLogItem].self, from: Data(buf.prefix(n))) else {
+            return .empty
+        }
+        var proxyCount = 0
+        var directCount = 0
+        var rejectCount = 0
+        var entries: [SplitRuleLogEntry] = []
+        entries.reserveCapacity(items.count)
+        for (idx, item) in items.enumerated().reversed() {
+            let act: RuleAction = item.action == "direct" ? .direct : (item.action == "reject" ? .reject : .proxy)
+            switch act {
+            case .proxy: proxyCount += 1
+            case .direct: directCount += 1
+            case .reject: rejectCount += 1
+            }
+            entries.append(SplitRuleLogEntry(
+                id: UInt64(idx + 1),
+                timestamp: item.timestamp,
+                proto: "DNS",
+                host: item.host,
+                port: 53,
+                resolvedIP: "",
+                action: act,
+                ruleDetail: item.match_type,
+                rxBytes: 0,
+                txBytes: 0,
+                note: ""
+            ))
+        }
+        return SplitRuleLogSnapshot(
+            entries: entries,
+            proxyCount: proxyCount,
+            directCount: directCount,
+            rejectCount: rejectCount,
+            totalCount: entries.count
+        )
+    }
+
+    func clearRoutingLogs() {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        if let eng {
+            dsvpn_v4_clear_routing_logs(eng)
+        }
+    }
+
+    func directRouteVersion() -> UInt64 {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return 0 }
+        var st = DSVPNV4Stats()
+        dsvpn_v4_get_stats(eng, &st)
+        return st.direct_route_version
+    }
+
+    func directRouteIPs() -> [IPv4CIDR] {
+        lock.lock()
+        let eng = engine
+        lock.unlock()
+        guard let eng else { return [] }
+        var rawIPs = [UInt32](repeating: 0, count: 512)
+        let count = rawIPs.withUnsafeMutableBufferPointer { ptr in
+            dsvpn_v4_copy_direct_ips(eng, ptr.baseAddress, ptr.count)
+        }
+        return rawIPs.prefix(count).map { IPv4CIDR(network: $0, prefix: 32) }
+    }
+
+    fileprivate func writePacketToFlow(_ pkt: Data, proto: NSNumber) {
+        provider?.packetFlow.writePackets([pkt], withProtocols: [proto])
+    }
+
+    private func startReadingPacketFlow() {
+        guard let provider else { return }
+        provider.packetFlow.readPackets { [weak self] packets, _ in
+            guard let self else { return }
+            self.lock.lock()
+            let isRunning = self.running
+            let eng = self.engine
+            let inTransition = self.policyTransition
+            self.lock.unlock()
+            guard isRunning, let eng else { return }
+
+            if !inTransition {
+                for pkt in packets where !pkt.isEmpty {
+                    pkt.withUnsafeBytes { raw in
+                        if let base = raw.bindMemory(to: UInt8.self).baseAddress {
+                            _ = dsvpn_v4_ingest_packet(eng, base, pkt.count)
+                        }
+                    }
+                }
+            }
+            self.startReadingPacketFlow()
+        }
+    }
+
+    private func currentInterfaceIndex() -> UInt32 {
+        if let idx = provider?.defaultPath?.availableInterfaces.first?.index, idx > 0 {
+            return UInt32(idx)
+        }
+        return 0
+    }
+
+    private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount) throws -> String {
+        lock.lock()
+        let mtu = currentMTU
+        let prefs = preferences
+        let isGlobal = isGlobalMode
+        let finalAct = finalActionCode
+        lock.unlock()
+
+        let r0: UInt8 = account.reserved.count > 0 ? account.reserved[0] : 0
+        let r1: UInt8 = account.reserved.count > 1 ? account.reserved[1] : 0
+        let r2: UInt8 = account.reserved.count > 2 ? account.reserved[2] : 0
+        let idxPath = isGlobal ? nil : (try? SplitRuleStore.shared.indexURL().path)
+        let customIPs = prefs.customDNSIPs()
+        let allowedDNS = customIPs.isEmpty ? ["1.1.1.1", "1.0.0.1"] : customIPs
+
+        let cfg = RustEngineConfigJSON(
+            private_key_b64: account.privateKey,
+            peer_public_key_b64: account.peerPublicKey,
+            reserved: [r0, r1, r2],
+            endpoint_host: endpoint.transportEndpoint.host,
+            endpoint_port: UInt16(endpoint.transportEndpoint.port),
+            is_awg: endpoint.kind == .awg,
+            warp_ipv4: account.ipv4,
+            warp_ipv6: account.ipv6,
+            mtu: mtu,
+            is_global_mode: isGlobal,
+            final_action: finalAct,
+            use_ipv6_fakeip: prefs.addressFamily == .ipv6,
+            block_external_dns: prefs.privacyMode != .off,
+            allowed_dns_ipv4s: allowedDNS,
+            direct_dns_servers: ["223.5.5.5", "119.29.29.29"],
+            idx_path: idxPath,
+            if_index: currentInterfaceIndex(),
+            socks5_host: nil,
+            socks5_port: 0,
+            socks5_user: nil,
+            socks5_pass: nil
+        )
+        let data = try JSONEncoder().encode(cfg)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw WARPError.message("配置编码失败。")
+        }
+        return str
+    }
+}

@@ -1,3 +1,6 @@
+pub mod v4_rules;
+pub mod v4_engine;
+pub mod v4_dns;
 pub mod l4_stack;
 pub mod dnat;
 pub mod quic_sni;

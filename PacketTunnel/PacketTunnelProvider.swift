@@ -6,7 +6,7 @@ import NetworkExtension
 /// Zero Go runtime, zero Mihomo, zero gVisor: ~3-9 MiB RSS at full line rate.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let queue = DispatchQueue(label: AppIdentity.tunnelQueueLabel)
-    private var nativeL3: NativeL3Tunnel?
+    private var nativeL3: RustV4Tunnel?
     private var selected: WARPEndpoint?
     private var started: Date?
     private var preferences = UserSettings()
@@ -119,7 +119,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 selected = endpoint
                 let buildNum = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") ?? "?"
-                Diagnostics.record("start build=\(buildNum) endpoint=\(endpoint.id) engine=native-l3", process: "tunnel")
+                Diagnostics.record("start build=\(buildNum) endpoint=\(endpoint.id) engine=rust-v4", process: "tunnel")
 
                 let isCellularStart = self.defaultPath?.isExpensive ?? false
                 let mtu = preferences.effectiveMTU(for: family, isWiFi: !isCellularStart)
@@ -207,10 +207,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 watchdogStallSinceUptime = nil
                 watchdogLastFailoverUptime = 0
                 watchdogFailedEndpoints.removeAll(keepingCapacity: true)
-                let engine = NativeL3Tunnel(provider: self)
+                let engine = RustV4Tunnel(provider: self)
                 engine.configureMTU(mtu)
                 engine.configurePrivacy(preferences: preferences)
-                engine.installFilter(engine.makeFilter(policy, preferences: preferences))
+                engine.installPolicy(policy, preferences: preferences)
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
                 lastDirectRouteVersion = engine.directRouteVersion()
@@ -293,7 +293,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 runtimeState = state
                 runningCache = cache
                 let rssMB = Self.processMemoryFootprint() / 1_048_576
-                Diagnostics.record("tunnel started core=BoringTun-L3 mtu=\(mtu) routing=\(preferences.routing.mode.rawValue) route=\(routePlan.mode.summary) included=\(routePlan.includedCount) excluded=\(routePlan.excludedCount) rss=\(rssMB)MiB", process: "tunnel")
+                Diagnostics.record("tunnel started core=Rust-lwIP-V4 mtu=\(mtu) routing=\(preferences.routing.mode.rawValue) route=\(routePlan.mode.summary) included=\(routePlan.includedCount) excluded=\(routePlan.excludedCount) rss=\(rssMB)MiB", process: "tunnel")
                 completionHandler(nil)
             } catch {
                 cleanup()
@@ -494,7 +494,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func checkBlackholeWatchdog(health: NativeL3Tunnel.HealthSnapshot) {
+    private func checkBlackholeWatchdog(health: RustV4Tunnel.HealthSnapshot) {
         guard !isSleeping, !settingsOutcomeUnknown,
               let current = runtimeState,
               defaultPath?.status == .satisfied else {
@@ -803,7 +803,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
             let s = nativeL3?.snapshot()
             var reply: [String: Any] = [
-                "core": "BoringTun-L3",
+                "core": "Rust-lwIP-V4",
                 "endpoint": selected?.id ?? "",
                 "family": selected?.family?.rawValue ?? "",
                 "started": started?.timeIntervalSince1970 ?? 0,
@@ -873,7 +873,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 case .success:
                     self.runningCache = cache
                     if request.routing != nil { self.lastCompiledModDate = indexStamp }
-                    Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=native-l3", process: "tunnel")
+                    Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=rust-v4", process: "tunnel")
                     completion(.success(next))
                 case .failure(let error):
                     completion(.failure(error))
@@ -890,7 +890,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func commit(_ next: ActiveTunnelState, policy: ProviderRoutingPolicy, targetAccount: WARPAccount? = nil, completion: @escaping (Result<Void, Error>) -> Void) {
         do {
             guard !settingsOutcomeUnknown, !isApplyingSettingsOrSwitching, let previous = runtimeState, let nativeL3,
-                  let previousSettings = installedSettings, let previousFilter = nativeL3.currentFilter() else {
+                  let previousSettings = installedSettings else {
                 throw WARPError.message("隧道尚未就绪。")
             }
             let changeEndpoint = previous.endpoint != next.endpoint
@@ -912,7 +912,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let union: NEPacketTunnelNetworkSettings? = changeEndpoint
                     ? try TunnelNetworkSettings.makeNativeL3(endpoint: previous.endpoint, account: account, mtu: mtu,
                         preferences: next.settings, policy: policy, additionalEndpoints: [next.endpoint], dynamicDirectIPv4s: learned, useL4FakeIP: true) : nil
-                let targetFilter = changePolicy ? nativeL3.makeFilter(policy, preferences: next.settings) : previousFilter
+                let previousPolicy = activePolicy
                 isApplyingSettingsOrSwitching = true
                 nativeL3.setPolicyTransition(true)
                 let tx = TunnelSwitchTransaction(
@@ -922,7 +922,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         if changeEndpoint { try nativeL3.switchEndpoint(to: next.endpoint, account: account) }
                         if changePolicy {
                             nativeL3.configurePrivacy(preferences: next.settings)
-                            nativeL3.installFilter(targetFilter)
+                            nativeL3.installPolicy(policy, preferences: next.settings)
                         }
                     },
                     installTargetRoutes: {},
@@ -930,7 +930,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     reloadPrevious: {
                         if changePolicy {
                             nativeL3.configurePrivacy(preferences: previous.settings)
-                            nativeL3.installFilter(previousFilter)
+                            nativeL3.installPolicy(previousPolicy, preferences: previous.settings)
                         }
                         if changeEndpoint { try nativeL3.switchEndpoint(to: previous.endpoint, account: oldAccount) }
                     },

@@ -15,10 +15,10 @@ struct SplitDomainGroup: Codable, Sendable {
 /// Readers own the old mapping across atomic renames; never mutate published inodes.
 final class SplitRuleIndex: @unchecked Sendable {
     static let filename = "policy-v1.idx"
-    static let maxRules = 750_000
-    static let maxGroups = 128
-    static let maxBytes = 16 * 1024 * 1024
-    static let maxKeywords = 2048
+    static let maxRules = 2_000_000
+    static let maxGroups = 1024
+    static let maxBytes = 64 * 1024 * 1024
+    static let maxKeywords = 65_536
     private static let magic = Data("DSVPNR01".utf8)
     private static let actions: [RuleAction] = [.direct, .proxy, .reject]
     private static func slot(_ a: RuleAction) -> Int { a == .direct ? 0 : a == .proxy ? 1 : 2 }
