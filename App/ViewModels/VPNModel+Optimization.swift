@@ -343,7 +343,7 @@ extension VPNModel {
             do {
                 let activeCheckpoints: OptimizationCheckpointStore? = connected ? nil : checkpoints
                 let preparation = NodePreparation(accounts: accounts, caches: caches,
-                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: activeCheckpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
+                    registration: WARPRegistration(), optimizer: MihomoOptimizer(family: family, settings: configuration, checkpoints: activeCheckpoints ?? OptimizationCheckpointStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ephemeral-checkpoints")), userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
                     family: family, settings: configuration, checkpoints: activeCheckpoints)
                 let ready = try await preparation.prepare(kind: kind, force: force) { [weak self] update in
                     await self?.receive(update, ticket: ticket, kind: kind)
@@ -541,7 +541,7 @@ extension VPNModel {
                         accounts: accounts,
                         caches: caches,
                         registration: WARPRegistration(),
-                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: activeCheckpoints, userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
+                        optimizer: MihomoOptimizer(family: family, settings: stepConfig, checkpoints: activeCheckpoints ?? OptimizationCheckpointStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ephemeral-checkpoints")), userInitiated: force, bindInterface: connected ? currentPhysicalInterface : nil),
                         family: family,
                         settings: stepConfig,
                         checkpoints: activeCheckpoints
