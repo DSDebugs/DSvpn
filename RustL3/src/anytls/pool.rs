@@ -260,7 +260,8 @@ impl<'a> AnyTlsStreamHandle<'a> {
     pub async fn close_stream(&mut self, sid: u32) {
         if let Some(s) = self.session.as_mut() {
             let mut wire = Vec::with_capacity(5);
-            if AnyTlsFrame::Fin { sid }.encode(&mut wire).is_ok() {
+            let fin_frame = AnyTlsFrame::Fin { sid };
+            if fin_frame.encode(&mut wire).is_ok() {
                 let _ = s.stream.write_all(&wire).await;
             }
         }
