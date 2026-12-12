@@ -71,6 +71,15 @@ final class VPNModel {
     var switchingTargetID: String?
     var nodeSwitchError: String?
     var nodeRefreshNotice: String?
+    var gladosSubscriptions: [GLaDOSSubscriptionBundle] = []
+    var gladosManualNodes: [AnyTLSNode] = []
+    var gladosSlotAssignments: [UInt8: String] = [:]
+    var gladosImporting = false
+    var gladosError: String?
+    @ObservationIgnored lazy var gladosStore: GLaDOSSubscriptionStore = GLaDOSSubscriptionStore()
+    @ObservationIgnored let notificationService = NotificationCenterService()
+    @ObservationIgnored var lastTrafficMilestoneBytes: UInt64 = 0
+    @ObservationIgnored var lastPeriodicReportAt: Date?
     struct RefreshBenchmark {
         let endpoint: WARPEndpoint
         let latencyMS: Int

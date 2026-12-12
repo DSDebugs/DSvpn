@@ -478,6 +478,8 @@ private struct RuleSubscriptionEditorSheet: View {
     @State private var updateInterval: RuleUpdateInterval
     @State private var customHoursText: String
     @State private var includeApplePushDirect: Bool
+    @State private var outboundSlot: UInt8
+    @State private var fallbackPolicy: UInt8
     @State private var saving = false
     @State private var errorMessage: String?
 
@@ -492,6 +494,8 @@ private struct RuleSubscriptionEditorSheet: View {
         _updateInterval = State(initialValue: existing?.updateInterval ?? .daily)
         _customHoursText = State(initialValue: String(existing?.customIntervalHours ?? 24))
         _includeApplePushDirect = State(initialValue: existing?.effectiveIncludeApplePushDirect ?? false)
+        _outboundSlot = State(initialValue: existing?.outboundSlot ?? 0)
+        _fallbackPolicy = State(initialValue: existing?.fallbackPolicy ?? 0)
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -546,6 +550,25 @@ private struct RuleSubscriptionEditorSheet: View {
                     Text(t("分流策略"))
                 } footer: {
                     Text(t("IP 规则支持代理/直连/拒绝（按列表顺序优先生效）；域名规则在原生 L3 模式下仅支持 DNS 拦截（拒绝）。"))
+                }
+
+                if action == .proxy {
+                    Section {
+                        Picker("指定出站线路", selection: $outboundSlot) {
+                            Text(model.slotSummaryLabel(for: 0)).tag(UInt8(0))
+                            ForEach(UInt8(1)...UInt8(4), id: \.self) { slot in
+                                Text(model.slotSummaryLabel(for: slot)).tag(slot)
+                            }
+                        }
+                        if outboundSlot > 0 {
+                            Picker("节点缺失兜底", selection: $fallbackPolicy) {
+                                Text("自动回退主线路").tag(UInt8(0))
+                                Text("严格阻断并告警").tag(UInt8(1))
+                            }
+                        }
+                    } header: {
+                        Text("5 路出站指定")
+                    }
                 }
 
                 Section {
@@ -700,7 +723,9 @@ private struct RuleSubscriptionEditorSheet: View {
             ipCount: existing?.ipCount ?? 0,
             domainCount: existing?.domainCount ?? 0,
             lastError: nil,
-            includeApplePushDirect: existing?.id == RuleSubscription.presetAppleID ? includeApplePushDirect : existing?.includeApplePushDirect
+            includeApplePushDirect: existing?.id == RuleSubscription.presetAppleID ? includeApplePushDirect : existing?.includeApplePushDirect,
+            outboundSlot: action == .proxy ? outboundSlot : 0,
+            fallbackPolicy: fallbackPolicy
         )
     }
 
@@ -762,6 +787,8 @@ private struct CustomSplitRuleEditorSheet: View {
     @State private var name: String
     @State private var rows: [EditableRow]
     @State private var invalidRowIDs: Set<UUID> = []
+    @State private var outboundSlot: UInt8
+    @State private var fallbackPolicy: UInt8
     @State private var errorMessage: String?
     @State private var saving = false
 
@@ -778,6 +805,8 @@ private struct CustomSplitRuleEditorSheet: View {
             EditableRow(id: $0.id, pattern: $0.pattern, matchType: $0.matchType, action: $0.action)
         }
         _rows = State(initialValue: initial.isEmpty ? [EditableRow()] : initial)
+        _outboundSlot = State(initialValue: existing?.outboundSlot ?? 0)
+        _fallbackPolicy = State(initialValue: existing?.fallbackPolicy ?? 0)
     }
 
     var body: some View {
@@ -1139,7 +1168,9 @@ private struct CustomSplitRuleEditorSheet: View {
             domainCount: validated.filter { $0.matchType != .ip }.count,
             lastError: nil,
             isCustom: true,
-            customEntries: validated
+            customEntries: validated,
+            outboundSlot: validated.contains(where: { $0.action == .proxy }) ? outboundSlot : 0,
+            fallbackPolicy: fallbackPolicy
         )
 
         saving = true

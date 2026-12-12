@@ -339,6 +339,8 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
     var isCustom: Bool
     var customEntries: [CustomSplitRuleEntry]
     var includeApplePushDirect: Bool? = nil
+    var outboundSlot: UInt8 = 0
+    var fallbackPolicy: UInt8 = 0
 
     init(
         id: UUID,
@@ -355,7 +357,9 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         lastError: String?,
         isCustom: Bool = false,
         customEntries: [CustomSplitRuleEntry] = [],
-        includeApplePushDirect: Bool? = nil
+        includeApplePushDirect: Bool? = nil,
+        outboundSlot: UInt8 = 0,
+        fallbackPolicy: UInt8 = 0
     ) {
         self.id = id
         self.name = name
@@ -372,10 +376,12 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         self.isCustom = isCustom
         self.customEntries = customEntries
         self.includeApplePushDirect = includeApplePushDirect
+        self.outboundSlot = outboundSlot
+        self.fallbackPolicy = fallbackPolicy
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries, includeApplePushDirect
+        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries, includeApplePushDirect, outboundSlot, fallbackPolicy
     }
 
     init(from decoder: Decoder) throws {
@@ -395,6 +401,8 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         isCustom = try c.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
         customEntries = try c.decodeIfPresent([CustomSplitRuleEntry].self, forKey: .customEntries) ?? []
         includeApplePushDirect = try c.decodeIfPresent(Bool.self, forKey: .includeApplePushDirect)
+        outboundSlot = try c.decodeIfPresent(UInt8.self, forKey: .outboundSlot) ?? 0
+        fallbackPolicy = try c.decodeIfPresent(UInt8.self, forKey: .fallbackPolicy) ?? 0
     }
 
     var effectiveIncludeApplePushDirect: Bool { includeApplePushDirect ?? false }
@@ -1045,7 +1053,7 @@ final class SplitRuleStore: @unchecked Sendable {
                         runAction = nil; runExact.removeAll(); runSuffix.removeAll(); runKeyword.removeAll()
                         return
                     }
-                    groups.append(SplitDomainGroup(action: action, exact: runExact, suffix: runSuffix, keyword: runKeyword))
+                    groups.append(SplitDomainGroup(action: action, outboundSlot: action == .proxy ? sub.outboundSlot : 0, fallbackPolicy: sub.fallbackPolicy, exact: runExact, suffix: runSuffix, keyword: runKeyword))
                     guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
                     runAction = nil; runExact.removeAll(); runSuffix.removeAll(); runKeyword.removeAll()
                 }
@@ -1112,7 +1120,7 @@ final class SplitRuleStore: @unchecked Sendable {
             let exactList = parsed?.exactDomains ?? []
             let keywordList = parsed?.domainKeywords ?? []
             if !exactList.isEmpty || !suffixList.isEmpty || !keywordList.isEmpty {
-                groups.append(SplitDomainGroup(action: sub.action, exact: exactList, suffix: suffixList, keyword: keywordList))
+                groups.append(SplitDomainGroup(action: sub.action, outboundSlot: sub.action == .proxy ? sub.outboundSlot : 0, fallbackPolicy: sub.fallbackPolicy, exact: exactList, suffix: suffixList, keyword: keywordList))
                 guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
             }
         }

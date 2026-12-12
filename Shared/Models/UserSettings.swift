@@ -81,6 +81,37 @@ struct UserSettings: Codable, Equatable, Sendable {
             self = Self(rawValue: raw) ?? .auto
         }
     }
+    struct NotificationSettings: Codable, Equatable, Sendable {
+        var isEnabled: Bool = false
+        var periodicReportEnabled: Bool = true
+        var periodicIntervalMinutes: Int = 30
+        var trafficMilestoneEnabled: Bool = true
+        var trafficMilestoneMB: Int = 500
+        var replacePreviousReport: Bool = true
+        var importantAlertsEnabled: Bool = true
+        var quietHoursEnabled: Bool = false
+        var quietStartHour: Int = 23
+        var quietEndHour: Int = 7
+        var soundEnabled: Bool = true
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+            periodicReportEnabled = try c.decodeIfPresent(Bool.self, forKey: .periodicReportEnabled) ?? true
+            periodicIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .periodicIntervalMinutes) ?? 30
+            trafficMilestoneEnabled = try c.decodeIfPresent(Bool.self, forKey: .trafficMilestoneEnabled) ?? true
+            trafficMilestoneMB = try c.decodeIfPresent(Int.self, forKey: .trafficMilestoneMB) ?? 500
+            replacePreviousReport = try c.decodeIfPresent(Bool.self, forKey: .replacePreviousReport) ?? true
+            importantAlertsEnabled = try c.decodeIfPresent(Bool.self, forKey: .importantAlertsEnabled) ?? true
+            quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? false
+            quietStartHour = try c.decodeIfPresent(Int.self, forKey: .quietStartHour) ?? 23
+            quietEndHour = try c.decodeIfPresent(Int.self, forKey: .quietEndHour) ?? 7
+            soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
+        }
+    }
+
     enum TrafficDisplayPeriod: String, Codable, CaseIterable, Identifiable, Sendable {
         case today, week7, month, total
         var id: String { rawValue }
@@ -167,6 +198,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     var trafficDisplayPeriod: TrafficDisplayPeriod = .month
     var trafficBillingDay = 1
     var trafficSplitNetworkType = true
+    var notificationSettings = NotificationSettings()
 
     /// Backward-compatible view onto `privacyMode` (true for `.standard` and `.strict`, false for `.off`).
     var dnsLeakProtection: Bool {
@@ -186,6 +218,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         case autoConnectAfterOptimization, routing
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
         case customDNSEntries, selectedDNSID
+        case notificationSettings
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
@@ -238,6 +271,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         trafficDisplayPeriod = try c.decodeIfPresent(TrafficDisplayPeriod.self, forKey: .trafficDisplayPeriod) ?? trafficDisplayPeriod
         trafficBillingDay = try c.decodeIfPresent(Int.self, forKey: .trafficBillingDay) ?? trafficBillingDay
         trafficSplitNetworkType = try c.decodeIfPresent(Bool.self, forKey: .trafficSplitNetworkType) ?? trafficSplitNetworkType
+        notificationSettings = try c.decodeIfPresent(NotificationSettings.self, forKey: .notificationSettings) ?? notificationSettings
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {
         switch hours {

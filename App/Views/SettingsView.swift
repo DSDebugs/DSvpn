@@ -141,6 +141,54 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("advancedSettingsButton")
+
+                        hairlineDivider
+
+                        NavigationLink {
+                            GLaDOSSubscriptionsView(model: model)
+                        } label: {
+                            HStack(spacing: 12) {
+                                glassBadge(systemName: "externaldrive.connected.to.line.below.fill", tint: .purple)
+                                Text("GLaDOS · AnyTLS 线路")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Spacer(minLength: 10)
+                                Text(model.allGLaDOSNodes.isEmpty ? "未导入" : "\(model.allGLaDOSNodes.count) 节点 · \(model.pinnedOutboundSlotCount)/4 槽位")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                                chevronIcon
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("gladosSubscriptionsRow")
+
+                        hairlineDivider
+
+                        NavigationLink {
+                            NotificationSettingsView(model: model)
+                        } label: {
+                            HStack(spacing: 12) {
+                                glassBadge(systemName: "bell.badge.fill", tint: .orange)
+                                Text("通知提醒")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                Spacer(minLength: 10)
+                                Text(model.settings.notificationSettings.isEnabled ? "已开启" : "已关闭")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                                chevronIcon
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("notificationSettingsRow")
                     }
 
                     // Section 2: 优选与连接
