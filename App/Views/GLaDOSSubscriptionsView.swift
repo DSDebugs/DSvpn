@@ -24,38 +24,89 @@ struct GLaDOSSubscriptionsView: View {
     }
 
     var body: some View {
+        contentWithGroupAlerts
+            .alert(
+                "确认删除订阅",
+                isPresented: Binding(
+                    get: { pendingDeleteSubscription != nil },
+                    set: { if !$0 { pendingDeleteSubscription = nil } }
+                ),
+                presenting: pendingDeleteSubscription
+            ) { sub in
+                Button("取消", role: .cancel) { pendingDeleteSubscription = nil }
+                Button("删除", role: .destructive) {
+                    model.deleteGLaDOSSubscription(id: sub.id)
+                    pendingDeleteSubscription = nil
+                }
+            } message: { sub in
+                Text("确定删除订阅「\(sub.name)」及其包含的 \(sub.nodes.count) 个节点吗？")
+            }
+            .alert(
+                "确认删除节点",
+                isPresented: Binding(
+                    get: { pendingDeleteNode != nil },
+                    set: { if !$0 { pendingDeleteNode = nil } }
+                ),
+                presenting: pendingDeleteNode
+            ) { node in
+                Button("取消", role: .cancel) { pendingDeleteNode = nil }
+                Button("删除", role: .destructive) {
+                    model.deleteGLaDOSNode(id: node.id)
+                    pendingDeleteNode = nil
+                }
+            } message: { node in
+                Text("确定删除节点「\(node.localizedDisplayName)」吗？")
+            }
+    }
+
+    private var contentWithGroupAlerts: some View {
+        baseContent
+            .alert("新建自定义分组", isPresented: $showNewGroupAlert) {
+                TextField("例如：流媒体专用 / 日常低倍率", text: $newGroupName)
+                Button("取消", role: .cancel) {}
+                Button("创建") {
+                    model.createGLaDOSCustomGroup(name: newGroupName)
+                }
+            } message: {
+                Text("创建后可将任意节点（含待定分组）移动至该分组，并支持整组自动最快或单选指定。")
+            }
+            .alert(
+                "重命名分组",
+                isPresented: Binding(
+                    get: { renamingGroup != nil },
+                    set: { if !$0 { renamingGroup = nil } }
+                ),
+                presenting: renamingGroup
+            ) { grp in
+                TextField("分组名称", text: $renameGroupText)
+                Button("取消", role: .cancel) { renamingGroup = nil }
+                Button("保存") {
+                    model.renameGLaDOSCustomGroup(id: grp.id, name: renameGroupText)
+                    renamingGroup = nil
+                }
+            }
+            .alert(
+                "删除自定义分组",
+                isPresented: Binding(
+                    get: { pendingDeleteGroup != nil },
+                    set: { if !$0 { pendingDeleteGroup = nil } }
+                ),
+                presenting: pendingDeleteGroup
+            ) { grp in
+                Button("取消", role: .cancel) { pendingDeleteGroup = nil }
+                Button("删除", role: .destructive) {
+                    model.deleteGLaDOSCustomGroup(id: grp.id)
+                    pendingDeleteGroup = nil
+                }
+            } message: { grp in
+                Text("删除分组「\(grp.name)」后，组内节点将自动退回原国籍预分组或待定分组。")
+            }
+    }
+
+    private var baseContent: some View {
         ZStack {
             SettingsBentoBackground()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
-                    if model.gladosImporting {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("正在同步 GLaDOS 订阅…")
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                        .padding(.horizontal, 6)
-                    }
-
-                    if let err = model.gladosError, !err.isEmpty {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                            .padding(.horizontal, 6)
-                    }
-
-                    subscriptionsSection
-                    groupsSection
-                    newCustomGroupButton
-                }
-                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
-                .padding(.top, SettingsBentoMetrics.topPadding)
-                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
-            }
-            .scrollIndicators(.hidden)
+            mainScrollContent
         }
         .navigationTitle("AnyTLS 节点")
         .navigationBarTitleDisplayMode(.inline)
@@ -107,77 +158,41 @@ struct GLaDOSSubscriptionsView: View {
             importSheet
                 .preferredColorScheme(model.settings.theme.colorScheme)
         }
-        .alert("新建自定义分组", isPresented: $showNewGroupAlert) {
-            TextField("例如：流媒体专用 / 日常低倍率", text: $newGroupName)
-            Button("取消", role: .cancel) {}
-            Button("创建") {
-                model.createGLaDOSCustomGroup(name: newGroupName)
+    }
+
+    private var mainScrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
+                statusBanners
+                subscriptionsSection
+                groupsSection
+                newCustomGroupButton
             }
-        } message: {
-            Text("创建后可将任意节点（含待定分组）移动至该分组，并支持整组自动最快或单选指定。")
+            .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+            .padding(.top, SettingsBentoMetrics.topPadding)
+            .padding(.bottom, SettingsBentoMetrics.bottomPadding)
         }
-        .alert(
-            "重命名分组",
-            isPresented: Binding(
-                get: { renamingGroup != nil },
-                set: { if !$0 { renamingGroup = nil } }
-            ),
-            presenting: renamingGroup
-        ) { grp in
-            TextField("分组名称", text: $renameGroupText)
-            Button("取消", role: .cancel) { renamingGroup = nil }
-            Button("保存") {
-                model.renameGLaDOSCustomGroup(id: grp.id, name: renameGroupText)
-                renamingGroup = nil
+        .scrollIndicators(.hidden)
+    }
+
+    @ViewBuilder
+    private var statusBanners: some View {
+        if model.gladosImporting {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在同步 GLaDOS 订阅…")
+                    .font(.caption)
+                    .foregroundStyle(Color(.secondaryLabel))
             }
+            .padding(.horizontal, 6)
         }
-        .alert(
-            "删除自定义分组",
-            isPresented: Binding(
-                get: { pendingDeleteGroup != nil },
-                set: { if !$0 { pendingDeleteGroup = nil } }
-            ),
-            presenting: pendingDeleteGroup
-        ) { grp in
-            Button("取消", role: .cancel) { pendingDeleteGroup = nil }
-            Button("删除", role: .destructive) {
-                model.deleteGLaDOSCustomGroup(id: grp.id)
-                pendingDeleteGroup = nil
-            }
-        } message: { grp in
-            Text("删除分组「\(grp.name)」后，组内节点将自动退回原国籍预分组或待定分组。")
-        }
-        .alert(
-            "确认删除订阅",
-            isPresented: Binding(
-                get: { pendingDeleteSubscription != nil },
-                set: { if !$0 { pendingDeleteSubscription = nil } }
-            ),
-            presenting: pendingDeleteSubscription
-        ) { sub in
-            Button("取消", role: .cancel) { pendingDeleteSubscription = nil }
-            Button("删除", role: .destructive) {
-                model.deleteGLaDOSSubscription(id: sub.id)
-                pendingDeleteSubscription = nil
-            }
-        } message: { sub in
-            Text("确定删除订阅「\(sub.name)」及其包含的 \(sub.nodes.count) 个节点吗？")
-        }
-        .alert(
-            "确认删除节点",
-            isPresented: Binding(
-                get: { pendingDeleteNode != nil },
-                set: { if !$0 { pendingDeleteNode = nil } }
-            ),
-            presenting: pendingDeleteNode
-        ) { node in
-            Button("取消", role: .cancel) { pendingDeleteNode = nil }
-            Button("删除", role: .destructive) {
-                model.deleteGLaDOSNode(id: node.id)
-                pendingDeleteNode = nil
-            }
-        } message: { node in
-            Text("确定删除节点「\(node.localizedDisplayName)」吗？")
+
+        if let err = model.gladosError, !err.isEmpty {
+            Text(err)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .padding(.horizontal, 6)
         }
     }
 

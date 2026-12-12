@@ -690,10 +690,7 @@ extension VPNModel {
                 reload: { try await fresh.loadFromPreferences(); self.manager = fresh },
                 start: { try Task.checkCancellation(); try fresh.connection.startVPNTunnel() })
         }
-        startTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
-            self?.handleStartTimeout()
-        }
+        message = "正在建立 AnyTLS 隧道 (\(node.localizedDisplayName))"
         refreshStatus()
     }
 
