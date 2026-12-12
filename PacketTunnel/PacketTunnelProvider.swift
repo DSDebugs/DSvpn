@@ -517,9 +517,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         let txDeltaSinceStall = health.txPackets >= watchdogTxAtStallStart ? (health.txPackets - watchdogTxAtStallStart) : 0
         guard let stallSince = watchdogStallSinceUptime,
-              txDeltaSinceStall >= 3,
-              now - stallSince >= 8.0,
-              now - watchdogLastFailoverUptime >= 25.0 else { return }
+              txDeltaSinceStall >= 6,
+              now - stallSince >= 12.0,
+              now - watchdogLastFailoverUptime >= 30.0 else { return }
         if current.automatic && preferences.autoFailover {
             performInExtensionFailover(now: now, current: current)
         } else {

@@ -48,8 +48,8 @@ enum ProviderMessageClient {
 
 @MainActor
 enum DisconnectedPreparation {
-    static func run(disconnect: () -> Void, waitUntilDisconnected: () async throws -> Void, prepare: () -> Void) async throws {
-        disconnect()
+    static func run(disconnect: () async -> Void, waitUntilDisconnected: () async throws -> Void, prepare: () -> Void) async throws {
+        await disconnect()
         try await waitUntilDisconnected()
         prepare()
     }

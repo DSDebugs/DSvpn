@@ -17,11 +17,13 @@ extension VPNModel {
     }
 
     func refreshPersonalAccount() {
-        let activePersonal = personalAccounts.loadSafe(.awg) ?? personalAccounts.loadSafe(.wg)
+        let activePersonal = personalAccounts.loadSafe(settings.tunnelProtocol)
+            ?? personalAccounts.loadSafe(.awg)
+            ?? personalAccounts.loadSafe(.wg)
         personalAccount = activePersonal
         var list = personalAccountLibrary.loadAllSafe()
         if let activePersonal, activePersonal.isRegistered,
-           !list.contains(where: { $0.fingerprint == activePersonal.fingerprint || (!activePersonal.id.isEmpty && $0.id == activePersonal.id) }) {
+           !list.contains(where: { $0.identityFingerprint == activePersonal.identityFingerprint || (!activePersonal.id.isEmpty && $0.id == activePersonal.id) }) {
             list = (try? personalAccountLibrary.upsert(activePersonal)) ?? [activePersonal] + list
         }
         savedPersonalAccounts = list
@@ -53,7 +55,7 @@ extension VPNModel {
 
     func selectPersonalAccount(_ account: WARPAccount) throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再切换节点账号。") }
-        if personalAccount?.fingerprint == account.fingerprint && settings.accountMode == .personal {
+        if personalAccount?.identityFingerprint == account.identityFingerprint && settings.accountMode == .personal {
             return
         }
         try personalAccounts.save(account.cloned(for: .awg))
@@ -124,9 +126,9 @@ extension VPNModel {
                 Diagnostics.record("revoke device failed: \(error.localizedDescription)", process: "app")
             }
         }
-        let remaining = try personalAccountLibrary.remove(fingerprint: account.fingerprint)
+        let remaining = try personalAccountLibrary.remove(identityFingerprint: account.identityFingerprint)
         savedPersonalAccounts = remaining
-        let removedActive = personalAccount?.fingerprint == account.fingerprint
+        let removedActive = personalAccount?.identityFingerprint == account.identityFingerprint
         if removedActive {
             if let fallback = remaining.first {
                 try personalAccounts.save(fallback.cloned(for: .awg))
@@ -174,7 +176,7 @@ extension VPNModel {
               !account.token.isEmpty,
               account.origin != .imported else { return }
 
-        let syncKey = "personal-device-sync.\(account.fingerprint)"
+        let syncKey = "personal-device-sync.\(account.identityFingerprint)"
         let now = Date().timeIntervalSince1970
         if !force {
             let last = AppGroupPreferences.shared.double(forKey: syncKey)
@@ -191,7 +193,7 @@ extension VPNModel {
                 break
             case .active(let updated, let changed):
                 AppGroupPreferences.shared.set(Date().timeIntervalSince1970, forKey: syncKey)
-                if changed, personalAccount?.fingerprint == account.fingerprint {
+                if changed, personalAccount?.identityFingerprint == account.identityFingerprint {
                     try? personalAccounts.save(updated.cloned(for: .awg))
                     try? personalAccounts.save(updated.cloned(for: .wg))
                     if let list = try? personalAccountLibrary.upsert(updated) {

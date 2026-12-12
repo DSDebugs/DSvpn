@@ -7,12 +7,13 @@ enum LiveNodeProbe {
         let location: ConnectionLocation?
     }
 
-    static func verify(settings: UserSettings, minimumTimeout: Int = 6, expectWARP: Bool = true) async throws -> Trace {
-        let timeout = max(minimumTimeout, min(12, settings.probeTimeout))
+    static func verify(settings: UserSettings, minimumTimeout: Int = 6, expectWARP: Bool = true, allowFallback: Bool = true) async throws -> Trace {
+        let timeout = allowFallback ? max(minimumTimeout, min(12, settings.probeTimeout)) : max(3, min(minimumTimeout, settings.probeTimeout))
         let requireWARP = expectWARP
         let primary = settings.doNotSetDNS ? "1.1.1.1" : "www.cloudflare.com"
         do { return try await traceWarm(host: primary, timeout: timeout, expectWARP: requireWARP) }
         catch {
+            guard allowFallback else { throw error }
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 400_000_000)
             return try await traceWarm(host: "1.1.1.1", timeout: timeout, expectWARP: requireWARP)

@@ -70,6 +70,7 @@ extension VPNModel {
     func beginProtocolSwitch(to kind: WARPProtocol, previousSettings: UserSettings) {
         guard !switching else { return }
         let running = effectiveSettings
+        let previousRuntime = runtimeState
         switching = true; invalidateVerification(); message = "正在检查 \(kind.label) 本地缓存"
         switchingTask = Task { [weak self] in
             guard let self else { return }
@@ -90,7 +91,7 @@ extension VPNModel {
                 } else {
                     disconnectingForPreparation = true
                     message = "\(kind.label) 暂无有效缓存，正在断开 VPN，随后注册和优选"
-                    try await DisconnectedPreparation.run(disconnect: { self.manager?.connection.stopVPNTunnel() },
+                    try await DisconnectedPreparation.run(disconnect: { await self.stopTunnelDisablingOnDemand() },
                         waitUntilDisconnected: { try await self.waitUntilDisconnected() }, prepare: {
                             self.selected = WARPEndpoint.placeholder(for: self.settings)
                             self.cache = nil; self.endpoints = []; self.results = [:]; self.trace = ""; self.errorMessage = nil
@@ -101,10 +102,24 @@ extension VPNModel {
                 }
             } catch {
                 if !disconnectingForPreparation {
-                    if runtimeState?.settings.protocolKey == settings.protocolKey { stopUnverifiedConnection() }
                     do {
                         try previousSettings.save(); settings = previousSettings
                     } catch { Diagnostics.record("switch preference rollback failed: \(error.localizedDescription)", process: "app") }
+                    if systemConnected, let prev = previousRuntime {
+                        if runtimeState?.endpoint != prev.endpoint || runtimeState?.automatic != prev.automatic {
+                            do {
+                                acceptRuntime(try await hotSwitch(to: prev.endpoint, automatic: prev.automatic))
+                                let restoredTrace = try await verifyCurrentTunnel(minimumTimeout: 4, allowFallback: false)
+                                markConnected(restoredTrace)
+                            } catch {
+                                if !systemConnected { stopUnverifiedConnection() }
+                            }
+                        } else if verifiedRuntime == nil, let restoredTrace = try? await verifyCurrentTunnel(minimumTimeout: 4, allowFallback: false) {
+                            markConnected(restoredTrace)
+                        }
+                    } else if !systemConnected {
+                        stopUnverifiedConnection()
+                    }
                 }
                 fail(error)
             }
@@ -203,7 +218,7 @@ extension VPNModel {
                 if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
                 let sameLiveTunnel = runtimeState?.sessionID == state.sessionID && runtimeState?.endpoint.id == state.endpoint.id
                 acceptRuntime(state, preservingVerification: sameLiveTunnel)
-            } else if routing == nil, manager?.isOnDemandEnabled != true {
+            } else if routing == nil, !systemConnected, manager?.isOnDemandEnabled != true {
                 stopUnverifiedConnection(disableOnDemand: false)
             }
             throw error
@@ -248,9 +263,9 @@ extension VPNModel {
         stopTrafficPolling()
     }
 
-    func verifyCurrentTunnel() async throws -> LiveNodeProbe.Trace {
+    func verifyCurrentTunnel(minimumTimeout: Int = 6, allowFallback: Bool = true) async throws -> LiveNodeProbe.Trace {
         guard systemConnected, let runtime = runtimeState else { throw WARPError.message("无法读取隧道状态。") }
-        let trace = try await LiveNodeProbe.verify(settings: runtime.settings)
+        let trace = try await LiveNodeProbe.verify(settings: runtime.settings, minimumTimeout: minimumTimeout, allowFallback: allowFallback)
         try Task.checkCancellation()
         guard manager?.connection.status == .connected, runtimeState == runtime, !stoppingConnection else {
             throw WARPError.message("VPN 已断开。")
@@ -280,7 +295,8 @@ extension VPNModel {
     func verifyCandidates(_ candidates: [WARPEndpoint], automatic: Bool, startingConnection: Bool = false) async throws {
         clearConnectionVerification()
         defer { connectionProgress = nil }
-        let attempts = Array(candidates.prefix(automatic ? 5 : 1))
+        let maxAttempts = automatic ? (startingConnection ? 5 : 3) : 1
+        let attempts = Array(candidates.prefix(maxAttempts))
         for (index, endpoint) in attempts.enumerated() {
             try Task.checkCancellation()
             guard !stoppingConnection else { break }
@@ -305,7 +321,7 @@ extension VPNModel {
                         try await waitForTunnel()
                     }
                 }
-                let trace = try await verifyCurrentTunnel()
+                let trace = try await verifyCurrentTunnel(minimumTimeout: startingConnection ? 6 : 4, allowFallback: startingConnection)
                 markConnected(trace)
                 syncConnectionLatency()
                 return

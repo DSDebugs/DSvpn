@@ -111,7 +111,10 @@ enum EngineCmd {
         is_global: bool,
         final_action: RuleAction,
     },
-    SwitchEndpoint(V4EngineConfig),
+    SwitchEndpoint {
+        cfg: V4EngineConfig,
+        ack: Option<std::sync::mpsc::SyncSender<i32>>,
+    },
     ReconnectUdp { if_index: u32 },
     SetSleep(bool),
     TrimMemory,
@@ -476,6 +479,24 @@ fn rewrite_ipv4_addr(pkt: &mut [u8], new_src: Option<Ipv4Addr>, new_dst: Option<
     true
 }
 
+#[inline]
+fn extract_v4_ports(pkt: &[u8]) -> Option<(u16, u16)> {
+    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+        return None;
+    }
+    let proto = pkt[9];
+    if proto != 6 && proto != 17 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 4 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    Some((sport, dport))
+}
+
 fn wrap_ipv4_udp(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
     let total_len = 20 + 8 + payload.len();
     let mut pkt = vec![0u8; total_len];
@@ -587,7 +608,7 @@ async fn run_engine_loop(
     let mut if_index = cfg.if_index;
     let mut is_sleeping = false;
     let active_direct_conns = Arc::new(AtomicU64::new(0));
-    let warp_local_v4: Ipv4Addr = cfg.warp_ipv4.parse().unwrap_or(Ipv4Addr::new(172, 16, 0, 2));
+    let mut warp_local_v4: Ipv4Addr = cfg.warp_ipv4.parse().unwrap_or(Ipv4Addr::new(172, 16, 0, 2));
 
     let initial_final = RuleAction::from_u8(cfg.final_action).unwrap_or(RuleAction::Proxy);
     let mut rules = if cfg.is_global_mode {
@@ -600,9 +621,12 @@ async fn run_engine_loop(
 
     let mut fake_pool = FakeIpPool::new();
     let mut dnat_v4: HashMap<u32, Ipv4Addr> = HashMap::with_capacity(256);
+    let mut dnat_port_v4: HashMap<(u32, u16, u16), Ipv4Addr> = HashMap::with_capacity(512);
     let mut dnat_order: VecDeque<u32> = VecDeque::with_capacity(256);
     let mut fake_to_real_v4: HashMap<u32, Ipv4Addr> = HashMap::with_capacity(256);
     let mut pending_proxy_dns: HashMap<u16, Ipv4Addr> = HashMap::with_capacity(64);
+    let mut pending_fake_pkts: HashMap<u32, VecDeque<Vec<u8>>> = HashMap::with_capacity(64);
+    let mut pending_fake_pkt_total: usize = 0;
     let mut next_dns_sport: u16 = 0;
 
     let mut tunn = build_tunn(&cfg);
@@ -625,10 +649,18 @@ async fn run_engine_loop(
     }
 
     let lwip_parts = lwip::NetStack::new().ok();
-    let (mut lwip_sink, mut lwip_stream_opt, mut lwip_listener_opt) = match lwip_parts {
+    let (lwip_tx, mut lwip_stream_opt, mut lwip_listener_opt) = match lwip_parts {
         Some((stack, tcp_listener, _udp)) => {
-            let (sink, stream) = stack.split();
-            (Some(sink), Some(stream), Some(tcp_listener))
+            let (mut sink, stream) = stack.split();
+            let (tx_ch, mut rx_ch) = mpsc::channel::<Vec<u8>>(512);
+            tokio::task::spawn_local(async move {
+                while let Some(pkt) = rx_ch.recv().await {
+                    if sink.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(tx_ch), Some(stream), Some(tcp_listener))
         }
         None => (None, None, None),
     };
@@ -734,7 +766,10 @@ async fn run_engine_loop(
                         dnat_v4.clear();
                         dnat_order.clear();
                         fake_to_real_v4.clear();
+                        dnat_port_v4.clear();
                         pending_proxy_dns.clear();
+                        pending_fake_pkts.clear();
+                        pending_fake_pkt_total = 0;
                         udp_nat.clear();
                         if let Ok(mut g) = fake_domain_shared.lock() {
                             g.clear();
@@ -762,8 +797,12 @@ async fn run_engine_loop(
                             }
                         }
                     }
-                    EngineCmd::SwitchEndpoint(new_cfg) => {
+                    EngineCmd::SwitchEndpoint { cfg: new_cfg, ack } => {
                         cfg = new_cfg;
+                        if let Ok(ip) = cfg.warp_ipv4.parse::<Ipv4Addr>() {
+                            warp_local_v4 = ip;
+                        }
+                        pending_proxy_dns.clear();
                         if let Ok(mut g) = socks5_shared.lock() {
                             *g = Socks5Config::from_cfg(&cfg);
                         }
@@ -772,16 +811,22 @@ async fn run_engine_loop(
                             if_idx_atomic.store(cfg.if_index as u64, Ordering::Relaxed);
                         }
                         tunn = build_tunn(&cfg);
+                        let mut rc = -1;
                         if let Some(addr) = format!("{}:{}", cfg.endpoint_host, cfg.endpoint_port).parse().ok() {
                             warp_udp = connect_direct_udp(addr, if_index).await.ok().map(Arc::new);
                             if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
                                 let mut hs = [0u8; 256];
                                 if let TunnResult::WriteToNetwork(pkt) = t.format_handshake_initiation(&mut hs, false) {
                                     stamp_reserved(pkt, cfg.reserved);
-                                    let _ = sock.send(pkt).await;
-                                    stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                    if sock.send(pkt).await.is_ok() {
+                                        stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                        rc = 0;
+                                    }
                                 }
                             }
+                        }
+                        if let Some(tx_ack) = ack {
+                            let _ = tx_ack.send(rc);
                         }
                     }
                     EngineCmd::ReloadRules { idx_path, is_global, final_action } => {
@@ -936,8 +981,8 @@ async fn run_engine_loop(
                                 }
                             }
                         }
-                        if let Some(ref mut sink) = lwip_sink {
-                            let _ = sink.send(pkt).await;
+                        if let Some(ref ltx) = lwip_tx {
+                            let _ = ltx.try_send(pkt);
                         }
                         continue;
                     }
@@ -975,9 +1020,23 @@ async fn run_engine_loop(
 
                     // Rewrite FakeIP -> RealIP before WireGuard encapsulation
                     if FakeIpPool::is_fake_v4(dst_ip) {
-                        if let Some(&real_ip) = fake_to_real_v4.get(&u32::from(dst_ip)) {
+                        let fkey = u32::from(dst_ip);
+                        if let Some(&real_ip) = fake_to_real_v4.get(&fkey) {
+                            if let Some((sport, dport)) = extract_v4_ports(&pkt) {
+                                if dnat_port_v4.len() >= MAX_DNAT_ENTRIES * 2 {
+                                    dnat_port_v4.clear();
+                                }
+                                dnat_port_v4.insert((u32::from(real_ip), dport, sport), dst_ip);
+                            }
                             rewrite_ipv4_addr(&mut pkt, None, Some(real_ip));
                         } else {
+                            if pending_fake_pkt_total < 256 {
+                                let q = pending_fake_pkts.entry(fkey).or_insert_with(VecDeque::new);
+                                if q.len() < 4 {
+                                    q.push_back(pkt);
+                                    pending_fake_pkt_total += 1;
+                                }
+                            }
                             continue;
                         }
                     }
@@ -1036,11 +1095,29 @@ async fn run_engine_loop(
                                                     if let Some(fip) = pending_proxy_dns.remove(&dport) {
                                                         let addrs = extract_a_records(&plain[ihl + 8..]);
                                                         if let Some(&real_ip) = addrs.first() {
-                                                            fake_to_real_v4.insert(u32::from(fip), real_ip);
+                                                            let fkey = u32::from(fip);
+                                                            fake_to_real_v4.insert(fkey, real_ip);
                                                             dnat_v4.insert(u32::from(real_ip), fip);
                                                             dnat_order.push_back(u32::from(real_ip));
                                                             if let Ok(mut g) = fake_real_shared.lock() {
-                                                                g.insert(u32::from(fip), real_ip);
+                                                                g.insert(fkey, real_ip);
+                                                            }
+                                                            if let Some(mut queued) = pending_fake_pkts.remove(&fkey) {
+                                                                pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(queued.len());
+                                                                while let Some(mut qpkt) = queued.pop_front() {
+                                                                    if let Some((sport, dport)) = extract_v4_ports(&qpkt) {
+                                                                        dnat_port_v4.insert((u32::from(real_ip), dport, sport), fip);
+                                                                    }
+                                                                    rewrite_ipv4_addr(&mut qpkt, None, Some(real_ip));
+                                                                    if let Some(ref sock) = warp_udp {
+                                                                        if let TunnResult::WriteToNetwork(enc) = t.encapsulate(&qpkt, &mut wg_enc_buf) {
+                                                                            stamp_reserved(enc, cfg.reserved);
+                                                                            let _ = sock.send(enc).await;
+                                                                            stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                                                                            stats.tx_bytes.fetch_add(enc.len() as u64, Ordering::Relaxed);
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                         consumed_internal = true;
@@ -1051,7 +1128,10 @@ async fn run_engine_loop(
                                         if !consumed_internal {
                                             if plain.len() >= 20 && (plain[0] >> 4) == 4 {
                                                 let real_src = Ipv4Addr::new(plain[12], plain[13], plain[14], plain[15]);
-                                                if let Some(&fip) = dnat_v4.get(&u32::from(real_src)) {
+                                                let mapped = extract_v4_ports(plain)
+                                                    .and_then(|(sport, dport)| dnat_port_v4.get(&(u32::from(real_src), sport, dport)).copied())
+                                                    .or_else(|| dnat_v4.get(&u32::from(real_src)).copied());
+                                                if let Some(fip) = mapped {
                                                     rewrite_ipv4_addr(plain, Some(fip), None);
                                                 }
                                             }
@@ -1136,6 +1216,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
 
     let handle = std::thread::Builder::new()
         .name("dsvpn-v4-core".to_string())
+        .stack_size(2 * 1024 * 1024)
         .spawn(move || {
             if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1235,8 +1316,11 @@ pub unsafe extern "C" fn dsvpn_v4_switch_endpoint(
         return -1;
     };
     let eng = &*engine;
-    let _ = eng.cmd_tx.send(EngineCmd::SwitchEndpoint(cfg));
-    0
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<i32>(1);
+    if eng.cmd_tx.send(EngineCmd::SwitchEndpoint { cfg, ack: Some(ack_tx) }).is_err() {
+        return -1;
+    }
+    ack_rx.recv_timeout(Duration::from_millis(2500)).unwrap_or(-1)
 }
 
 #[no_mangle]

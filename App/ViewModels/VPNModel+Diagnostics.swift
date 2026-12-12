@@ -66,7 +66,7 @@ extension VPNModel {
 
     var diagnosticsOverview: String {
         let acctMode = effectiveSettings.accountMode == .personal ? (personalAccount?.displaySummary ?? "personal-unbound") : "auto-free"
-        var text = "MTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS)\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: BoringTun-L3 (Rust 0.6.0) · L4: smoltcp 0.12.0 (Rust-Pure)\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
+        var text = "MTU: \(effectiveSettings.effectiveMTU)\nAccount: \(acctMode)\nDNS issued: \(!effectiveSettings.doNotSetDNS)\nPrivacy mode: \(effectiveSettings.privacyMode.rawValue)\nStage: \(progress.stage.rawValue) \(progress.fraction)\nCore: Rust-lwIP-V4 (BoringTun 0.6.0 + lwIP 0.3) · Probe: smoltcp 0.12.0\nVPN: \(statusLabel)\nProtocol: \(selected.kind.rawValue)\nFamily: \(addressFamily.rawValue)\n"
         if let connectionLocation { text += "Connection location: \(connectionLocation.country) \(connectionLocation.colo)\n" }
         return text
     }

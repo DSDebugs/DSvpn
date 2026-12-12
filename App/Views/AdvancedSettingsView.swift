@@ -286,7 +286,7 @@ struct DiagnosticsView: View {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                             overviewTile(
                                 title: t("内核引擎"),
-                                value: "Rust L3 · 0.6.0",
+                                value: "Rust-lwIP-V4 · 4.0",
                                 icon: "cpu",
                                 tint: DSTheme.sapphire
                             )
@@ -298,7 +298,7 @@ struct DiagnosticsView: View {
                             )
                             overviewTile(
                                 title: t("协议与网络"),
-                                value: "\(model.settings.tunnelProtocol.rawValue.uppercased()) · \(model.settings.addressFamily.label)",
+                                value: "\(model.effectiveSettings.tunnelProtocol.rawValue.uppercased()) · \(model.effectiveSettings.addressFamily.label)",
                                 icon: "network",
                                 tint: .teal
                             )

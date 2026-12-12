@@ -112,8 +112,8 @@ struct NodeAccountView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         sectionHeader("已保存的个人账号")
                         VStack(spacing: 0) {
-                            ForEach(Array(model.savedPersonalAccounts.enumerated()), id: \.element.fingerprint) { idx, acct in
-                                let isCurrent = model.personalAccount?.fingerprint == acct.fingerprint
+                            ForEach(Array(model.savedPersonalAccounts.enumerated()), id: \.element.identityFingerprint) { idx, acct in
+                                let isCurrent = model.personalAccount?.identityFingerprint == acct.identityFingerprint
                                 HStack(spacing: 12) {
                                     Button {
                                         guard !isCurrent else { return }
@@ -403,7 +403,7 @@ struct NodeAccountView: View {
         } message: {
             if let target = accountPendingLogout,
                model.savedPersonalAccounts.count > 1 {
-                if model.personalAccount?.fingerprint == target.fingerprint {
+                if model.personalAccount?.identityFingerprint == target.identityFingerprint {
                     Text(t("移除当前账号后将自动切换到其他已保存账号。"))
                 } else {
                     Text(t("将从本机已保存账号列表中移除该账号。"))

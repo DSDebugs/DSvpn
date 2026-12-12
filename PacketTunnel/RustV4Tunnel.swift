@@ -77,6 +77,11 @@ final class RustV4Tunnel: @unchecked Sendable {
 
     private let pathMonitor = NWPathMonitor()
     private var cachedIfIndex: UInt32 = 0
+    private let writeLock = NSLock()
+    private let tunWriteQueue = DispatchQueue(label: "com.DSVPN.RustV4Tunnel.tunWrite", qos: .userInteractive)
+    private var pendingWritePackets: [Data] = []
+    private var pendingWriteProtos: [NSNumber] = []
+    private var writeFlushScheduled = false
 
     init(provider: NEPacketTunnelProvider) {
         self.provider = provider
@@ -357,7 +362,43 @@ final class RustV4Tunnel: @unchecked Sendable {
     }
 
     fileprivate func writePacketToFlow(_ pkt: Data, proto: NSNumber) {
-        provider?.packetFlow.writePackets([pkt], withProtocols: [proto])
+        writeLock.lock()
+        if pendingWritePackets.count >= 2048 {
+            pendingWritePackets.removeFirst(512)
+            pendingWriteProtos.removeFirst(512)
+        }
+        pendingWritePackets.append(pkt)
+        pendingWriteProtos.append(proto)
+        let shouldSchedule = !writeFlushScheduled
+        if shouldSchedule {
+            writeFlushScheduled = true
+        }
+        writeLock.unlock()
+
+        if shouldSchedule {
+            tunWriteQueue.async { [weak self] in
+                self?.flushWriteQueue()
+            }
+        }
+    }
+
+    private func flushWriteQueue() {
+        while true {
+            writeLock.lock()
+            if pendingWritePackets.isEmpty {
+                writeFlushScheduled = false
+                writeLock.unlock()
+                return
+            }
+            let batchCount = min(64, pendingWritePackets.count)
+            let pkts = Array(pendingWritePackets.prefix(batchCount))
+            let protos = Array(pendingWriteProtos.prefix(batchCount))
+            pendingWritePackets.removeFirst(batchCount)
+            pendingWriteProtos.removeFirst(batchCount)
+            writeLock.unlock()
+
+            provider?.packetFlow.writePackets(pkts, withProtocols: protos)
+        }
     }
 
     private func startReadingPacketFlow() {

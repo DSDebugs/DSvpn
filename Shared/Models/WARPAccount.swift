@@ -121,6 +121,11 @@ struct WARPAccount: Codable, Equatable, Sendable {
         let value = "\(kind.rawValue):\(origin.rawValue):\(id):\(publicKey)"
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+    /// Protocol-agnostic account identity across cloned AWG/WG slots.
+    var identityFingerprint: String {
+        let value = "\(origin.rawValue):\(id):\(publicKey)"
+        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
     var hasDeviceRegistration: Bool {
         guard state == .registered, !peerPublicKey.isEmpty, !ipv4.isEmpty else { return false }
         if origin == .imported { return !privateKey.isEmpty }
@@ -444,7 +449,7 @@ struct PersonalAccountLibraryStore: Sendable {
         return try CrossProcessFileLock.withRMWLock(at: lurl) {
         var list = (try? loadAll()) ?? []
         list.removeAll { existing in
-            if existing.fingerprint == account.fingerprint { return true }
+            if existing.identityFingerprint == account.identityFingerprint { return true }
             if !account.id.isEmpty && existing.id == account.id { return true }
             if existing.privateKey == account.privateKey && existing.origin == account.origin { return true }
             return false
@@ -456,13 +461,13 @@ struct PersonalAccountLibraryStore: Sendable {
     }
 
     @discardableResult
-    func remove(fingerprint: String) throws -> [WARPAccount] {
+    func remove(identityFingerprint: String) throws -> [WARPAccount] {
         Self.processLock.lock()
         defer { Self.processLock.unlock() }
         let lurl = try lockURL()
         return try CrossProcessFileLock.withRMWLock(at: lurl) {
             var list = (try? loadAll()) ?? []
-            list.removeAll { $0.fingerprint == fingerprint }
+            list.removeAll { $0.identityFingerprint == identityFingerprint || $0.fingerprint == identityFingerprint }
             try saveAll(list)
             return list
         }
